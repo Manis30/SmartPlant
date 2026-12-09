@@ -1,0 +1,1 @@
+# SmartPlant AI backend package

@@ -1,0 +1,30 @@
+# Secrets & local environment
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Local PostgreSQL cluster & logs
+.pgdata/
+*.log
+
+# Python
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
