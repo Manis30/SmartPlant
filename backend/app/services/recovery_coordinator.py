@@ -1069,6 +1069,90 @@ def check_and_escalate_slas(db: Session, now_utc: datetime, plant_id: str = "PL-
             )
             escalated_events.append({"case_id": case.id, "case_code": case.case_code, "to_role": target_role, "reason": "missed_ack"})
 
+        # Approval deadlines are independent from acknowledgement deadlines. Move an
+        # overdue approval to the next authority level so a restricted action cannot
+        # remain silently blocked. At the final level, keep the request actionable
+        # for the Plant Head and renew its deadline instead of creating duplicate
+        # pending approval records on every monitor pass.
+        pending_approval = db.scalar(
+            select(ApprovalRecord)
+            .where(ApprovalRecord.case_id == case.id, ApprovalRecord.status == "Pending")
+            .order_by(desc(ApprovalRecord.created_at_utc))
+        )
+        if (
+            pending_approval
+            and pending_approval.due_utc
+            and ensure_utc(now_utc) > ensure_utc(pending_approval.due_utc)
+        ):
+            previous_level = pending_approval.level
+            missed_due_utc = ensure_utc(pending_approval.due_utc)
+            next_level = min(2, max(case.approval_level, pending_approval.level) + 1)
+            target_role = ["Shift Lead", "Department Manager", "Plant Head"][next_level]
+            case.approval_level = next_level
+            case.escalated = True
+
+            if next_level > previous_level:
+                pending_approval.status = "Escalated"
+                db.add(
+                    ApprovalRecord(
+                        id=str(uuid.uuid4()),
+                        case_id=case.id,
+                        plan_version=pending_approval.plan_version,
+                        level=next_level,
+                        action_scope=pending_approval.action_scope,
+                        restricted_action_type=pending_approval.restricted_action_type,
+                        required_roles=[target_role, "Plant Head"] if next_level == 1 else ["Plant Head"],
+                        status="Pending",
+                        due_utc=ensure_utc(now_utc) + timedelta(seconds=mgr_sla_s),
+                        created_at_utc=ensure_utc(now_utc),
+                    )
+                )
+            else:
+                # Already at Plant Head level: leave one pending request that can
+                # still be decided, and start a fresh SLA window for the next check.
+                pending_approval.required_roles = ["Plant Head"]
+                pending_approval.due_utc = ensure_utc(now_utc) + timedelta(seconds=mgr_sla_s)
+
+            summary = (
+                f"Approval SLA missed (due {missed_due_utc.isoformat()}); "
+                f"restricted action escalated to {target_role}."
+            )
+            append_case_event(
+                db,
+                case,
+                event_kind="approval_sla_escalated",
+                to_status="Escalated" if case.status == "Pending Approval" else None,
+                actor_role="SLA Monitor",
+                actor_name="Escalation Timer",
+                summary=summary,
+                at_utc=now_utc,
+            )
+            db.add(
+                Notification(
+                    id=str(uuid.uuid4()),
+                    plant_id=plant_id,
+                    case_id=case.id,
+                    target_roles=[target_role] if target_role == "Plant Head" else [target_role, "Plant Head"],
+                    severity="critical",
+                    subject=f"ESCALATION: {case.case_code} approval is overdue",
+                    body=f"Restricted action approval escalated to {target_role} after its SLA expired.",
+                    created_at_utc=ensure_utc(now_utc),
+                )
+            )
+            log_audit(
+                db,
+                plant_id=plant_id,
+                case_id=case.id,
+                actor_role="SLA Monitor",
+                actor_name="Escalation Timer",
+                kind="approval_escalation",
+                message=f"{case.case_code} approval escalated to {target_role} after missing its SLA.",
+                at_utc=now_utc,
+            )
+            escalated_events.append(
+                {"case_id": case.id, "case_code": case.case_code, "to_role": target_role, "reason": "missed_approval"}
+            )
+
     if escalated_events:
         db.commit()
         live_bus.publish("sla_escalated", {"events": escalated_events})
@@ -1099,6 +1183,8 @@ def decide_approval(
 
     tmap = get_threshold_map(db, case.plant_id)
     max_rev = int(get_num_config(tmap, "max_plan_revisions", 2.0))
+    supervisor_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
+    manager_sla_s = int(get_num_config(tmap, "sla_manager_approval", 1800.0))
 
     if decision == "approve":
         appr.status = "Approved"
@@ -1143,6 +1229,7 @@ def decide_approval(
                 restricted_action_type=appr.restricted_action_type,
                 required_roles=[next_role, "Plant Head"] if case.approval_level == 1 else ["Plant Head"],
                 status="Pending",
+                due_utc=ensure_utc(now_utc) + timedelta(seconds=manager_sla_s),
                 created_at_utc=ensure_utc(now_utc),
             )
         )
@@ -1176,6 +1263,7 @@ def decide_approval(
                     restricted_action_type=appr.restricted_action_type,
                     required_roles=[next_role, "Plant Head"] if case.approval_level == 1 else ["Plant Head"],
                     status="Pending",
+                    due_utc=ensure_utc(now_utc) + timedelta(seconds=manager_sla_s),
                     created_at_utc=ensure_utc(now_utc),
                 )
             )
@@ -1201,6 +1289,8 @@ def decide_approval(
                     restricted_action_type=appr.restricted_action_type,
                     required_roles=appr.required_roles,
                     status="Pending",
+                    due_utc=ensure_utc(now_utc)
+                    + timedelta(seconds=manager_sla_s if appr.level >= 1 else supervisor_sla_s),
                     created_at_utc=ensure_utc(now_utc),
                 )
             )

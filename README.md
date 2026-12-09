@@ -1,82 +1,128 @@
-# SmartPlant AI — Agentic Manufacturing Operations (Synthetic Demo)
+# SmartPlant AI
 
-> **Advisory-Only · Synthetic Data Disclaimer**: All plant topology, telemetry readings, production orders, employee rosters, safety incidents, and energy savings in this repository are **synthetic** demonstration data. SmartPlant AI operates strictly in **Advisory Mode** and never writes to PLC, SCADA, interlocks, or certified fire/emergency systems.
+SmartPlant AI is an advisory manufacturing operations demo. It brings Utilities, Energy, Workforce, and EHS signals into one case workflow, recommends next actions, routes restricted actions for human approval, and tracks recovery evidence and estimated business impact.
 
-## Architecture & Project Structure
+> **Synthetic demo only.** Plant topology, telemetry, orders, employee rosters, safety reports, and savings are generated demonstration data. The application does not connect to live plant equipment and never writes to PLC, SCADA, interlocks, or certified emergency systems. The role switch is also a demo mechanism, not production authentication.
 
-```
-d:\smartplant\
-├── .env.example              # Environment template (placeholders only)
-├── .gitignore                # Excludes .env, .pgdata, venv, node_modules, dist
-├── backend/
-│   ├── alembic/              # SQLAlchemy 2 + Alembic PostgreSQL migrations
-│   ├── app/
-│   │   ├── api/v1/           # FastAPI endpoints + SSE live stream (/api/v1/live/stream)
-│   │   ├── core/             # Config (Pydantic Settings), UTC/plant-local time, role security
-│   │   ├── db/               # SQLAlchemy 2 engine & session
-│   │   ├── models/           # Configurable plant, telemetry, cases, append-only events, M&V, workforce, EHS
-│   │   ├── schemas/          # Pydantic request/response schemas
-│   │   ├── seed/             # Self-contained synthetic seed JSON + idempotent seeder
-│   │   └── services/
-│   │       ├── agents/       # Deterministic domain engines (Utilities, Production Context, Energy, Workforce, EHS)
-│   │       ├── config_service.py
-│   │       ├── domo_client.py        # Bounded Domo AI client + deterministic fallback
-│   │       ├── event_bus.py          # SSE pub/sub broadcaster
-│   │       ├── recovery_coordinator.py # LangGraph selective agent router, priority ranker, case engine
-│   │       └── replay_service.py     # Deterministic scenario & replay controller
-│   └── tests/                # Focused pytest suite
-└── frontend/
-    └── src/
-        ├── components/       # Layout, SSE context, Advisory Copilot drawer, shadcn/ui primitives
-        └── pages/            # Lazy-loaded React Router views for all 9 operator screens
+## What the application does
+
+- Uses deterministic rules and data-quality checks for incident detection, correlation, impact estimates, workforce eligibility, recovery verification, and energy measurement and verification.
+- Routes each event to relevant domain agents and keeps findings, actions, approvals, and an append-only case timeline together.
+- Requires human approval for restricted operational actions. It can escalate overdue acknowledgement and approval timers.
+- Uses Domo AI only for optional, evidence-grounded narrative text. Detection, decisions, calculations, and approvals remain deterministic. If Domo is unavailable or not configured, the app uses deterministic text.
+- Provides a scenario replay lab, operations board, incident workspace, action queue, workforce and EHS views, energy follow-up, recovery checks, and shift handover.
+
+## Architecture
+
+```text
+React + TypeScript + Vite
+          │ HTTP + Server-Sent Events
+          ▼
+FastAPI ── LangGraph selective router ── deterministic domain agents
+          │
+          ├── PostgreSQL + SQLAlchemy + Alembic
+          └── Optional Domo AI narrative client
 ```
 
-## Key Product Capabilities
-- **Four Configurable Domains**: Utilities, Energy, Workforce, and EHS connected by one unified persistent case and recovery workflow.
-- **Deterministic Core, Optional LLM**: Rules R1–R7, persistence, hysteresis, data-quality checks (`good`, `stale`, `missing`, `out_of_range`, `comms_loss`), asset dependency traversal, production order impact, priority ranking, workforce eligibility, and Energy M&V run deterministically in Python/PostgreSQL. Domo AI is used solely for optional evidence-grounded narratives and shift handover drafts, with deterministic fallback when Domo is unconfigured or unavailable.
-- **Split Recovery & Energy M&V**: Utilities equipment recovery (20s stable good-quality readings) and production output resumption are verified separately; if pressure recovers while lines remain stopped, the case stays open and routes the next investigation. Energy M&V stays `Pending` or `Rejected` unless meter boundary, sample count, and data-quality checks pass.
-- **Role-Based Governance**: Synthetic role switch (`Shift Lead`, `Maintenance Lead`, `Energy Manager`, `Workforce Manager`, `EHS Officer`, `Department Manager`, `Plant Head`, `System Administrator`) enforced by backend API checks (segregation of duties blocks `System Administrator` from approving/executing actions).
+The source is organized as follows:
 
-## Local Setup & Run Commands
+- `backend/app/api/v1/`: FastAPI routes and SSE stream.
+- `backend/app/services/agents/`: deterministic Utilities, Energy, Workforce, EHS, and production-context logic.
+- `backend/app/services/recovery_coordinator.py`: cross-domain routing, case lifecycle, approvals, escalation, and verification.
+- `backend/app/services/replay_service.py`: seeded scenarios and simulated time.
+- `backend/app/seed/`: synthetic sample plant data and reset routines.
+- `frontend/src/pages/`: operator screens.
+- `backend/tests/`: PostgreSQL-backed API and workflow tests.
 
-### 1. Environment Configuration
-Copy `.env.example` to `.env` and set your PostgreSQL URL and optional Domo settings:
-```powershell
-Copy-Item .env.example .env
+## Requirements
+
+- Python 3.11 or newer
+- Node.js 20 or newer
+- PostgreSQL 16, or Docker Compose
+- `uv` for Python dependency and environment management
+
+## Run locally
+
+### 1. Get the repository and configure environment
+
+```bash
+git clone https://github.com/Manis30/SmartPlant.git
+cd SmartPlant
+cp .env.example .env
 ```
-Domo configuration (optional — never commit `.env` or expose `DOMO_DEVELOPER_TOKEN`):
-- `DOMO_INSTANCE_URL=https://your-instance.domo.com`
-- `DOMO_DEVELOPER_TOKEN=<your-token>`
-- `DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic`
 
-Without a Domo token, **100% of deterministic detection, correlation, impact ranking, approvals, action tracking, verification, Energy M&V, and replay scenarios work** using deterministic fallback narratives.
+On Windows PowerShell, use `Copy-Item .env.example .env` for the copy step.
 
-### 2. PostgreSQL & Migrations
-Create the `smartplant` database on your local PostgreSQL installation (e.g., `127.0.0.1:5432`) and set `DATABASE_URL` in `.env`, then run migrations:
-```powershell
-& "D:\postgresql\bin\createdb.exe" -h 127.0.0.1 -p 5432 -U postgres smartplant
-cd d:\smartplant\backend
-.\.venv\Scripts\alembic.exe upgrade head
+Set `DATABASE_URL` in `.env` to match your local PostgreSQL credentials. With the included Compose database, the default is:
+
+```text
+DATABASE_URL=postgresql+psycopg://postgres:smartplant_dev@127.0.0.1:5432/smartplant
 ```
 
-### 3. Run Backend API (FastAPI + Uvicorn)
-```powershell
-cd d:\smartplant\backend
-.\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
-```
-- Interactive OpenAPI Docs: `http://127.0.0.1:8000/docs`
-- Health Check: `http://127.0.0.1:8000/api/v1/health`
+The Compose password is for local development only. Do not reuse it in a deployed environment.
 
-### 4. Run Frontend (React + TypeScript + Vite)
-```powershell
-cd d:\smartplant\frontend
-npm install
+### 2. Start PostgreSQL
+
+```bash
+docker compose up -d db
+```
+
+Alternatively, create an empty PostgreSQL database named `smartplant` yourself and point `DATABASE_URL` at it.
+
+### 3. Install backend dependencies, migrate, and start the API
+
+```bash
+cd backend
+uv sync --extra dev
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+The API docs are at `http://127.0.0.1:8000/docs`; health endpoint is `http://127.0.0.1:8000/api/v1/health`.
+
+### 4. Start the frontend
+
+In a second terminal from the repository root:
+
+```bash
+cd frontend
+npm ci
 npm run dev
 ```
-- Operator UI: `http://localhost:5173` (proxies `/api` to `http://127.0.0.1:8000`)
 
-### 5. Run Automated Tests
-```powershell
-cd d:\smartplant\backend
-.\.venv\Scripts\pytest.exe -v
+Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI server.
+
+### 5. Optional Domo AI narrative integration
+
+The app works without a Domo token. To enable optional narrative generation, set these values in `.env` using credentials from your Domo developer account:
+
+```text
+DOMO_INSTANCE_URL=https://your-instance.domo.com
+DOMO_DEVELOPER_TOKEN=your-token
+DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic
 ```
+
+Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions.
+
+## Verification
+
+Run the backend suite against a migrated PostgreSQL database:
+
+```bash
+cd backend
+uv run pytest -q
+```
+
+Build the frontend:
+
+```bash
+cd frontend
+npm ci
+npm run build
+```
+
+GitHub Actions runs both checks on pushes and pull requests to `main`, with a disposable PostgreSQL service for backend tests.
+
+## Production integration boundary
+
+This repository is a synthetic customer-pitch demo, not a production plant deployment. Real deployments still need customer-specific OT/IT connectors (such as historian, MES, CMMS, and identity systems), plant mapping and data validation, role-based authentication, monitoring and retention policies, and safety review. Keep production actions behind the customer’s approved control systems and human procedures.
