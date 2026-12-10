@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -57,6 +57,8 @@ class IncidentCase(Base):
     opened_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     closed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     config_version: Mapped[int] = mapped_column(Integer, default=1)
+    recommendations: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    options_compared: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     llm_narrative: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)  # Separate from authoritative rule results
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 
@@ -98,6 +100,18 @@ class AgentFinding(Base):
 
 class ApprovalRecord(Base):
     __tablename__ = "approvals"
+    __table_args__ = (
+        Index(
+            "uq_approvals_active_scope",
+            "case_id",
+            "plan_version",
+            "level",
+            "restricted_action_type",
+            "action_scope",
+            unique=True,
+            postgresql_where=text("status IN ('Pending', 'Approved')"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
@@ -117,6 +131,20 @@ class ApprovalRecord(Base):
 
 class WorkAction(Base):
     __tablename__ = "work_actions"
+    __table_args__ = (
+        Index(
+            "uq_work_actions_open_scope",
+            "case_id",
+            "action_kind",
+            "recommendation_id",
+            "asset_id",
+            "line_id",
+            "employee_id",
+            unique=True,
+            postgresql_nulls_not_distinct=True,
+            postgresql_where=text("status NOT IN ('Superseded', 'Failed')"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     action_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
@@ -132,6 +160,11 @@ class WorkAction(Base):
     owner_name: Mapped[str] = mapped_column(String(120), nullable=False)
     requires_approval: Mapped[bool] = mapped_column(Boolean, default=True)
     restricted_action_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    recommendation_id: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    expected_benefit: Mapped[str | None] = mapped_column(Text, nullable=True)
+    risks_constraints: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.9)
+    auto_executed: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(32), default="Pending Approval", index=True)
     notes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
@@ -203,3 +236,67 @@ class EnergyBaselineMv(Base):
     )
     evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
     evaluated_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CaseImpactEntry(Base):
+    """Idempotent per-case operational impact ledger separating estimated, measured, verified, and unavailable measures."""
+
+    __tablename__ = "case_impact_ledger"
+    __table_args__ = (
+        Index("uq_case_impact_plant_case_measure", "plant_id", "case_id", "measure_key", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    measure_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    domain: Mapped[str] = mapped_column(String(32), nullable=False)
+    label: Mapped[str] = mapped_column(String(160), nullable=False)
+    value_stage: Mapped[str] = mapped_column(String(24), nullable=False, index=True)  # estimated, measured, verified, unavailable
+    status: Mapped[str] = mapped_column(String(32), nullable=False)  # estimated, measured, verified, pending, rejected, unavailable
+    value_num: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit: Mapped[str] = mapped_column(String(32), nullable=False)
+    financial_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    cost_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
+    calculation_method: Mapped[str] = mapped_column(Text, nullable=False)
+    window_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    window_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_timestamps: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    source_record_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    unavailable_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recalculated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class AgentExecutionRun(Base):
+    """Durable plant-scoped observability trace for deterministic agent & bounded model runs."""
+
+    __tablename__ = "agent_execution_runs"
+    __table_args__ = (
+        Index("ix_agent_runs_plant_started", "plant_id", "started_at_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    agent_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    source_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    case_id: Mapped[str | None] = mapped_column(ForeignKey("incident_cases.id"), nullable=True, index=True)
+    trigger_kind: Mapped[str] = mapped_column(String(48), nullable=False)
+    started_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    ended_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)  # succeeded, partial, failed
+    decision_mode: Mapped[str] = mapped_column(String(48), default="deterministic")
+    model_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    model_provider: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    model_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    recommendation_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    permitted_tools_used: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    failure_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    retry_or_fallback_outcome: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)

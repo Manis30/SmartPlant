@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc
 from app.models import EhsIncident, EvidenceRef, Zone
+from app.services.config_service import next_prefixed_code
 
 
 def create_human_reported_ehs_incident(
@@ -29,13 +30,12 @@ def create_human_reported_ehs_incident(
     Explicitly keeps certified emergency/fire procedures authoritative and does NOT claim live CCTV monitoring.
     """
     zone = db.get(Zone, zone_id)
-    if not zone:
-        raise ValueError(f"Zone '{zone_id}' not found")
+    if not zone or zone.plant_id != plant_id:
+        raise ValueError(f"Zone '{zone_id}' not found in plant '{plant_id}'")
 
-    ev_count = len(db.scalars(select(EvidenceRef.id)).all()) + 1
     ev = EvidenceRef(
         id=str(uuid.uuid4()),
-        evidence_code=f"EVD-{1000 + ev_count}",
+        evidence_code=next_prefixed_code(db, EvidenceRef.evidence_code, "EVD-", 1001),
         case_id=case_id,
         evidence_type="EHS_REPORT",
         source=f"Human report ({reported_by_role}) @ {zone.name}",
@@ -48,10 +48,9 @@ def create_human_reported_ehs_incident(
     db.add(ev)
     db.flush()
 
-    ehs_count = len(db.scalars(select(EhsIncident.id)).all()) + 1
     inc = EhsIncident(
         id=str(uuid.uuid4()),
-        ehs_code=f"EHS-{2400 + ehs_count}",
+        ehs_code=next_prefixed_code(db, EhsIncident.ehs_code, "EHS-", 2401),
         plant_id=plant_id,
         case_id=case_id,
         reported_by_role=reported_by_role,

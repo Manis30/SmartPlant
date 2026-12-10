@@ -1,78 +1,184 @@
 from __future__ import annotations
 
-import uuid
-from datetime import timedelta
-from typing import Any
+from datetime import date, timedelta
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.core.security import ActorContext, resolve_actor
+from app.core.security import ActorContext, assert_can_execute, resolve_actor, resolve_plant_id
 from app.core.time_utils import ensure_utc, to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import (
-    AgentFinding,
-    ApprovalRecord,
     EhsIncident,
     Employee,
-    EnergyBaselineMv,
+    EventIngestJob,
     IncidentCase,
-    Plant,
     ProductionLine,
     Shift,
     ShiftHandover,
     SimulationRun,
     TagMapping,
     TelemetryReading,
-    WorkAction,
+    UtilityAsset,
     WorkforceCandidateEval,
+    Zone,
 )
 from app.schemas.api import (
     EhsReportRequest,
     EnergyTriggerRequest,
     UtilityInjectRequest,
     WorkforceAbsenceRequest,
+    WorkforceChangeEventRequest,
 )
-from app.services.agents.energy_agent import (
-    compute_energy_overview,
-    create_pending_mv_record,
-    evaluate_energy_mv,
-)
+from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
+from app.services.event_ingest_queue import enqueue_event_job, list_ingest_jobs, serialize_ingest_job
+from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.agents.workforce_agent import (
+    assess_workforce_staffing_risk,
+    compute_workforce_analytics,
     current_shift_for_time,
     evaluate_workforce_candidates,
 )
 from app.services.config_service import get_plant
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
-    append_case_event,
-    compute_priority_rank,
-    create_evidence,
     generate_shift_handover,
     open_ehs_human_case,
+    process_energy_event,
     process_utility_sensor_event,
+    process_workforce_absence_event,
+    process_workforce_change_event,
 )
 from app.services.serializers import serialize_case_detail
 
 router = APIRouter()
 
 
-def _sim_now(db: Session):
-    sim = db.get(SimulationRun, "SIM-CURRENT")
+def _sim_now(db: Session, plant_id: str = "PL-01"):
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
     return sim.sim_time_utc if sim else utcnow()
+
+
+def _accepted_job_response(job: EventIngestJob, tz: str, *, created: bool) -> JSONResponse:
+    return JSONResponse(
+        status_code=202,
+        content={
+            "accepted": True,
+            "queued": True,
+            "duplicate": not created,
+            "advisory_only": True,
+            **serialize_ingest_job(job, tz),
+        },
+    )
+
+
+def _conflict_job_response(job: EventIngestJob, tz: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "accepted": False,
+            "outcome": "conflict",
+            "detail": (
+                f"Idempotency key '{job.idempotency_key}' in plant '{job.plant_id}' "
+                f"for domain '{job.source_domain}' already exists with a different payload."
+            ),
+            **serialize_ingest_job(job, tz),
+        },
+    )
+
+
+@router.get("/events/jobs")
+def list_event_ingest_jobs(
+    status: Literal["queued", "processing", "retrying", "succeeded", "failed_terminal", "conflict_rejected"] | None = Query(default=None),
+    source_domain: Literal["utilities", "energy", "workforce", "ehs"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    return list_ingest_jobs(
+        db,
+        plant_id=plant_id,
+        status=status,
+        source_domain=source_domain,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/events/jobs/{job_id}")
+def get_event_ingest_job(
+    job_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    job = db.get(EventIngestJob, job_id)
+    if not job or job.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Event ingest job not found in selected plant")
+    plant = get_plant(db, plant_id)
+    return serialize_ingest_job(job, plant.timezone)
 
 
 @router.post("/events/utility")
 def inject_utility_event(
     body: UtilityInjectRequest,
+    async_mode: bool = Query(default=False),
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
-) -> dict[str, Any]:
+) -> Any:
     tag = db.get(TagMapping, body.sensor_id)
-    if not tag:
-        raise HTTPException(status_code=404, detail=f"Sensor '{body.sensor_id}' not found")
-    now = ensure_utc(_sim_now(db))
+    if not tag or tag.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail=f"Sensor '{body.sensor_id}' not found for plant {plant_id}")
+    plant = get_plant(db, plant_id)
+    now = ensure_utc(_sim_now(db, plant_id))
+    ev_ts = now + timedelta(seconds=max(0, len(body.values) - 1))
+    idem = body.idempotency_key or f"manual-{plant_id}-{body.sensor_id}-{int(ev_ts.timestamp())}"
+
+    if async_mode:
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="utilities",
+            event_type="UTILITY_SIGNAL_CHECK",
+            idempotency_key=idem,
+            request_payload={
+                "sensor_id": body.sensor_id,
+                "values": body.values,
+                "quality_flag": body.quality_flag,
+                "age_offset_s": body.age_offset_s,
+                "event_ts_utc": ev_ts.isoformat(),
+            },
+            actor=actor,
+            now_utc=utcnow(),
+        )
+        if is_conflict:
+            return _conflict_job_response(job, plant.timezone)
+        if created:
+            for idx, val in enumerate(body.values):
+                ts = now + timedelta(seconds=idx) - timedelta(seconds=body.age_offset_s)
+                db.add(
+                    TelemetryReading(
+                        plant_id=tag.plant_id,
+                        sensor_id=tag.id,
+                        asset_id=tag.asset_id,
+                        ts_utc=ts,
+                        value=val,
+                        unit=tag.unit,
+                        quality_flag=body.quality_flag,
+                        source_system=tag.source_protocol,
+                        config_version=tag.config_version,
+                        is_synthetic=True,
+                    )
+                )
+            db.commit()
+        return _accepted_job_response(job, plant.timezone, created=created)
+
     for idx, val in enumerate(body.values):
         ts = now + timedelta(seconds=idx) - timedelta(seconds=body.age_offset_s)
         db.add(
@@ -90,25 +196,34 @@ def inject_utility_event(
             )
         )
     db.flush()
-    ev_ts = now + timedelta(seconds=max(0, len(body.values) - 1))
-    idem = body.idempotency_key or f"manual-{body.sensor_id}-{int(ev_ts.timestamp())}"
-    res = process_utility_sensor_event(
-        db,
-        sensor_id=body.sensor_id,
-        idempotency_key=idem,
-        now_utc=ev_ts,
-        actor=actor,
-    )
+    try:
+        res = process_utility_sensor_event(
+            db,
+            sensor_id=body.sensor_id,
+            idempotency_key=idem,
+            now_utc=ev_ts,
+            actor=actor,
+            plant_id=plant_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return res
 
 
 @router.get("/energy/overview")
-def energy_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
-    plant = get_plant(db)
+def energy_overview(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = get_plant(db, plant_id)
     tz = plant.timezone
-    now_utc = _sim_now(db)
-    ov = compute_energy_overview(db, now_utc)
+    now_utc = _sim_now(db, plant_id)
+    ov = compute_energy_overview(db, now_utc, plant_id=plant_id)
     return {
+        "plant_id": plant_id,
+        "currency_code": plant.currency_code,
+        "currency_symbol": plant.currency_symbol,
         "current_tariff": ov["current_tariff"],
         "line_sec": ov["line_sec"],
         "power_factor": ov["power_factor"],
@@ -146,18 +261,37 @@ def energy_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 def evaluate_mv_endpoint(
     mv_id: str,
     force_insufficient_window: bool = False,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     try:
         mv = evaluate_energy_mv(
             db,
             mv_id=mv_id,
-            now_utc=_sim_now(db),
+            now_utc=_sim_now(db, plant_id),
             force_insufficient_window=force_insufficient_window,
+            trigger_kind="direct_mv_evaluation",
+            expected_plant_id=plant_id,
+        )
+        parent_case = db.get(IncidentCase, mv.case_id)
+        if not parent_case or parent_case.plant_id != plant_id:
+            raise ValueError(f"M&V record '{mv_id}' not found for plant {plant_id}")
+        recalculate_case_impact_ledger(db, case=parent_case, now_utc=_sim_now(db, plant_id))
+        live_bus.emit_durable(
+            db,
+            event_type="mv_evaluated",
+            data={"plant_id": plant_id, "mv_code": mv.mv_code, "status": mv.status, "case_id": mv.case_id},
+            plant_id=plant_id,
+            case_id=mv.case_id,
         )
         db.commit()
-        live_bus.publish("mv_evaluated", {"mv_code": mv.mv_code, "status": mv.status})
-        return {"mv_code": mv.mv_code, "status": mv.status, "rejection_reason": mv.rejection_reason, "measured_savings_kwh": mv.measured_savings_kwh}
+        return {
+            "mv_code": mv.mv_code,
+            "status": mv.status,
+            "rejection_reason": mv.rejection_reason,
+            "measured_savings_kwh": mv.measured_savings_kwh,
+        }
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -165,152 +299,81 @@ def evaluate_mv_endpoint(
 @router.post("/energy/trigger")
 def trigger_energy_case(
     body: EnergyTriggerRequest,
+    async_mode: bool = Query(default=False),
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
-) -> dict[str, Any]:
-    """Synthetic Energy domain entry point (ToU shift / air leak / PF / standby)."""
-    plant = get_plant(db)
-    now = _sim_now(db)
-    case_cnt = len(db.scalars(select(IncidentCase.id)).all()) + 1
-    case_id = str(uuid.uuid4())
-    case_code = f"CS-{1040 + case_cnt}"
-    line = db.get(ProductionLine, body.line_id) if body.line_id else None
-    est_kwh = 0.0 if body.measure_type == "tou_shift" else 160.0
-    est_inr = 1325.0 if body.measure_type == "tou_shift" else 1264.0
-
-    prio_score, prio_label, prio_breakdown = compute_priority_rank(
-        plant,
-        safety_critical=False,
-        severity="Medium",
-        stopped_lines_count=0,
-        output_loss_uph=0.0,
-        max_urgency_weight=1.1,
-        est_downtime_min=0,
-        est_cost_inr=est_inr,
-        confidence=0.9,
-        sources=["Tariff schedule", f"Meter boundary ({body.line_id or body.asset_id})"],
-    )
-    case = IncidentCase(
-        id=case_id,
-        case_code=case_code,
-        plant_id=plant.id,
-        title=f"Energy opportunity ({body.measure_type.replace('_', ' ')}) — {body.line_id or body.asset_id}",
-        cause=f"Energy Agent detected {body.measure_type} opportunity (estimate pending M&V).",
-        primary_domain="energy",
-        domains_involved=["energy", "workforce"] if body.measure_type == "tou_shift" else ["energy", "utilities"],
-        affected_zones=[line.zone_id] if line else ["Z05"],
-        affected_lines=[body.line_id] if body.line_id else [],
-        affected_assets=[body.asset_id] if body.asset_id else [],
-        severity="Medium",
-        status="Pending Approval",
-        priority_score=prio_score,
-        priority_rank_label=prio_label,
-        priority_breakdown=prio_breakdown,
-        confidence=0.9,
-        business_impact={"estimated_avoidable_kwh": est_kwh, "estimated_avoidable_inr": est_inr, "is_synthetic": True},
-        owner_role="Energy Manager",
-        owner_name="Rohit Venkatesh",
-        ack_status="Pending",
-        ack_due_utc=ensure_utc(now) + timedelta(seconds=300),
-        opened_at_utc=ensure_utc(now),
-        config_version=plant.config_version,
-        is_synthetic=True,
-    )
-    db.add(case)
-    db.flush()
-
-    ev = create_evidence(
-        db,
-        case_id=case.id,
-        evidence_type="METER",
-        source="Energy Analytics",
-        description=f"Estimated opportunity: {est_kwh} kWh / ₹{est_inr:.0f} (ESTIMATE — M&V pending)",
-        at_utc=now,
-    )
-    db.add(
-        AgentFinding(
-            id=str(uuid.uuid4()),
-            case_id=case.id,
-            domain="energy",
-            finding_type=f"ENERGY_{body.measure_type.upper()}",
-            title=case.title,
-            summary=f"Estimated ₹{est_inr:.0f} saving. Requires schedule/crew approval and comparable post-action M&V.",
-            severity="Medium",
-            confidence=0.9,
-            evidence_ids=[ev.evidence_code],
-            metrics={"est_kwh": est_kwh, "est_inr": est_inr},
-            is_deterministic=True,
-            created_at_utc=ensure_utc(now),
+) -> Any:
+    """Unified, idempotent Energy domain entry point (ToU shift / air leak / PF / standby)."""
+    plant = get_plant(db, plant_id)
+    now = ensure_utc(_sim_now(db, plant_id))
+    idem = body.idempotency_key or f"energy-{plant_id}-{body.measure_type}-{body.line_id or body.asset_id}-{int(now.timestamp())}"
+    if async_mode:
+        if body.line_id:
+            line = db.get(ProductionLine, body.line_id)
+            if not line or line.plant_id != plant_id:
+                raise HTTPException(status_code=400, detail=f"Line '{body.line_id}' does not belong to plant '{plant_id}'")
+        if body.asset_id:
+            asset = db.get(UtilityAsset, body.asset_id)
+            if not asset or asset.plant_id != plant_id:
+                raise HTTPException(status_code=400, detail=f"Asset '{body.asset_id}' does not belong to plant '{plant_id}'")
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="energy",
+            event_type=f"ENERGY_{body.measure_type.upper()}",
+            idempotency_key=idem,
+            request_payload={
+                "measure_type": body.measure_type,
+                "line_id": body.line_id,
+                "asset_id": body.asset_id,
+                "event_ts_utc": now.isoformat(),
+            },
+            actor=actor,
+            now_utc=utcnow(),
         )
-    )
-    create_pending_mv_record(
-        db,
-        case_id=case.id,
-        line_id=body.line_id,
-        asset_id=body.asset_id,
-        measure_type=body.measure_type,
-        est_kwh=est_kwh,
-        est_inr=est_inr,
-        now_utc=now,
-    )
-    act_cnt = len(db.scalars(select(WorkAction.id)).all()) + 1
-    db.add(
-        WorkAction(
-            id=str(uuid.uuid4()),
-            action_code=f"ACT-{1000 + act_cnt}",
-            case_id=case.id,
-            domain="energy",
-            action_kind=f"en_{body.measure_type}",
-            title=f"Execute {body.measure_type.replace('_', ' ')} on {body.line_id or body.asset_id}",
-            description="Requires human approval for production schedule/load shift.",
+        if is_conflict:
+            return _conflict_job_response(job, plant.timezone)
+        if created:
+            db.commit()
+        return _accepted_job_response(job, plant.timezone, created=created)
+
+    try:
+        res = process_energy_event(
+            db,
+            measure_type=body.measure_type,
             line_id=body.line_id,
             asset_id=body.asset_id,
-            owner_role="Energy Manager",
-            owner_name="Rohit Venkatesh",
-            requires_approval=True,
-            restricted_action_type="schedule_change",
-            status="Pending Approval",
-            created_at_utc=ensure_utc(now),
+            idempotency_key=idem,
+            actor=actor,
+            now_utc=now,
+            plant_id=plant_id,
         )
-    )
-    db.add(
-        ApprovalRecord(
-            id=str(uuid.uuid4()),
-            case_id=case.id,
-            plan_version=1,
-            level=0,
-            action_scope=f"Schedule / load change for {body.measure_type}",
-            restricted_action_type="schedule_change",
-            required_roles=["Energy Manager", "Shift Lead"],
-            status="Pending",
-            created_at_utc=ensure_utc(now),
-        )
-    )
-    append_case_event(
-        db,
-        case,
-        event_kind="energy_triggered",
-        to_status="Pending Approval",
-        actor_role=actor.role,
-        actor_name=actor.actor_name,
-        summary=f"Energy opportunity {case_code} opened; pending M&V created.",
-        at_utc=now,
-    )
-    db.commit()
-    live_bus.publish("case_opened", {"case_id": case.id, "case_code": case.case_code})
-    return serialize_case_detail(db, case, plant.timezone)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    case = db.get(IncidentCase, res["case_id"])
+    if not case:
+        raise HTTPException(status_code=500, detail="Energy case persistence failed")
+    detail = serialize_case_detail(db, case, plant.timezone)
+    detail["event_status"] = res["status"]
+    return detail
 
 
 @router.get("/workforce/overview")
 def workforce_overview(
     shift_id: str | None = None,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    now = _sim_now(db)
-    target_shift = shift_id or current_shift_for_time(db, now)
-    lines = db.scalars(select(ProductionLine).order_by(ProductionLine.id)).all()
-    employees = db.scalars(select(Employee).order_by(Employee.id)).all()
-    shifts = db.scalars(select(Shift)).all()
+    plant = get_plant(db, plant_id)
+    now = _sim_now(db, plant_id)
+    target_shift = shift_id or current_shift_for_time(db, now, plant_id=plant_id)
+    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id).order_by(ProductionLine.id)).all()
+    employees = db.scalars(
+        select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True)).order_by(Employee.id)
+    ).all()
+    shifts = db.scalars(select(Shift).where(Shift.plant_id == plant_id)).all()
 
     staffing = []
     for l in lines:
@@ -330,13 +393,22 @@ def workforce_overview(
             }
         )
 
-    recent_evals = db.scalars(
-        select(WorkforceCandidateEval)
-        .order_by(desc(WorkforceCandidateEval.evaluated_at_utc), desc(WorkforceCandidateEval.eligible))
-        .limit(30)
-    ).all()
+    plant_case_ids = {c.id for c in db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()}
+    recent_evals = (
+        db.scalars(
+            select(WorkforceCandidateEval)
+            .where(WorkforceCandidateEval.case_id.in_(plant_case_ids))
+            .order_by(desc(WorkforceCandidateEval.evaluated_at_utc), desc(WorkforceCandidateEval.eligible))
+            .limit(30)
+        ).all()
+        if plant_case_ids
+        else []
+    )
 
     return {
+        "plant_id": plant_id,
+        "currency_code": plant.currency_code,
+        "currency_symbol": plant.currency_symbol,
         "target_shift": target_shift,
         "shifts": [{"id": s.id, "name": s.name, "label": s.label} for s in shifts],
         "staffing": staffing,
@@ -364,6 +436,8 @@ def workforce_overview(
                 "department": e.department,
                 "shift_id": e.shift_id,
                 "line_id": e.line_id,
+                "employment_type": e.employment_type,
+                "vendor_id": e.vendor_id,
                 "ot_week_hours": e.ot_week_hours,
                 "hours_since_last_shift": e.hours_since_last_shift,
                 "weekly_off": e.weekly_off,
@@ -372,7 +446,46 @@ def workforce_overview(
             }
             for e in employees[:60]
         ],
+        "workforce_risk": assess_workforce_staffing_risk(
+            db,
+            plant_id=plant_id,
+            now_utc=now,
+            shift_id=target_shift,
+        ),
     }
+
+
+@router.get("/workforce/analytics")
+def workforce_analytics(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    interval: Literal["day", "month", "year"] = "month",
+    shift_id: str | None = None,
+    line_id: str | None = None,
+    vendor_id: str | None = None,
+    employment_type: Literal["direct", "contractor"] | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Plant-scoped synthetic workforce analytics: headcount, vendor distribution, absences, attrition, coverage & risk."""
+    now = _sim_now(db, plant_id)
+    return compute_workforce_analytics(
+        db,
+        plant_id=plant_id,
+        start_date=start_date,
+        end_date=end_date,
+        interval=interval,
+        shift_id=shift_id,
+        line_id=line_id,
+        vendor_id=vendor_id,
+        employment_type=employment_type,
+        page=page,
+        page_size=page_size,
+        reference_now_utc=now,
+    )
 
 
 @router.get("/workforce/candidates")
@@ -381,10 +494,12 @@ def search_workforce_candidates(
     shift_id: str | None = None,
     line_id: str | None = None,
     need_loto: bool = True,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    now = _sim_now(db)
-    sh = shift_id or current_shift_for_time(db, now)
+    now = _sim_now(db, plant_id)
+    sh = shift_id or current_shift_for_time(db, now, plant_id=plant_id)
     eligible, excluded = evaluate_workforce_candidates(
         db,
         required_skill=skill,
@@ -392,8 +507,10 @@ def search_workforce_candidates(
         target_line_id=line_id,
         need_loto=need_loto,
         persist=False,
+        plant_id=plant_id,
     )
     return {
+        "plant_id": plant_id,
         "shift": sh,
         "required_skill": skill,
         "eligible": [c.__dict__ for c in eligible],
@@ -404,136 +521,137 @@ def search_workforce_candidates(
 @router.post("/workforce/absence")
 def report_workforce_absence(
     body: WorkforceAbsenceRequest,
+    async_mode: bool = Query(default=False),
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
-) -> dict[str, Any]:
-    """Synthetic Workforce domain entry point: report an operator absent and open a cover case."""
-    emp = db.get(Employee, body.employee_id)
-    if not emp:
-        raise HTTPException(status_code=404, detail=f"Employee '{body.employee_id}' not found")
-    plant = get_plant(db)
-    now = _sim_now(db)
-    emp.absent = True
-
-    skill = "CNC Operation" if emp.line_id == "LN-A" else "Assembly" if emp.line_id == "LN-B" else "Packaging" if emp.line_id == "LN-C" else "Visual QC"
-    eligible, excluded = evaluate_workforce_candidates(
-        db,
-        required_skill=skill,
-        target_shift=emp.shift_id,
-        target_line_id=emp.line_id,
-        need_loto=False,
-        persist=False,
-    )
-    chosen = eligible[0] if eligible else None
-
-    case_cnt = len(db.scalars(select(IncidentCase.id)).all()) + 1
-    case_id = str(uuid.uuid4())
-    case_code = f"CS-{1040 + case_cnt}"
-    prio_score, prio_label, prio_breakdown = compute_priority_rank(
-        plant,
-        safety_critical=False,
-        severity="Medium",
-        stopped_lines_count=0,
-        output_loss_uph=12.0,
-        max_urgency_weight=1.3,
-        est_downtime_min=15,
-        est_cost_inr=chosen.est_ot_cost_inr if chosen else 4000.0,
-        confidence=0.92,
-        sources=[f"Roster shift {emp.shift_id}", f"Absence {emp.id}"],
-    )
-    case = IncidentCase(
-        id=case_id,
-        case_code=case_code,
-        plant_id=plant.id,
-        title=f"Workforce staffing gap — {emp.line_id or emp.department} ({emp.id} absent)",
-        cause=f"{emp.name} ({emp.role}) reported absent: {body.reason}",
-        primary_domain="workforce",
-        domains_involved=["workforce"],
-        affected_zones=[],
-        affected_lines=[emp.line_id] if emp.line_id else [],
-        affected_assets=[],
-        severity="Medium",
-        status="Pending Approval",
-        priority_score=prio_score,
-        priority_rank_label=prio_label,
-        priority_breakdown=prio_breakdown,
-        confidence=0.92,
-        business_impact={"staffing_gap": 1, "is_synthetic": True},
-        owner_role="Workforce Manager",
-        owner_name="Ananya Krishnan",
-        ack_status="Pending",
-        ack_due_utc=ensure_utc(now) + timedelta(seconds=300),
-        opened_at_utc=ensure_utc(now),
-        config_version=plant.config_version,
-        is_synthetic=True,
-    )
-    db.add(case)
-    db.flush()
-
-    evaluate_workforce_candidates(
-        db,
-        required_skill=skill,
-        target_shift=emp.shift_id,
-        target_line_id=emp.line_id,
-        need_loto=False,
-        case_id=case.id,
-        request_type="ABSENCE_COVER",
-        persist=True,
-    )
-    act_cnt = len(db.scalars(select(WorkAction.id)).all()) + 1
-    db.add(
-        WorkAction(
-            id=str(uuid.uuid4()),
-            action_code=f"ACT-{1000 + act_cnt}",
-            case_id=case.id,
-            domain="workforce",
-            action_kind="wf_replace",
-            title=f"Deploy {chosen.name} ({chosen.employee_id}) to {emp.line_id or emp.department}" if chosen else "Escalate unfilled shift gap",
-            description="; ".join(chosen.reasons) if chosen else "No eligible candidate; escalate to Department Manager.",
-            line_id=emp.line_id,
-            employee_id=chosen.employee_id if chosen else None,
-            owner_role="Workforce Manager",
-            owner_name="Ananya Krishnan",
-            requires_approval=True,
-            restricted_action_type=chosen.restricted_action_type or "reassignment" if chosen else "reassignment",
-            status="Pending Approval",
-            created_at_utc=ensure_utc(now),
+) -> Any:
+    """Unified, idempotent Workforce domain entry point: report an operator absent and open a cover case."""
+    plant = get_plant(db, plant_id)
+    now = ensure_utc(body.event_ts_utc) if body.event_ts_utc else ensure_utc(_sim_now(db, plant_id))
+    idem = body.idempotency_key or f"wf-absence-{plant_id}-{body.employee_id}-{int(now.timestamp())}"
+    if async_mode:
+        emp = db.get(Employee, body.employee_id)
+        if not emp or emp.plant_id != plant_id or not emp.is_active:
+            raise HTTPException(status_code=404, detail=f"Active employee '{body.employee_id}' not found in plant '{plant_id}'")
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="workforce",
+            event_type="workforce_absence",
+            idempotency_key=idem,
+            request_payload={
+                "employee_id": body.employee_id,
+                "reason": body.reason,
+                "source_system": body.source_system,
+                "planned": body.planned,
+                "category": body.category,
+                "event_ts_utc": now.isoformat(),
+            },
+            actor=actor,
+            now_utc=utcnow(),
         )
-    )
-    db.add(
-        ApprovalRecord(
-            id=str(uuid.uuid4()),
-            case_id=case.id,
-            plan_version=1,
-            level=0,
-            action_scope=f"Approve overtime / reassignment for {emp.line_id or emp.department} cover",
-            restricted_action_type=chosen.restricted_action_type or "reassignment" if chosen else "reassignment",
-            required_roles=["Workforce Manager", "Shift Lead"],
-            status="Pending",
-            created_at_utc=ensure_utc(now),
+        if is_conflict:
+            return _conflict_job_response(job, plant.timezone)
+        if created:
+            db.commit()
+        return _accepted_job_response(job, plant.timezone, created=created)
+
+    try:
+        res = process_workforce_absence_event(
+            db,
+            employee_id=body.employee_id,
+            reason=body.reason,
+            idempotency_key=idem,
+            actor=actor,
+            now_utc=now,
+            plant_id=plant_id,
+            source_system=body.source_system,
+            planned=body.planned,
+            category=body.category,
         )
-    )
-    append_case_event(
-        db,
-        case,
-        event_kind="workforce_absence",
-        to_status="Pending Approval",
-        actor_role=actor.role,
-        actor_name=actor.actor_name,
-        summary=f"Absence logged for {emp.id}; {len(eligible)} eligible / {len(excluded)} excluded candidates evaluated.",
-        at_utc=now,
-    )
-    db.commit()
-    live_bus.publish("case_opened", {"case_id": case.id, "case_code": case.case_code})
-    return serialize_case_detail(db, case, plant.timezone)
+    except ValueError as exc:
+        raise HTTPException(status_code=404 if "not found" in str(exc).lower() else 400, detail=str(exc)) from exc
+    case = db.get(IncidentCase, res["case_id"])
+    if not case:
+        raise HTTPException(status_code=500, detail="Workforce case persistence failed")
+    detail = serialize_case_detail(db, case, plant.timezone)
+    detail["event_status"] = res["status"]
+    return detail
+
+
+@router.post("/workforce/events")
+def ingest_workforce_change_event(
+    body: WorkforceChangeEventRequest,
+    async_mode: bool = Query(default=False),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> Any:
+    """
+    Plant-scoped, idempotent workforce change and recovery event endpoint for:
+    - absence
+    - separation
+    - vendor_capacity_change
+    - return_from_absence
+    - vendor_recovery
+    Recalculates affected shift/line coverage and opens or reassesses cases when thresholds change.
+    """
+    plant = get_plant(db, plant_id)
+    default_now = ensure_utc(_sim_now(db, plant_id))
+    if async_mode:
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="workforce",
+            event_type="workforce_change",
+            idempotency_key=body.idempotency_key,
+            request_payload={
+                "payload": body.model_dump(mode="json"),
+                "default_now_utc": default_now.isoformat(),
+            },
+            actor=actor,
+            now_utc=utcnow(),
+        )
+        if is_conflict:
+            return _conflict_job_response(job, plant.timezone)
+        if created:
+            db.commit()
+        return _accepted_job_response(job, plant.timezone, created=created)
+
+    try:
+        res = process_workforce_change_event(
+            db,
+            payload=body,
+            actor=actor,
+            default_now_utc=default_now,
+            plant_id=plant_id,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "not found" in msg.lower() else 400, detail=msg) from exc
+    if res.get("case_id"):
+        case = db.get(IncidentCase, res["case_id"])
+        if case:
+            res["case"] = serialize_case_detail(db, case, plant.timezone)
+    if res.get("outcome") == "conflict":
+        return JSONResponse(status_code=409, content=res)
+    return res
 
 
 @router.get("/ehs/incidents")
-def list_ehs_incidents(db: Session = Depends(get_db)) -> dict[str, Any]:
-    plant = get_plant(db)
+def list_ehs_incidents(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = get_plant(db, plant_id)
     tz = plant.timezone
-    rows = db.scalars(select(EhsIncident).order_by(desc(EhsIncident.reported_at_utc))).all()
+    rows = db.scalars(
+        select(EhsIncident).where(EhsIncident.plant_id == plant_id).order_by(desc(EhsIncident.reported_at_utc))
+    ).all()
     return {
+        "plant_id": plant_id,
         "monitoring_mode": "Human-reported incidents & synthetic case evidence (no live CCTV monitoring in initial demo)",
         "incidents": [
             {
@@ -563,9 +681,40 @@ def list_ehs_incidents(db: Session = Depends(get_db)) -> dict[str, Any]:
 @router.post("/ehs/incidents")
 def report_ehs_incident(
     body: EhsReportRequest,
+    async_mode: bool = Query(default=False),
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
-) -> dict[str, Any]:
+) -> Any:
+    if async_mode:
+        plant = get_plant(db, plant_id)
+        zone = db.get(Zone, body.zone_id)
+        if not zone or zone.plant_id != plant_id:
+            raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'")
+        now = ensure_utc(_sim_now(db, plant_id))
+        idem = body.idempotency_key or f"ehs-{plant_id}-{body.zone_id}-{body.incident_type}-{int(now.timestamp())}"
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="ehs",
+            event_type="SAFETY_EMERGENCY" if body.severity == "Critical" else "SAFETY_HAZARD",
+            idempotency_key=idem,
+            request_payload={
+                "zone_id": body.zone_id,
+                "incident_type": body.incident_type,
+                "severity": body.severity,
+                "description": body.description,
+                "event_ts_utc": now.isoformat(),
+            },
+            actor=actor,
+            now_utc=utcnow(),
+        )
+        if is_conflict:
+            return _conflict_job_response(job, plant.timezone)
+        if created:
+            db.commit()
+        return _accepted_job_response(job, plant.timezone, created=created)
+
     try:
         case = open_ehs_human_case(
             db,
@@ -574,9 +723,11 @@ def report_ehs_incident(
             severity=body.severity,
             description=body.description,
             actor=actor,
-            now_utc=_sim_now(db),
+            now_utc=_sim_now(db, plant_id),
+            plant_id=plant_id,
+            idempotency_key=body.idempotency_key,
         )
-        plant = get_plant(db)
+        plant = get_plant(db, plant_id)
         return serialize_case_detail(db, case, plant.timezone)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -586,30 +737,45 @@ def report_ehs_incident(
 def clear_ehs_incident(
     ehs_id: str,
     capa_notes: str = "Hazard cleared and CAPA verified by EHS Officer.",
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
+    assert_can_execute(actor.role, "ehs")
     inc = db.get(EhsIncident, ehs_id)
-    if not inc:
-        raise HTTPException(status_code=404, detail="EHS incident not found")
-    now = _sim_now(db)
+    if not inc or inc.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="EHS incident not found for plant")
+    now = _sim_now(db, plant_id)
     inc.hazard_cleared = True
     inc.capa_status = "Closed"
     inc.capa_notes = capa_notes
     inc.cleared_at_utc = ensure_utc(now)
+    live_bus.emit_durable(
+        db,
+        event_type="ehs_cleared",
+        data={"plant_id": plant_id, "ehs_code": inc.ehs_code, "case_id": inc.case_id},
+        plant_id=plant_id,
+        case_id=inc.case_id,
+    )
     db.commit()
-    live_bus.publish("ehs_cleared", {"ehs_code": inc.ehs_code, "case_id": inc.case_id})
     return {"ehs_code": inc.ehs_code, "hazard_cleared": True, "capa_status": "Closed"}
 
 
 @router.get("/handovers")
-def list_handovers(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    plant = get_plant(db)
+def list_handovers(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> list[dict[str, Any]]:
+    plant = get_plant(db, plant_id)
     tz = plant.timezone
-    rows = db.scalars(select(ShiftHandover).order_by(desc(ShiftHandover.created_at_utc))).all()
+    rows = db.scalars(
+        select(ShiftHandover).where(ShiftHandover.plant_id == plant_id).order_by(desc(ShiftHandover.created_at_utc))
+    ).all()
     return [
         {
             "id": h.id,
+            "plant_id": h.plant_id,
             "handover_code": h.handover_code,
             "from_shift": h.from_shift,
             "to_shift": h.to_shift,
@@ -630,13 +796,15 @@ def list_handovers(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
 
 @router.post("/handovers")
 def create_handover(
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    ho = generate_shift_handover(db, actor=actor, now_utc=_sim_now(db))
-    plant = get_plant(db)
+    ho = generate_shift_handover(db, actor=actor, now_utc=_sim_now(db, plant_id), plant_id=plant_id)
+    plant = get_plant(db, plant_id)
     return {
         "id": ho.id,
+        "plant_id": ho.plant_id,
         "handover_code": ho.handover_code,
         "from_shift": ho.from_shift,
         "to_shift": ho.to_shift,

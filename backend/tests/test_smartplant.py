@@ -286,3 +286,209 @@ def test_all_four_domains_entry_points_and_llm_fallback(client: TestClient, monk
     assert chat.status_code == 200
     assert chat.json()["source"] == "deterministic_fallback"
     get_settings.cache_clear()
+
+
+def test_recommendations_options_and_unified_domain_idempotency(client: TestClient):
+    # Inject compressor fault -> check structured recommendations & options compared
+    r1 = client.post(
+        "/api/v1/events/utility",
+        json={"sensor_id": "S-AC-01-press", "values": [4.62, 4.59, 4.56], "idempotency_key": "ut-rec-1"},
+        headers={"X-Demo-Role": "Shift Lead"},
+    )
+    assert r1.status_code == 200
+    case_id = r1.json()["case_id"]
+    det = client.get(f"/api/v1/cases/{case_id}").json()
+    assert len(det["recommendations"]) >= 1
+    assert len(det["options_compared"]) >= 2
+    assert any(o.get("verdict") == "Recommended" for o in det["options_compared"])
+    for rec in det["recommendations"]:
+        for key in ("reason", "evidence_ids", "confidence", "expected_benefit", "risks_constraints", "owner_role", "deadline_utc", "approval_required"):
+            assert key in rec
+
+    # Energy domain idempotency
+    e1 = client.post(
+        "/api/v1/energy/trigger",
+        json={"measure_type": "tou_shift", "line_id": "LN-C", "idempotency_key": "en-idem-1"},
+        headers={"X-Demo-Role": "Energy Manager"},
+    )
+    e2 = client.post(
+        "/api/v1/energy/trigger",
+        json={"measure_type": "tou_shift", "line_id": "LN-C", "idempotency_key": "en-idem-1"},
+        headers={"X-Demo-Role": "Energy Manager"},
+    )
+    assert e1.status_code == 200 and e2.status_code == 200
+    assert e1.json()["id"] == e2.json()["id"]
+    assert e2.json()["event_status"] == "suppressed_duplicate"
+
+    # Workforce domain idempotency
+    w1 = client.post(
+        "/api/v1/workforce/absence",
+        json={"employee_id": "E006", "reason": "Medical appointment", "idempotency_key": "wf-idem-1"},
+        headers={"X-Demo-Role": "Workforce Manager"},
+    )
+    w2 = client.post(
+        "/api/v1/workforce/absence",
+        json={"employee_id": "E006", "reason": "Medical appointment", "idempotency_key": "wf-idem-1"},
+        headers={"X-Demo-Role": "Workforce Manager"},
+    )
+    assert w1.status_code == 200 and w2.status_code == 200
+    assert w1.json()["id"] == w2.json()["id"]
+    assert w2.json()["event_status"] == "suppressed_duplicate"
+
+    # EHS domain idempotency
+    eh1 = client.post(
+        "/api/v1/ehs/incidents",
+        json={"zone_id": "Z01", "incident_type": "Oil Spill", "severity": "High", "description": "Valve oil leak", "idempotency_key": "ehs-idem-1"},
+        headers={"X-Demo-Role": "EHS Officer"},
+    )
+    eh2 = client.post(
+        "/api/v1/ehs/incidents",
+        json={"zone_id": "Z01", "incident_type": "Oil Spill", "severity": "High", "description": "Valve oil leak", "idempotency_key": "ehs-idem-1"},
+        headers={"X-Demo-Role": "EHS Officer"},
+    )
+    assert eh1.status_code == 200 and eh2.status_code == 200
+    assert eh1.json()["id"] == eh2.json()["id"]
+
+
+def test_multiplant_scoping_value_summary_adapters_and_live_stream(client: TestClient):
+    # Ready + Plants + Adapters endpoints
+    ready = client.get("/api/v1/ready")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ready"
+    assert ready.json()["seeded_plants"] >= 2
+
+    plants = client.get("/api/v1/plants").json()
+    plant_ids = {p["id"] for p in plants}
+    assert {"PL-01", "PL-02"}.issubset(plant_ids)
+
+    adapters = client.get("/api/v1/adapters/contracts").json()
+    assert adapters["advisory_only"] is True
+    assert len(adapters["adapters"]) == 5
+
+    # Run compressed-air scenario on PL-02 (USD / America/Chicago)
+    r_p2 = client.post(
+        "/api/v1/replay/start",
+        json={"scenario_key": "compressor_full_recovery", "auto_complete": True},
+        headers={"X-Demo-Role": "Shift Lead", "X-Plant-Id": "PL-02"},
+    )
+    assert r_p2.status_code == 200
+    assert r_p2.json()["plant_id"] == "PL-02"
+    assert r_p2.json()["details"]["mv"][0]["status"] == "Verified"
+
+    p2_board = client.get("/api/v1/operations/board", headers={"X-Plant-Id": "PL-02"}).json()
+    assert p2_board["plant"]["currency_code"] == "USD"
+    assert p2_board["plant"]["currency_symbol"] == "$"
+    assert len(p2_board["cases"]) == 1
+    p2_case_id = p2_board["cases"][0]["id"]
+
+    # Tenant isolation: PL-02 case must NOT be readable under PL-01
+    cross = client.get(f"/api/v1/cases/{p2_case_id}", headers={"X-Plant-Id": "PL-01"})
+    assert cross.status_code == 404
+
+    # Value summary endpoint
+    val = client.get("/api/v1/operations/value-summary", headers={"X-Plant-Id": "PL-02"}).json()
+    assert val["currency_symbol"] == "$"
+    assert val["action_completion_pct"] >= 0.0
+    assert val["verified_savings_kwh"] > 0
+
+    # Continuous synthetic ticker toggle + tick test
+    live_on = client.post("/api/v1/replay/live", json={"active": True}, headers={"X-Plant-Id": "PL-02"})
+    assert live_on.status_code == 200
+    assert live_on.json()["live_stream_active"] is True
+
+    from app.db.session import SessionLocal
+    from app.services.replay_service import tick_live_stream
+    with SessionLocal() as db:
+        tick_res = tick_live_stream(db, plant_id="PL-02")
+        assert tick_res["ticked"] is True
+
+    live_off = client.post("/api/v1/replay/live", json={"active": False}, headers={"X-Plant-Id": "PL-02"})
+    assert live_off.status_code == 200
+    assert live_off.json()["live_stream_active"] is False
+
+
+def test_overdue_approval_and_sla_check_idempotency(client: TestClient):
+    from datetime import timedelta
+    from app.db.session import SessionLocal
+    from app.models import SimulationRun
+    from app.services.recovery_coordinator import check_and_escalate_slas
+
+    r = client.post(
+        "/api/v1/events/utility",
+        json={"sensor_id": "S-AC-01-press", "values": [4.75, 4.72, 4.70], "idempotency_key": "ut-sla-idem-1"},
+        headers={"X-Demo-Role": "Shift Lead"},
+    )
+    assert r.status_code == 200
+
+    with SessionLocal() as db:
+        sim = db.get(SimulationRun, "SIM-PL-01")
+        future_t = sim.sim_time_utc + timedelta(seconds=1200)
+        esc1 = check_and_escalate_slas(db, future_t, plant_id="PL-01")
+        db.commit()
+        assert len(esc1) >= 1
+        # Repeated SLA check at later time must not duplicate ack_breached escalation
+        esc2 = check_and_escalate_slas(db, future_t + timedelta(seconds=60), plant_id="PL-01")
+        db.commit()
+        assert not any(e["reason"] == "ack_sla_breached" for e in esc2)
+
+
+def test_tool_policy_value_provenance_reset_codes_and_pl02_domains(client: TestClient):
+    from app.models import WorkAction
+    from app.services.recovery_coordinator import record_work_action
+
+    # Unknown role rejected across protected read/mutation endpoints
+    bad_role = client.get("/api/v1/operations/value-summary", headers={"X-Demo-Role": "Unknown Role"})
+    assert bad_role.status_code == 403
+
+    # Trigger PL-02 compressor fault and verify backend blocks restricted action without Approved ApprovalRecord
+    r_p2 = client.post(
+        "/api/v1/events/utility",
+        json={"sensor_id": "S-P2-AC-01-press", "values": [4.7, 4.65, 4.6], "idempotency_key": "p2-ut-guard"},
+        headers={"X-Demo-Role": "Shift Lead", "X-Plant-Id": "PL-02"},
+    )
+    assert r_p2.status_code == 200
+    p2_case_id = r_p2.json()["case_id"]
+
+    # Seed repeatability + reset isolation: resetting PL-01 while PL-02 retains case must not collide on CS-/ACT- codes
+    with SessionLocal() as db:
+        seed_plant_data(db)
+        reset_runtime_state(db, plant_id="PL-01")
+        act = db.scalar(select(WorkAction).where(WorkAction.case_id == p2_case_id))
+        assert act is not None
+        act.status = "Assigned"  # simulate forced status bypass attempt without ApprovalRecord
+        db.flush()
+        with pytest.raises(ValueError, match="Approved"):
+            record_work_action(
+                db,
+                action_id=act.id,
+                operation="complete",
+                note="Attempt unapproved bypass",
+                actor=ActorContext("Maintenance Lead", "Elena Alvarez", "PL-02"),
+                now_utc=act.created_at_utc,
+                plant_id="PL-02",
+            )
+        db.rollback()
+
+    # PL-02 Workforce absence uses EmployeeSkill ('Press Operation') dynamically
+    wf_p2 = client.post(
+        "/api/v1/workforce/absence",
+        json={"employee_id": "P2-E003", "reason": "Press op shift cover", "idempotency_key": "p2-wf-cover"},
+        headers={"X-Demo-Role": "Workforce Manager", "X-Plant-Id": "PL-02"},
+    )
+    assert wf_p2.status_code == 200
+    assert wf_p2.json()["plant_id"] == "PL-02"
+    assert len(wf_p2.json()["workforce_candidates"]) >= 1
+
+    # PL-02 EHS report + Department Manager blocked from clearing hazards
+    ehs_p2 = client.post(
+        "/api/v1/ehs/incidents",
+        json={"zone_id": "P2-Z01", "incident_type": "Oil Leak", "severity": "High", "description": "Press bay floor", "idempotency_key": "p2-ehs-1"},
+        headers={"X-Demo-Role": "EHS Officer", "X-Plant-Id": "PL-02"},
+    )
+    assert ehs_p2.status_code == 200
+
+    # Value summary includes calculation provenance & never claims ROI
+    val = client.get("/api/v1/operations/value-summary", headers={"X-Plant-Id": "PL-02"}).json()
+    assert val["provenance"]["roi_claimed"] is False
+    assert val["provenance"]["evidence_refs_linked"] >= 1
+    assert val["provenance"]["tariff_basis"]["currency"] == "USD"

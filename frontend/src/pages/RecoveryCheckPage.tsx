@@ -8,7 +8,7 @@ import { Badge, statusVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function RecoveryCheckPage() {
-  const { board, role, refresh, showToast } = usePlant();
+  const { board, role, plantId, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const cases = board?.cases || [];
   const [selId, setSelId] = useState<string | null>(null);
@@ -18,18 +18,22 @@ export default function RecoveryCheckPage() {
   const activeId = selId || cases[0]?.id || null;
 
   useEffect(() => {
+    setSelId(null);
+  }, [plantId]);
+
+  useEffect(() => {
     if (activeId) {
-      api.getCase(activeId, role).then(setDetail).catch(() => setDetail(null));
+      api.getCase(activeId, role, plantId).then(setDetail).catch(() => setDetail(null));
     } else {
       setDetail(null);
     }
-  }, [activeId, board, role]);
+  }, [activeId, board, role, plantId]);
 
   const verify = async () => {
     if (!detail) return;
     setBusy(true);
     try {
-      const res = await api.verifyCase(detail.id, role);
+      const res = await api.verifyCase(detail.id, role, plantId);
       setDetail(res.case);
       await refresh();
       showToast(`Verification result: ${res.verification?.status}`);

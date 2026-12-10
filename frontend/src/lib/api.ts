@@ -16,12 +16,14 @@ const API_BASE = "/api/v1";
 async function request<T>(
   path: string,
   options: RequestInit = {},
-  role: string = "Shift Lead"
+  role: string = "Shift Lead",
+  plantId: string = "PL-01"
 ): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-Demo-Role": role,
     "X-Demo-Actor": role,
+    "X-Plant-Id": plantId,
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -44,17 +46,28 @@ async function request<T>(
 }
 
 export const api = {
-  health: () => request<any>("/health"),
-  operationsBoard: (role: string) => request<any>("/operations/board", {}, role),
-  listCases: (role: string) => request<any[]>("/cases", {}, role),
-  getCase: (id: string, role: string) => request<any>(`/cases/${encodeURIComponent(id)}`, {}, role),
-  ackCase: (id: string, role: string) =>
-    request<any>(`/cases/${encodeURIComponent(id)}/ack`, { method: "POST" }, role),
-  approveCase: (id: string, decision: string, comment: string, role: string) =>
+  health: (plantId: string = "PL-01") => request<any>("/health", {}, "Shift Lead", plantId),
+  ready: () => request<any>("/ready"),
+  listPlants: () => request<any[]>("/plants"),
+  adapterContracts: (role: string, plantId: string = "PL-01") =>
+    request<any>("/adapters/contracts", {}, role, plantId),
+  valueSummary: (role: string, plantId: string = "PL-01") =>
+    request<any>("/operations/value-summary", {}, role, plantId),
+
+  operationsBoard: (role: string, plantId: string = "PL-01") =>
+    request<any>("/operations/board", {}, role, plantId),
+  listCases: (role: string, plantId: string = "PL-01") =>
+    request<any[]>("/cases", {}, role, plantId),
+  getCase: (id: string, role: string, plantId: string = "PL-01") =>
+    request<any>(`/cases/${encodeURIComponent(id)}`, {}, role, plantId),
+  ackCase: (id: string, role: string, plantId: string = "PL-01") =>
+    request<any>(`/cases/${encodeURIComponent(id)}/ack`, { method: "POST" }, role, plantId),
+  approveCase: (id: string, decision: string, comment: string, role: string, plantId: string = "PL-01") =>
     request<any>(
       `/cases/${encodeURIComponent(id)}/approve`,
       { method: "POST", body: JSON.stringify({ decision, comment }) },
-      role
+      role,
+      plantId
     ),
   updateAction: (
     caseId: string,
@@ -62,7 +75,8 @@ export const api = {
     operation: string,
     note: string,
     role: string,
-    evidenceDesc?: string
+    evidenceDesc?: string,
+    plantId: string = "PL-01"
   ) =>
     request<any>(
       `/cases/${encodeURIComponent(caseId)}/actions/${encodeURIComponent(actionId)}`,
@@ -70,83 +84,131 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ operation, note, evidence_desc: evidenceDesc }),
       },
-      role
+      role,
+      plantId
     ),
-  verifyCase: (id: string, role: string) =>
-    request<any>(`/cases/${encodeURIComponent(id)}/verify`, { method: "POST" }, role),
-  actionQueue: (role: string) => request<any>("/actions/queue", {}, role),
-  checkSlas: (role: string) => request<any>("/slas/check", { method: "POST" }, role),
+  verifyCase: (id: string, role: string, plantId: string = "PL-01") =>
+    request<any>(`/cases/${encodeURIComponent(id)}/verify`, { method: "POST" }, role, plantId),
+  actionQueue: (role: string, plantId: string = "PL-01") =>
+    request<any>("/actions/queue", {}, role, plantId),
+  checkSlas: (role: string, plantId: string = "PL-01") =>
+    request<any>("/slas/check", { method: "POST" }, role, plantId),
 
-  injectUtility: (payload: any, role: string) =>
-    request<any>("/events/utility", { method: "POST", body: JSON.stringify(payload) }, role),
+  injectUtility: (payload: any, role: string, plantId: string = "PL-01") =>
+    request<any>("/events/utility", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
 
-  energyOverview: (role: string) => request<any>("/energy/overview", {}, role),
-  evaluateMv: (mvId: string, forceInsufficient: boolean, role: string) =>
+  energyOverview: (role: string, plantId: string = "PL-01") =>
+    request<any>("/energy/overview", {}, role, plantId),
+  evaluateMv: (mvId: string, forceInsufficient: boolean, role: string, plantId: string = "PL-01") =>
     request<any>(
       `/energy/mv/${encodeURIComponent(mvId)}/evaluate?force_insufficient_window=${forceInsufficient}`,
       { method: "POST" },
-      role
+      role,
+      plantId
     ),
-  triggerEnergy: (payload: any, role: string) =>
-    request<any>("/energy/trigger", { method: "POST", body: JSON.stringify(payload) }, role),
+  triggerEnergy: (payload: any, role: string, plantId: string = "PL-01") =>
+    request<any>("/energy/trigger", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
 
-  workforceOverview: (shiftId: string | null, role: string) =>
-    request<any>(`/workforce/overview${shiftId ? `?shift_id=${shiftId}` : ""}`, {}, role),
-  searchCandidates: (skill: string, shiftId: string, lineId: string, needLoto: boolean, role: string) =>
+  workforceOverview: (shiftId: string | null, role: string, plantId: string = "PL-01") =>
+    request<any>(`/workforce/overview${shiftId ? `?shift_id=${shiftId}` : ""}`, {}, role, plantId),
+  searchCandidates: (
+    skill: string,
+    shiftId: string,
+    lineId: string,
+    needLoto: boolean,
+    role: string,
+    plantId: string = "PL-01"
+  ) =>
     request<any>(
       `/workforce/candidates?skill=${encodeURIComponent(skill)}&shift_id=${encodeURIComponent(shiftId)}&line_id=${encodeURIComponent(lineId)}&need_loto=${needLoto}`,
       {},
-      role
+      role,
+      plantId
     ),
-  reportAbsence: (employeeId: string, reason: string, role: string) =>
+  reportAbsence: (employeeId: string, reason: string, role: string, plantId: string = "PL-01") =>
     request<any>(
       "/workforce/absence",
       { method: "POST", body: JSON.stringify({ employee_id: employeeId, reason }) },
-      role
+      role,
+      plantId
     ),
 
-  ehsIncidents: (role: string) => request<any>("/ehs/incidents", {}, role),
-  reportEhs: (payload: any, role: string) =>
-    request<any>("/ehs/incidents", { method: "POST", body: JSON.stringify(payload) }, role),
-  clearEhs: (ehsId: string, role: string) =>
-    request<any>(`/ehs/incidents/${encodeURIComponent(ehsId)}/clear`, { method: "POST" }, role),
+  ehsIncidents: (role: string, plantId: string = "PL-01") =>
+    request<any>("/ehs/incidents", {}, role, plantId),
+  reportEhs: (payload: any, role: string, plantId: string = "PL-01") =>
+    request<any>("/ehs/incidents", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
+  clearEhs: (ehsId: string, role: string, plantId: string = "PL-01") =>
+    request<any>(`/ehs/incidents/${encodeURIComponent(ehsId)}/clear`, { method: "POST" }, role, plantId),
 
-  listHandovers: (role: string) => request<any[]>("/handovers", {}, role),
-  createHandover: (role: string) => request<any>("/handovers", { method: "POST" }, role),
+  listHandovers: (role: string, plantId: string = "PL-01") =>
+    request<any[]>("/handovers", {}, role, plantId),
+  createHandover: (role: string, plantId: string = "PL-01") =>
+    request<any>("/handovers", { method: "POST" }, role, plantId),
 
-  scenarios: (role: string) => request<any[]>("/replay/scenarios", {}, role),
-  replayState: (role: string) => request<any>("/replay/state", {}, role),
-  replayStart: (scenarioKey: string, autoComplete: boolean, role: string) =>
+  scenarios: (role: string, plantId: string = "PL-01") =>
+    request<any[]>("/replay/scenarios", {}, role, plantId),
+  replayState: (role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/state", {}, role, plantId),
+  replayStart: (scenarioKey: string, autoComplete: boolean, role: string, plantId: string = "PL-01") =>
     request<any>(
       "/replay/start",
       { method: "POST", body: JSON.stringify({ scenario_key: scenarioKey, auto_complete: autoComplete }) },
-      role
+      role,
+      plantId
     ),
-  replayStep: (role: string) => request<any>("/replay/step", { method: "POST" }, role),
-  replayPause: (role: string) => request<any>("/replay/pause", { method: "POST" }, role),
-  replayResume: (role: string) => request<any>("/replay/resume", { method: "POST" }, role),
-  replayReset: (role: string) => request<any>("/replay/reset", { method: "POST" }, role),
+  replayStep: (role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/step", { method: "POST" }, role, plantId),
+  replayPause: (role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/pause", { method: "POST" }, role, plantId),
+  replayResume: (role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/resume", { method: "POST" }, role, plantId),
+  replayReset: (role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/reset", { method: "POST" }, role, plantId),
+  toggleLiveStream: (active: boolean, role: string, plantId: string = "PL-01") =>
+    request<any>("/replay/live", { method: "POST", body: JSON.stringify({ active }) }, role, plantId),
 
-  getConfig: (role: string) => request<any>("/config", {}, role),
-  updateThreshold: (key: string, valueNum: number | null, valueText: string | null, role: string) =>
+  getConfig: (role: string, plantId: string = "PL-01") =>
+    request<any>("/config", {}, role, plantId),
+  updateThreshold: (
+    key: string,
+    valueNum: number | null,
+    valueText: string | null,
+    role: string,
+    plantId: string = "PL-01"
+  ) =>
     request<any>(
       "/config/thresholds",
       { method: "PUT", body: JSON.stringify({ key, value_num: valueNum, value_text: valueText }) },
-      role
+      role,
+      plantId
     ),
-  updatePriorityWeights: (weights: any, role: string) =>
-    request<any>("/config/priority-weights", { method: "PUT", body: JSON.stringify(weights) }, role),
-  updateMeterBoundary: (id: string, supportsIdle: boolean, supportsMv: boolean, role: string) =>
+  updatePriorityWeights: (weights: any, role: string, plantId: string = "PL-01") =>
+    request<any>("/config/priority-weights", { method: "PUT", body: JSON.stringify(weights) }, role, plantId),
+  updateMeterBoundary: (
+    id: string,
+    supportsIdle: boolean,
+    supportsMv: boolean,
+    role: string,
+    plantId: string = "PL-01"
+  ) =>
     request<any>(
       `/config/meter-boundaries/${encodeURIComponent(id)}`,
       { method: "PUT", body: JSON.stringify({ supports_idle_calc: supportsIdle, supports_mv: supportsMv }) },
-      role
+      role,
+      plantId
     ),
 
-  copilotChat: (message: string, caseId: string | null, sessionId: string | null, role: string) =>
+  copilotChat: (
+    message: string,
+    caseId: string | null,
+    sessionId: string | null,
+    role: string,
+    plantId: string = "PL-01"
+  ) =>
     request<any>(
       "/copilot/chat",
       { method: "POST", body: JSON.stringify({ message, case_id: caseId, session_id: sessionId }) },
-      role
+      role,
+      plantId
     ),
 };

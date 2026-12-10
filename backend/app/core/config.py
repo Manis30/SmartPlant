@@ -1,8 +1,12 @@
+import json
+import os
+import socket
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Literal
+from urllib.parse import urlparse
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -40,6 +44,181 @@ class Settings(BaseSettings):
         default="http://localhost:5173,http://127.0.0.1:5173",
         alias="CORS_ORIGINS",
     )
+
+    # Process role & dedicated PostgreSQL EventIngestJob worker settings
+    process_role: Literal["all", "web", "worker"] = Field(default="all", alias="PROCESS_ROLE")
+    enable_in_process_ingest_worker: bool | None = Field(
+        default=None,
+        alias="ENABLE_IN_PROCESS_INGEST_WORKER",
+    )
+    enable_live_ticker: bool | None = Field(default=None, alias="ENABLE_LIVE_TICKER")
+
+    worker_id: str = Field(default="", alias="WORKER_ID", max_length=64)
+    worker_concurrency: int = Field(default=2, ge=1, le=32, alias="WORKER_CONCURRENCY")
+    worker_poll_interval_seconds: float = Field(
+        default=1.0, ge=0.1, le=60.0, alias="WORKER_POLL_INTERVAL_SECONDS"
+    )
+    worker_batch_limit: int = Field(default=10, ge=1, le=100, alias="WORKER_BATCH_LIMIT")
+    worker_lease_seconds: int = Field(default=60, ge=15, le=3600, alias="WORKER_LEASE_SECONDS")
+    worker_max_attempts: int = Field(default=3, ge=1, le=20, alias="WORKER_MAX_ATTEMPTS")
+    worker_shutdown_grace_seconds: float = Field(
+        default=15.0, ge=1.0, le=300.0, alias="WORKER_SHUTDOWN_GRACE_SECONDS"
+    )
+    worker_heartbeat_interval_seconds: float = Field(
+        default=10.0, ge=1.0, le=120.0, alias="WORKER_HEARTBEAT_INTERVAL_SECONDS"
+    )
+
+    # Durable SSE LiveStreamOutbox retention & pruning settings
+    outbox_retention_hours: int = Field(default=24, ge=1, le=720, alias="OUTBOX_RETENTION_HOURS")
+    outbox_retention_max_rows_per_plant: int = Field(
+        default=5000, ge=100, le=500000, alias="OUTBOX_RETENTION_MAX_ROWS_PER_PLANT"
+    )
+    outbox_prune_batch_size: int = Field(default=500, ge=10, le=5000, alias="OUTBOX_PRUNE_BATCH_SIZE")
+    outbox_prune_interval_seconds: int = Field(
+        default=300, ge=10, le=3600, alias="OUTBOX_PRUNE_INTERVAL_SECONDS"
+    )
+
+    # Authentication & generic OIDC/JWT settings
+    auth_mode: Literal["demo", "oidc"] = Field(default="demo", alias="AUTH_MODE")
+    allow_demo_auth: bool = Field(default=True, alias="ALLOW_DEMO_AUTH")
+    oidc_issuer: str = Field(default="", alias="OIDC_ISSUER")
+    oidc_audience: str = Field(default="", alias="OIDC_AUDIENCE")
+    oidc_jwks_url: str = Field(default="", alias="OIDC_JWKS_URL")
+    oidc_algorithms: str = Field(default="RS256,ES256,PS256", alias="OIDC_ALGORITHMS")
+    oidc_jwks_timeout_seconds: float = Field(
+        default=5.0, ge=1.0, le=30.0, alias="OIDC_JWKS_TIMEOUT_SECONDS"
+    )
+    oidc_jwks_cache_ttl_seconds: int = Field(
+        default=300, ge=30, le=86400, alias="OIDC_JWKS_CACHE_TTL_SECONDS"
+    )
+    oidc_clock_skew_seconds: int = Field(
+        default=30, ge=0, le=120, alias="OIDC_CLOCK_SKEW_SECONDS"
+    )
+    oidc_subject_claim: str = Field(default="sub", alias="OIDC_SUBJECT_CLAIM")
+    oidc_name_claim: str = Field(default="name", alias="OIDC_NAME_CLAIM")
+    oidc_role_claim: str = Field(default="role", alias="OIDC_ROLE_CLAIM")
+    oidc_roles_claim: str = Field(default="roles", alias="OIDC_ROLES_CLAIM")
+    oidc_plants_claim: str = Field(default="plant_ids", alias="OIDC_PLANTS_CLAIM")
+    oidc_role_mapping_json: str = Field(default="{}", alias="OIDC_ROLE_MAPPING_JSON")
+    oidc_allow_unmapped_groups: bool = Field(default=False, alias="OIDC_ALLOW_UNMAPPED_GROUPS")
+    oidc_sse_cookie_name: str = Field(default="smartplant_sse_token", alias="OIDC_SSE_COOKIE_NAME")
+    oidc_sse_cookie_samesite: Literal["lax", "strict"] = Field(
+        default="lax", alias="OIDC_SSE_COOKIE_SAMESITE"
+    )
+    oidc_sse_cookie_secure: bool | None = Field(default=None, alias="OIDC_SSE_COOKIE_SECURE")
+
+    @model_validator(mode="after")
+    def _validate_process_and_worker_config(self) -> "Settings":
+        if self.worker_lease_seconds < self.worker_heartbeat_interval_seconds:
+            raise ValueError(
+                "WORKER_LEASE_SECONDS must be greater than or equal to WORKER_HEARTBEAT_INTERVAL_SECONDS."
+            )
+        if self.process_role == "worker" and self.enable_live_ticker is True:
+            raise ValueError(
+                "PROCESS_ROLE=worker never runs the live-stream ticker; leave ENABLE_LIVE_TICKER unset/false for worker processes."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_auth_config(self) -> "Settings":
+        env = self.app_env.strip().lower()
+        if env == "production":
+            if self.auth_mode != "oidc":
+                raise ValueError(
+                    "APP_ENV=production requires AUTH_MODE=oidc; demo authentication cannot run in production."
+                )
+            if self.allow_demo_auth:
+                raise ValueError(
+                    "APP_ENV=production requires ALLOW_DEMO_AUTH=false; demo headers are prohibited in production."
+                )
+
+        allowed_algs = {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"}
+        algs = self.oidc_algorithms_list
+        if not algs:
+            raise ValueError("OIDC_ALGORITHMS must contain at least one asymmetric signing algorithm.")
+        invalid_algs = [a for a in algs if a not in allowed_algs]
+        if invalid_algs:
+            raise ValueError(
+                f"OIDC_ALGORITHMS contains disallowed/unsupported algorithm(s): {invalid_algs}. "
+                f"Allowed asymmetric algorithms: {sorted(allowed_algs)}."
+            )
+
+        _ = self.oidc_role_mapping  # Validate JSON structure early
+
+        if self.auth_mode == "oidc":
+            if not self.oidc_issuer.strip():
+                raise ValueError("OIDC_ISSUER is required when AUTH_MODE=oidc.")
+            if not self.oidc_audience.strip():
+                raise ValueError("OIDC_AUDIENCE is required when AUTH_MODE=oidc.")
+            jwks_url = self.oidc_jwks_url.strip()
+            if not jwks_url:
+                raise ValueError("OIDC_JWKS_URL is required when AUTH_MODE=oidc.")
+            parsed = urlparse(jwks_url)
+            if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+                raise ValueError("OIDC_JWKS_URL must be a valid http(s) URL.")
+            if env == "production" and parsed.scheme != "https":
+                raise ValueError("OIDC_JWKS_URL must use HTTPS when APP_ENV=production.")
+        return self
+
+    @property
+    def demo_auth_enabled(self) -> bool:
+        return (
+            self.app_env.strip().lower() != "production"
+            and self.auth_mode == "demo"
+            and bool(self.allow_demo_auth)
+        )
+
+    @property
+    def oidc_algorithms_list(self) -> List[str]:
+        return [a.strip() for a in self.oidc_algorithms.split(",") if a.strip()]
+
+    @property
+    def oidc_role_mapping(self) -> dict[str, str]:
+        raw = self.oidc_role_mapping_json.strip() or "{}"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("OIDC_ROLE_MAPPING_JSON must be valid JSON.") from exc
+        if not isinstance(parsed, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in parsed.items()
+        ):
+            raise ValueError("OIDC_ROLE_MAPPING_JSON must be a JSON object mapping string claims to SmartPlant roles.")
+        return {k.strip(): v.strip() for k, v in parsed.items() if k.strip() and v.strip()}
+
+    @property
+    def sse_cookie_secure_effective(self) -> bool:
+        if self.oidc_sse_cookie_secure is not None:
+            return bool(self.oidc_sse_cookie_secure)
+        return self.app_env.strip().lower() == "production"
+
+    @property
+    def in_process_worker_enabled(self) -> bool:
+        """Controls only FastAPI's optional in-process EventIngestJob loop (always False when PROCESS_ROLE=worker)."""
+        if self.process_role == "worker":
+            return False
+        if self.enable_in_process_ingest_worker is not None:
+            return bool(self.enable_in_process_ingest_worker)
+        return self.process_role == "all"
+
+    @property
+    def dedicated_worker_enabled(self) -> bool:
+        """True when standalone 'python -m app.worker' is permitted to run continuously."""
+        return self.process_role in {"all", "worker"}
+
+    @property
+    def live_ticker_enabled(self) -> bool:
+        if self.process_role == "worker":
+            return False
+        if self.enable_live_ticker is not None:
+            return bool(self.enable_live_ticker)
+        return self.process_role == "all"
+
+    def resolved_worker_id(self, prefix: str = "worker") -> str:
+        explicit = self.worker_id.strip()
+        if explicit:
+            return explicit[:64]
+        host = socket.gethostname() or "local"
+        return f"{prefix}-{host}-{os.getpid()}"[:64]
 
     @property
     def cors_origin_list(self) -> List[str]:

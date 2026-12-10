@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,12 +20,33 @@ class AppUser(Base):
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class IdentityPlantEntitlement(Base):
+    """Server-side OIDC identity (issuer + subject) to plant_id and role entitlement mapping."""
+
+    __tablename__ = "identity_plant_entitlements"
+    __table_args__ = (
+        UniqueConstraint("issuer", "subject", "plant_id", name="uq_identity_plant_entitlement"),
+        Index("ix_identity_entitlement_lookup", "issuer", "subject", "is_active"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    issuer: Mapped[str] = mapped_column(String(255), nullable=False)
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class AppRolePermission(Base):
     __tablename__ = "app_role_permissions"
+    __table_args__ = (UniqueConstraint("plant_id", "role", name="uq_app_role_perm_plant_role"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False)
-    role: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    role: Mapped[str] = mapped_column(String(64), nullable=False)
     ui_group: Mapped[str] = mapped_column(String(32), nullable=False)
     approval_level: Mapped[int] = mapped_column(Integer, default=0)
     can_approve: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -36,6 +57,16 @@ class AppRolePermission(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index(
+            "uq_notifications_plant_case_subject",
+            "plant_id",
+            "case_id",
+            "subject",
+            unique=True,
+            postgresql_where=text("case_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
@@ -117,6 +148,8 @@ class SimulationRun(Base):
     status: Mapped[str] = mapped_column(String(24), default="running")  # idle, running, paused, completed
     sim_time_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     step_index: Mapped[int] = mapped_column(Integer, default=0)
+    live_stream_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    tick_interval_s: Mapped[float] = mapped_column(Float, default=2.0)
     log_entries: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

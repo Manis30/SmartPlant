@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -87,3 +87,98 @@ class SourceEvent(Base):
     case_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     config_version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class EventIngestJob(Base):
+    """Durable PostgreSQL-backed event ingestion queue for bounded retries, lease recovery, and dead-letter visibility."""
+
+    __tablename__ = "event_ingest_jobs"
+    __table_args__ = (
+        Index(
+            "uq_ingest_jobs_plant_domain_key",
+            "plant_id",
+            "source_domain",
+            "idempotency_key",
+            unique=True,
+        ),
+        Index("ix_ingest_jobs_due", "status", "available_at_utc"),
+        Index("ix_ingest_jobs_lease", "status", "locked_until_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    source_domain: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    actor_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)  # queued, processing, retrying, succeeded, failed_terminal, conflict_rejected
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    available_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    locked_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    locked_until_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    case_id: Mapped[str | None] = mapped_column(ForeignKey("incident_cases.id"), nullable=True, index=True)
+    agent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    result_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    started_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class WorkerHeartbeat(Base):
+    """Sanitized PostgreSQL liveness signal for in-process or standalone EventIngestJob workers."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    process_role: Mapped[str] = mapped_column(String(24), nullable=False)  # worker, in_process
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)  # running, draining, stopped, error
+    concurrency: Mapped[int] = mapped_column(Integer, default=1)
+    poll_interval_seconds: Mapped[float] = mapped_column(Float, default=1.0)
+    lease_seconds: Mapped[int] = mapped_column(Integer, default=60)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    jobs_processed: Mapped[int] = mapped_column(Integer, default=0)
+    jobs_failed: Mapped[int] = mapped_column(Integer, default=0)
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_heartbeat_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    stopped_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LiveStreamOutbox(Base):
+    """Durable plant-scoped SSE outbox providing monotonic Last-Event-ID cursors and replay."""
+
+    __tablename__ = "live_stream_outbox"
+    __table_args__ = (
+        Index("ix_live_outbox_plant_id_seq", "plant_id", "id"),
+        Index("ix_live_outbox_plant_created_id", "plant_id", "created_at_utc", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    case_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    source_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    audit_event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ingest_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class LiveStreamWatermark(Base):
+    """Per-plant retained cursor watermark updated atomically during LiveStreamOutbox pruning."""
+
+    __tablename__ = "live_stream_watermarks"
+
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), primary_key=True)
+    pruned_through_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    pruned_total: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    last_pruned_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 export default function IncidentWorkspacePage() {
   const { caseId } = useParams();
   const navigate = useNavigate();
-  const { board, role, refresh, showToast } = usePlant();
+  const { board, role, plantId, currencySymbol, refresh, showToast } = usePlant();
   const [detail, setDetail] = useState<any | null>(null);
   const [comment, setComment] = useState("");
   const [actionNote, setActionNote] = useState("");
@@ -19,10 +19,11 @@ export default function IncidentWorkspacePage() {
 
   const cases = board?.cases || [];
   const activeId = caseId || cases[0]?.id || null;
+  const sym = detail?.currency_symbol || currencySymbol;
 
   const loadDetail = async (id: string) => {
     try {
-      const d = await api.getCase(id, role);
+      const d = await api.getCase(id, role, plantId);
       setDetail(d);
     } catch {
       setDetail(null);
@@ -35,7 +36,7 @@ export default function IncidentWorkspacePage() {
     } else {
       setDetail(null);
     }
-  }, [activeId, board]);
+  }, [activeId, board, plantId]);
 
   const runAction = async (fn: () => Promise<any>, msg: string) => {
     setBusy(true);
@@ -113,7 +114,7 @@ export default function IncidentWorkspacePage() {
                       size="sm"
                       variant="default"
                       disabled={busy}
-                      onClick={() => runAction(() => api.ackCase(detail.id, role), "Ownership acknowledged")}
+                      onClick={() => runAction(() => api.ackCase(detail.id, role, plantId), "Ownership acknowledged")}
                     >
                       <Check className="w-3.5 h-3.5" /> Acknowledge Ownership
                     </Button>
@@ -122,7 +123,7 @@ export default function IncidentWorkspacePage() {
                     size="sm"
                     variant="outline"
                     disabled={busy}
-                    onClick={() => runAction(() => api.verifyCase(detail.id, role), "Recovery verification executed")}
+                    onClick={() => runAction(() => api.verifyCase(detail.id, role, plantId), "Recovery verification executed")}
                   >
                     Run Recovery Verification
                   </Button>
@@ -149,6 +150,76 @@ export default function IncidentWorkspacePage() {
               )}
             </CardContent>
           </Card>
+
+          {/* Agent Recommendations & Recovery Options Compared */}
+          {(detail.recommendations?.length > 0 || detail.options_compared?.length > 0) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card>
+                <CardHeader>
+                  <CardTitle>Structured Agent Recommendations (Allow-List & Approval Gated)</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  {(detail.recommendations || []).map((rec: any) => (
+                    <div key={rec.id} className="p-2.5 rounded-md border border-border bg-secondary/35 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 justify-between">
+                        <span className="font-semibold text-primary">{rec.id} · {rec.title}</span>
+                        <div className="flex items-center gap-1">
+                          <Badge variant={rec.approval_required ? "warn" : "ok"}>
+                            {rec.approval_required ? `Approval: ${rec.restricted_action_type || "restricted"}` : "Auto Digital Allowed"}
+                          </Badge>
+                          <Badge variant="default">{Math.round((rec.confidence || 0) * 100)}% conf</Badge>
+                        </div>
+                      </div>
+                      <div>{rec.reason}</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-muted-foreground">
+                        <div>Expected Benefit: <span className="text-emerald-300">{rec.expected_benefit}</span></div>
+                        <div>Risks / Constraints: <span className="text-amber-300">{rec.risks_constraints}</span></div>
+                        <div>Owner: <span className="text-foreground">{rec.owner_name || rec.owner_role} ({rec.owner_role})</span></div>
+                        <div>Deadline: <span className="text-foreground font-mono">{fmtLocalDateTime(rec.deadline_utc)}</span></div>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        Evidence: {(rec.evidence_ids || []).join(", ") || "rule evaluation"}
+                      </div>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader><CardTitle>Feasible Recovery Options Compared</CardTitle></CardHeader>
+                <CardContent>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="text-left text-[11px] text-muted-foreground border-b border-border">
+                        <tr>
+                          <th className="py-1.5">Option</th>
+                          <th>Downtime</th>
+                          <th>Est. Exposure</th>
+                          <th>Risk / Tradeoff</th>
+                          <th>Verdict</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/50">
+                        {(detail.options_compared || []).map((opt: any, idx: number) => (
+                          <tr key={idx} className={opt.verdict === "Recommended" ? "bg-primary/10" : ""}>
+                            <td className="py-1.5 pr-2 font-medium">{opt.option}</td>
+                            <td className="font-mono">{opt.est_downtime_min ?? "—"}m</td>
+                            <td className="font-mono">{sym}{Number(opt.est_cost_exposure ?? 0).toLocaleString()}</td>
+                            <td className="text-[11px] text-muted-foreground">{opt.risk}</td>
+                            <td>
+                              <Badge variant={opt.verdict === "Recommended" ? "ok" : "warn"}>
+                                {opt.verdict}
+                              </Badge>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          )}
 
           {/* Priority Ranking Breakdown + Affected Lines & Orders */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -194,7 +265,7 @@ export default function IncidentWorkspacePage() {
                     </div>
                     <div className="text-right">
                       <Badge variant={o.urgency_tier === "Critical" ? "bad" : "warn"}>{o.urgency_tier}</Badge>
-                      <div className="text-[11px] text-muted-foreground mt-0.5">₹{o.revenue_per_hour_inr.toLocaleString()}/h</div>
+                      <div className="text-[11px] text-muted-foreground mt-0.5">{sym}{o.revenue_per_hour_inr.toLocaleString()}/h</div>
                     </div>
                   </div>
                 ))}
@@ -232,7 +303,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "approve", comment || "Approved under LOTO", role),
+                                () => api.approveCase(detail.id, "approve", comment || "Approved under LOTO", role, plantId),
                                 "Restricted action approved"
                               )
                             }
@@ -245,7 +316,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "revise", comment || "Clarify isolation boundary", role),
+                                () => api.approveCase(detail.id, "revise", comment || "Clarify isolation boundary", role, plantId),
                                 "Revision requested"
                               )
                             }
@@ -258,7 +329,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "reject", comment || "Rejected", role),
+                                () => api.approveCase(detail.id, "reject", comment || "Rejected", role, plantId),
                                 "Plan rejected"
                               )
                             }
@@ -270,7 +341,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "escalate", comment || "Escalate to next level", role),
+                                () => api.approveCase(detail.id, "escalate", comment || "Escalate to next level", role, plantId),
                                 "Escalated approval"
                               )
                             }
@@ -318,7 +389,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.updateAction(detail.id, act.id, "start", actionNote || "Started work under LOTO", role),
+                                () => api.updateAction(detail.id, act.id, "start", actionNote || "Started work under LOTO", role, undefined, plantId),
                                 `${act.action_code} started`
                               )
                             }
@@ -339,7 +410,8 @@ export default function IncidentWorkspacePage() {
                                   "complete",
                                   actionNote || "Maintenance completed & leak repaired",
                                   role,
-                                  actionNote || "Field inspection & pressure test log"
+                                  actionNote || "Field inspection & pressure test log",
+                                  plantId
                                 ),
                               `${act.action_code} completed`
                             )
@@ -353,7 +425,7 @@ export default function IncidentWorkspacePage() {
                           disabled={busy}
                           onClick={() =>
                             runAction(
-                              () => api.updateAction(detail.id, act.id, "fail", actionNote || "Field check failed", role),
+                              () => api.updateAction(detail.id, act.id, "fail", actionNote || "Field check failed", role, undefined, plantId),
                               `${act.action_code} marked failed`
                             )
                           }

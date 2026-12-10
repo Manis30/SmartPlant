@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.orm import Session
 
+from app.adapters.contracts import ADAPTER_CATALOG
 from app.core.config import get_settings
-from app.core.security import ActorContext, resolve_actor
+from app.core.security import ActorContext, resolve_actor, resolve_plant_id
 from app.core.time_utils import to_plant_local_iso
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.models import (
     Alarm,
     AppRolePermission,
@@ -32,49 +34,316 @@ from app.models import (
     WorkAction,
     Zone,
 )
-from app.services.event_bus import live_bus
+from app.services.event_bus import (
+    build_resync_payload,
+    fetch_outbox_events,
+    format_resync_sse_frame,
+    format_sse_frame,
+    get_outbox_cursor_bounds,
+    is_cursor_expired,
+    live_bus,
+    serialize_outbox_item,
+)
+from app.services.event_ingest_queue import get_worker_health_summary
+from app.services.recovery_coordinator import compute_plant_value_summary
 from app.services.serializers import serialize_case_summary
 
 router = APIRouter()
 
 
 @router.get("/health")
-def health(db: Session = Depends(get_db)) -> dict[str, Any]:
+def health(
+    plant_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     settings = get_settings()
-    plant = db.get(Plant, "PL-01")
-    sensor_count = db.scalar(select(func.count(TagMapping.id))) or 0
+    requested_pid = (plant_id or "PL-01").strip()[:32]
+    plant = db.get(Plant, requested_pid) or db.get(Plant, "PL-01")
+    sensor_count = db.scalar(select(func.count(TagMapping.id)).where(TagMapping.plant_id == (plant.id if plant else requested_pid))) or 0
+    worker_summary = get_worker_health_summary(db)
     return {
         "status": "ok",
         "database": "connected",
         "plant_id": plant.id if plant else None,
         "plant_timezone": plant.timezone if plant else settings.plant_timezone,
+        "currency_code": plant.currency_code if plant else "INR",
+        "currency_symbol": plant.currency_symbol if plant else "₹",
         "sensor_count": sensor_count,
+        "auth_mode": settings.auth_mode,
+        "demo_auth_enabled": settings.demo_auth_enabled,
         "domo_configured": settings.domo_configured,
         "domo_model": settings.domo_model,
+        "process_role": settings.process_role,
+        "in_process_worker_enabled": settings.in_process_worker_enabled,
+        "live_ticker_enabled": settings.live_ticker_enabled,
+        "active_ingest_workers": worker_summary["active_workers"],
         "advisory_only": True,
         "synthetic_demo": True,
     }
 
 
+@router.get("/ready")
+def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
+    settings = get_settings()
+    try:
+        db.execute(text("SELECT 1"))
+        plant_count = db.scalar(select(func.count(Plant.id))) or 0
+        if plant_count == 0:
+            raise HTTPException(status_code=503, detail="Database connected but no plants are seeded.")
+        worker_summary = get_worker_health_summary(db)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Readiness check failed ({type(exc).__name__}): database or seed unavailable.",
+        ) from exc
+    return {
+        "status": "ready",
+        "database": "ready",
+        "seeded_plants": plant_count,
+        "domo_configured": settings.domo_configured,
+        "process_role": settings.process_role,
+        "in_process_worker_enabled": settings.in_process_worker_enabled,
+        "live_ticker_enabled": settings.live_ticker_enabled,
+        "active_ingest_workers": worker_summary["active_workers"],
+        "advisory_only": True,
+        "synthetic_demo": True,
+    }
+
+
+@router.get("/events/workers")
+def list_ingest_workers(
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Read-only sanitized health/heartbeat view of active and recent PostgreSQL EventIngestJob workers."""
+    settings = get_settings()
+    summary = get_worker_health_summary(db)
+    return {
+        "process_role": settings.process_role,
+        "in_process_worker_enabled": settings.in_process_worker_enabled,
+        "live_ticker_enabled": settings.live_ticker_enabled,
+        **summary,
+    }
+
+
+@router.get("/plants")
+def list_plants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    plants = db.scalars(select(Plant).order_by(Plant.id)).all()
+    return [
+        {
+            "id": p.id,
+            "name": p.name,
+            "short_name": p.short_name,
+            "manufacturing_type": p.manufacturing_type,
+            "timezone": p.timezone,
+            "currency_code": p.currency_code,
+            "currency_symbol": p.currency_symbol,
+            "unit_system": p.unit_system,
+            "config_version": p.config_version,
+            "is_synthetic": True,
+        }
+        for p in plants
+    ]
+
+
+@router.get("/adapters/contracts")
+def get_adapter_contracts(_actor: ActorContext = Depends(resolve_actor)) -> dict[str, Any]:
+    return {
+        "advisory_only": True,
+        "synthetic_adapters_active": True,
+        "customer_integration_note": (
+            "All connectors currently run against in-memory/PostgreSQL synthetic adapters. "
+            "Production deployment requires read-only OPC-UA/Historian credentials, MES/CMMS/HRMS APIs, "
+            "and customer OIDC SSO configuration."
+        ),
+        "adapters": ADAPTER_CATALOG,
+    }
+
+
+@router.get("/operations/value-summary")
+def get_operations_value_summary(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    return compute_plant_value_summary(db, plant_id=plant_id)
+
+
+def _fetch_live_batch_sync(
+    plant_id: str,
+    after_id: int,
+    limit: int = 100,
+) -> tuple[list[tuple[int, str]], dict[str, Any] | None]:
+    with SessionLocal() as stream_db:
+        bounds = get_outbox_cursor_bounds(stream_db, plant_id=plant_id)
+        if is_cursor_expired(bounds, requested_cursor=after_id):
+            return [], build_resync_payload(plant_id=plant_id, requested_cursor=after_id, bounds=bounds)
+        rows = fetch_outbox_events(stream_db, plant_id=plant_id, after_id=after_id, limit=limit)
+        return [(r.id, format_sse_frame(r)) for r in rows], None
+
+
+@router.get("/live/events")
+def list_live_events(
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    x_plant_id: str | None = Header(default=None, alias="X-Plant-Id"),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Read-only, plant-scoped paginated recovery endpoint backed by LiveStreamOutbox."""
+    if x_plant_id and x_plant_id.strip() != plant_id:
+        raise HTTPException(status_code=403, detail="Header X-Plant-Id conflicts with requested plant_id.")
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    bounds = get_outbox_cursor_bounds(db, plant_id=plant_id)
+    if is_cursor_expired(bounds, requested_cursor=after_id):
+        resync = build_resync_payload(plant_id=plant_id, requested_cursor=after_id, bounds=bounds)
+        return {
+            **resync,
+            "after_id": after_id,
+            "next_after_id": bounds["latest_available_cursor"],
+            "latest_cursor": bounds["latest_available_cursor"],
+            "has_more": False,
+            "items": [],
+        }
+
+    rows = fetch_outbox_events(db, plant_id=plant_id, after_id=after_id, limit=limit + 1)
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    items = [serialize_outbox_item(r, plant.timezone) for r in page_rows]
+    next_after = page_rows[-1].id if page_rows else after_id
+    return {
+        "status": "ok",
+        "resync_required": False,
+        "plant_id": plant_id,
+        "after_id": after_id,
+        "next_after_id": next_after,
+        "earliest_available_cursor": bounds["earliest_available_cursor"],
+        "latest_available_cursor": bounds["latest_available_cursor"],
+        "latest_cursor": bounds["latest_available_cursor"],
+        "pruned_through_cursor": bounds["pruned_through_cursor"],
+        "retained_count": bounds["retained_count"],
+        "has_more": has_more,
+        "items": items,
+        "is_synthetic": True,
+    }
+
+
 @router.get("/live/stream")
-async def live_stream(request: Request) -> StreamingResponse:
-    """Server-Sent Events stream for synthetic live plant updates."""
+async def live_stream(
+    request: Request,
+    last_event_id: int | None = Query(default=None, ge=0),
+    plant_id: str = Depends(resolve_plant_id),
+    x_plant_id: str | None = Header(default=None, alias="X-Plant-Id"),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> StreamingResponse:
+    """
+    Cross-process Server-Sent Events stream backed by PostgreSQL LiveStreamOutbox + LISTEN/NOTIFY.
+    Supports Last-Event-ID / last_event_id cursor replay, explicit `resync_required` on expired
+    cursors, plant scoping, role validation, and keepalives.
+    """
+    if x_plant_id and x_plant_id.strip() != plant_id:
+        raise HTTPException(status_code=403, detail="Header X-Plant-Id conflicts with requested plant_id.")
+
+    header_cursor_raw = request.headers.get("last-event-id")
+    parsed_cursor: int | None = last_event_id
+    if parsed_cursor is None and header_cursor_raw is not None and header_cursor_raw.strip() != "":
+        try:
+            parsed_cursor = int(header_cursor_raw.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Last-Event-ID cursor.") from exc
+        if parsed_cursor < 0:
+            raise HTTPException(status_code=400, detail="Last-Event-ID cursor must be non-negative.")
+
+    def _init_stream_sync() -> tuple[bool, int, dict[str, Any] | None, dict[str, Any]]:
+        with SessionLocal() as init_db:
+            plant = init_db.get(Plant, plant_id)
+            if not plant:
+                return False, 0, None, {}
+            bounds = get_outbox_cursor_bounds(init_db, plant_id=plant_id)
+            if parsed_cursor is not None and is_cursor_expired(bounds, requested_cursor=parsed_cursor):
+                return (
+                    True,
+                    parsed_cursor,
+                    build_resync_payload(plant_id=plant_id, requested_cursor=parsed_cursor, bounds=bounds),
+                    bounds,
+                )
+            cur = parsed_cursor if parsed_cursor is not None else bounds["latest_available_cursor"]
+            return True, cur, None, bounds
+
+    plant_exists, start_cursor, initial_resync, initial_bounds = await asyncio.to_thread(_init_stream_sync)
+    if not plant_exists:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+
     live_bus.register_loop(asyncio.get_running_loop())
-    queue = live_bus.subscribe()
+    try:
+        sub = live_bus.subscribe(plant_id=plant_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     async def event_generator():
+        cursor = start_cursor
         try:
-            yield "event: connected\ndata: {\"status\":\"connected\",\"synthetic\":true}\n\n"
+            if initial_resync is not None:
+                yield format_resync_sse_frame(initial_resync)
+                return
+
+            connect_payload = json.dumps(
+                {
+                    "status": "connected",
+                    "plant_id": plant_id,
+                    "cursor": cursor,
+                    "earliest_available_cursor": initial_bounds.get("earliest_available_cursor"),
+                    "latest_available_cursor": initial_bounds.get("latest_available_cursor"),
+                    "pruned_through_cursor": initial_bounds.get("pruned_through_cursor"),
+                    "synthetic": True,
+                }
+            )
+            yield f"retry: 3000\nevent: connected\ndata: {connect_payload}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
+
+                # Drain any pending durable outbox rows in bounded batches
+                while True:
+                    batch, resync_payload = await asyncio.to_thread(_fetch_live_batch_sync, plant_id, cursor, 100)
+                    if resync_payload is not None:
+                        yield format_resync_sse_frame(resync_payload)
+                        return
+                    if not batch:
+                        break
+                    for row_id, frame in batch:
+                        if await request.is_disconnected():
+                            return
+                        yield frame
+                        cursor = row_id
+                    if len(batch) < 100:
+                        break
+
+                sub.event.clear()
+                # Re-check once after clearing event so an intervening NOTIFY is never missed
+                recheck, resync_recheck = await asyncio.to_thread(_fetch_live_batch_sync, plant_id, cursor, 100)
+                if resync_recheck is not None:
+                    yield format_resync_sse_frame(resync_recheck)
+                    return
+                if recheck:
+                    for row_id, frame in recheck:
+                        if await request.is_disconnected():
+                            return
+                        yield frame
+                        cursor = row_id
+                    continue
+
                 try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield msg
+                    await asyncio.wait_for(sub.event.wait(), timeout=15.0)
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
-            live_bus.unsubscribe(queue)
+            live_bus.unsubscribe(sub)
 
     return StreamingResponse(
         event_generator(),
@@ -89,45 +358,55 @@ async def live_stream(request: Request) -> StreamingResponse:
 
 @router.get("/operations/board")
 def operations_board(
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    plant = db.get(Plant, "PL-01")
-    tz = plant.timezone if plant else "Asia/Kolkata"
-    sim = db.get(SimulationRun, "SIM-CURRENT")
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    tz = plant.timezone
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
     sim_utc = sim.sim_time_utc if sim else None
 
-    zones = db.scalars(select(Zone).where(Zone.plant_id == "PL-01")).all()
-    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == "PL-01").order_by(ProductionLine.id)).all()
-    assets = db.scalars(select(UtilityAsset).where(UtilityAsset.plant_id == "PL-01").order_by(UtilityAsset.id)).all()
-    orders = db.scalars(select(ProductionOrder).where(ProductionOrder.plant_id == "PL-01").order_by(ProductionOrder.line_id)).all()
-    alarms = db.scalars(select(Alarm).where(Alarm.plant_id == "PL-01").order_by(desc(Alarm.raised_at_utc)).limit(25)).all()
+    zones = db.scalars(select(Zone).where(Zone.plant_id == plant_id)).all()
+    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id).order_by(ProductionLine.id)).all()
+    assets = db.scalars(select(UtilityAsset).where(UtilityAsset.plant_id == plant_id).order_by(UtilityAsset.id)).all()
+    orders = db.scalars(select(ProductionOrder).where(ProductionOrder.plant_id == plant_id).order_by(ProductionOrder.line_id)).all()
+    alarms = db.scalars(select(Alarm).where(Alarm.plant_id == plant_id).order_by(desc(Alarm.raised_at_utc)).limit(25)).all()
     cases = db.scalars(
         select(IncidentCase)
-        .where(IncidentCase.plant_id == "PL-01")
+        .where(IncidentCase.plant_id == plant_id)
         .order_by(desc(IncidentCase.priority_score), desc(IncidentCase.opened_at_utc))
     ).all()
     quality_events = db.scalars(
         select(DataQualityEvent)
-        .where(DataQualityEvent.plant_id == "PL-01")
+        .where(DataQualityEvent.plant_id == plant_id)
         .order_by(desc(DataQualityEvent.detected_at_utc))
         .limit(20)
     ).all()
     notifications = db.scalars(
-        select(Notification).where(Notification.plant_id == "PL-01").order_by(desc(Notification.created_at_utc)).limit(20)
+        select(Notification).where(Notification.plant_id == plant_id).order_by(desc(Notification.created_at_utc)).limit(20)
     ).all()
     dedupe_count = db.scalar(
-        select(func.count(SourceEvent.id)).where(SourceEvent.dedupe_status == "suppressed_duplicate")
+        select(func.count(SourceEvent.id)).where(
+            SourceEvent.plant_id == plant_id,
+            SourceEvent.dedupe_status == "suppressed_duplicate",
+        )
     ) or 0
-    mv_all = db.scalars(select(EnergyBaselineMv)).all()
+    mv_all = db.scalars(
+        select(EnergyBaselineMv)
+        .join(IncidentCase, EnergyBaselineMv.case_id == IncidentCase.id)
+        .where(IncidentCase.plant_id == plant_id)
+    ).all()
     verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mv_all if m.status == "Verified")
     verified_inr = sum(m.measured_savings_inr or 0.0 for m in mv_all if m.status == "Verified")
     pending_kwh = sum(m.est_kwh for m in mv_all if m.status == "Pending")
 
-    # Latest readings for key sensors (compressors, panels, boilers)
+    # Latest readings for key sensors
     key_tags = db.scalars(
         select(TagMapping)
-        .where(TagMapping.plant_id == "PL-01", TagMapping.rule_code.is_not(None))
+        .where(TagMapping.plant_id == plant_id, TagMapping.rule_code.is_not(None))
         .order_by(TagMapping.id)
     ).all()
     latest_signals = []
@@ -163,11 +442,12 @@ def operations_board(
         round(l.rated_uph * (1.0 - l.output_factor), 1) for l in lines if l.output_factor < 1.0
     )
 
-    roles = db.scalars(select(AppRolePermission).where(AppRolePermission.plant_id == "PL-01")).all()
-    users = db.scalars(select(AppUser).where(AppUser.plant_id == "PL-01")).all()
+    roles = db.scalars(select(AppRolePermission).where(AppRolePermission.plant_id == plant_id)).all()
+    users = db.scalars(select(AppUser).where(AppUser.plant_id == plant_id)).all()
     audit_recent = db.scalars(
-        select(AuditEvent).where(AuditEvent.plant_id == "PL-01").order_by(desc(AuditEvent.id)).limit(25)
+        select(AuditEvent).where(AuditEvent.plant_id == plant_id).order_by(desc(AuditEvent.id)).limit(25)
     ).all()
+    value_summary = compute_plant_value_summary(db, plant_id=plant_id)
 
     return {
         "plant": {
@@ -176,6 +456,9 @@ def operations_board(
             "short_name": plant.short_name,
             "manufacturing_type": plant.manufacturing_type,
             "timezone": tz,
+            "currency_code": plant.currency_code,
+            "currency_symbol": plant.currency_symbol,
+            "unit_system": plant.unit_system,
             "config_version": plant.config_version,
             "safety_boundary_note": plant.safety_boundary_note,
             "is_synthetic": True,
@@ -185,9 +468,12 @@ def operations_board(
             "scenario_key": sim.scenario_key if sim else "normal_operation",
             "status": sim.status if sim else "idle",
             "step_index": sim.step_index if sim else 0,
+            "live_stream_active": sim.live_stream_active if sim else False,
+            "tick_interval_s": sim.tick_interval_s if sim else 5,
             "sim_time_utc": sim_utc.isoformat() if sim_utc else None,
             "sim_time_local": to_plant_local_iso(sim_utc, tz),
         },
+        "value_summary": value_summary,
         "kpis": {
             "open_cases": len(open_cases),
             "active_alarms": sum(1 for a in alarms if a.state == "Active"),
@@ -265,7 +551,7 @@ def operations_board(
             }
             for a in alarms
         ],
-        "cases": [serialize_case_summary(c, tz) for c in cases],
+        "cases": [serialize_case_summary(c, tz, plant.currency_code, plant.currency_symbol) for c in cases],
         "notifications": [
             {
                 "id": n.id,

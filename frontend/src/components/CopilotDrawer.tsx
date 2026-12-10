@@ -12,7 +12,7 @@ export function CopilotDrawer({
   onClose: () => void;
   caseId?: string | null;
 }) {
-  const { role } = usePlant();
+  const { role, plantId } = usePlant();
   const [input, setInput] = useState("");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<
@@ -27,7 +27,7 @@ export function CopilotDrawer({
     setMessages((m) => [...m, { role: "user", text }]);
     setLoading(true);
     try {
-      const res = await api.copilotChat(text, caseId, sessionId, role);
+      const res = await api.copilotChat(text, caseId, sessionId, role, plantId);
       setSessionId(res.session_id);
       setMessages((m) => [
         ...m,

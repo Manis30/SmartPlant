@@ -9,14 +9,14 @@ import { Badge, statusVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function ShiftHandoverPage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, board, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const [handovers, setHandovers] = useState<any[]>([]);
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
     try {
-      setHandovers(await api.listHandovers(role));
+      setHandovers(await api.listHandovers(role, plantId));
     } catch {
       // ignore
     }
@@ -24,12 +24,12 @@ export default function ShiftHandoverPage() {
 
   useEffect(() => {
     load();
-  }, [role, board]);
+  }, [role, board, plantId]);
 
   const generate = async () => {
     setBusy(true);
     try {
-      const h = await api.createHandover(role);
+      const h = await api.createHandover(role, plantId);
       await load();
       await refresh();
       showToast(`Handover ${h.handover_code} prepared (${h.summary_source})`);

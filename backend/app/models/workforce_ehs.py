@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,6 +20,21 @@ class Shift(Base):
     label: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
+class Vendor(Base):
+    __tablename__ = "vendors"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    vendor_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    specialty: Mapped[str] = mapped_column(String(80), nullable=False)
+    contract_headcount_cap: Mapped[int] = mapped_column(Integer, default=20)
+    hourly_rate: Mapped[float] = mapped_column(Float, default=420.0)
+    sla_response_hours: Mapped[float] = mapped_column(Float, default=4.0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Employee(Base):
     __tablename__ = "employees"
 
@@ -30,6 +45,11 @@ class Employee(Base):
     department: Mapped[str] = mapped_column(String(64), nullable=False)
     line_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     shift_id: Mapped[str] = mapped_column(ForeignKey("shifts.id"), nullable=False)
+    employment_type: Mapped[str] = mapped_column(String(24), default="direct", index=True)  # direct | contractor
+    vendor_id: Mapped[str | None] = mapped_column(ForeignKey("vendors.id"), nullable=True, index=True)
+    hire_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    gender: Mapped[str | None] = mapped_column(String(16), nullable=True)  # aggregate reporting only; never used in decisions
     ot_week_hours: Mapped[float] = mapped_column(Float, default=0.0)
     hours_since_last_shift: Mapped[float] = mapped_column(Float, default=12.0)
     weekly_off: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -37,6 +57,57 @@ class Employee(Base):
     absent: Mapped[bool] = mapped_column(Boolean, default=False)
     assigned_case_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class WorkforceAbsenceRecord(Base):
+    __tablename__ = "workforce_absences"
+    __table_args__ = (
+        Index("uq_wf_absence_plant_idem", "plant_id", "idempotency_key", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    employee_id: Mapped[str] = mapped_column(ForeignKey("employees.id"), nullable=False, index=True)
+    vendor_id: Mapped[str | None] = mapped_column(ForeignKey("vendors.id"), nullable=True, index=True)
+    shift_id: Mapped[str] = mapped_column(ForeignKey("shifts.id"), nullable=False, index=True)
+    line_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    employment_type: Mapped[str] = mapped_column(String(24), default="direct")
+    absence_date_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)  # sick_leave, annual_leave, emergency_leave, no_show
+    planned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    case_id: Mapped[str | None] = mapped_column(ForeignKey("incident_cases.id"), nullable=True, index=True)
+    source_system: Mapped[str] = mapped_column(String(48), default="synthetic_seed")
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WorkforceAttritionRecord(Base):
+    __tablename__ = "workforce_attritions"
+    __table_args__ = (
+        Index("uq_wf_attrition_plant_idem", "plant_id", "idempotency_key", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    employee_id: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    employee_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    role: Mapped[str] = mapped_column(String(64), nullable=False)
+    department: Mapped[str] = mapped_column(String(64), nullable=False)
+    line_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    shift_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    employment_type: Mapped[str] = mapped_column(String(24), default="direct")
+    vendor_id: Mapped[str | None] = mapped_column(ForeignKey("vendors.id"), nullable=True, index=True)
+    vendor_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    separation_date_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)  # voluntary_resignation, involuntary_termination, contract_end, retirement
+    voluntary: Mapped[bool] = mapped_column(Boolean, default=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_system: Mapped[str] = mapped_column(String(48), default="synthetic_seed")
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class EmployeeSkill(Base):

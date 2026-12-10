@@ -1,9 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, DemoRole } from "@/lib/api";
 
 interface PlantContextValue {
   role: DemoRole;
   setRole: (role: DemoRole) => void;
+  plantId: string;
+  setPlantId: (plantId: string) => void;
+  plants: any[];
+  currencySymbol: string;
   board: any | null;
   loading: boolean;
   sseConnected: boolean;
@@ -17,20 +21,27 @@ const PlantContext = createContext<PlantContextValue | undefined>(undefined);
 
 export function PlantProvider({ children }: { children: React.ReactNode }) {
   const [role, setRole] = useState<DemoRole>("Shift Lead");
+  const [plantId, setPlantId] = useState<string>("PL-01");
+  const [plants, setPlants] = useState<any[]>([]);
   const [board, setBoard] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [sseConnected, setSseConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const debounceTimer = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
   }, []);
 
+  useEffect(() => {
+    api.listPlants().then(setPlants).catch(() => {});
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
-      const data = await api.operationsBoard(role);
+      const data = await api.operationsBoard(role, plantId);
       setBoard(data);
       setError(null);
     } catch (e: any) {
@@ -38,18 +49,25 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [role]);
+  }, [role, plantId]);
 
   useEffect(() => {
+    setLoading(true);
     refresh();
   }, [refresh]);
 
   useEffect(() => {
     const es = new EventSource("/api/v1/live/stream");
     const onUpdate = () => {
-      refresh();
+      if (debounceTimer.current) window.clearTimeout(debounceTimer.current);
+      debounceTimer.current = window.setTimeout(() => {
+        refresh();
+      }, 300);
     };
-    es.addEventListener("connected", () => setSseConnected(true));
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      refresh();
+    });
     [
       "case_opened",
       "case_updated",
@@ -69,17 +87,36 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
       "replay_updated",
       "replay_stepped",
       "replay_reset",
+      "live_stream_toggled",
+      "telemetry_tick",
     ].forEach((ev) => es.addEventListener(ev, onUpdate));
     es.onerror = () => setSseConnected(false);
     return () => {
+      if (debounceTimer.current) window.clearTimeout(debounceTimer.current);
       es.close();
       setSseConnected(false);
     };
   }, [refresh]);
 
+  const currencySymbol = board?.plant?.currency_symbol || (plantId === "PL-02" ? "$" : "₹");
+
   return (
     <PlantContext.Provider
-      value={{ role, setRole, board, loading, sseConnected, error, refresh, toast, showToast }}
+      value={{
+        role,
+        setRole,
+        plantId,
+        setPlantId,
+        plants,
+        currencySymbol,
+        board,
+        loading,
+        sseConnected,
+        error,
+        refresh,
+        toast,
+        showToast,
+      }}
     >
       {children}
     </PlantContext.Provider>

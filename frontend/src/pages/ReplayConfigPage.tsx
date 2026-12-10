@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Pause, Play, RotateCcw, StepForward } from "lucide-react";
+import { Pause, Play, Radio, RotateCcw, StepForward } from "lucide-react";
 import { usePlant } from "@/context/PlantContext";
 import { api } from "@/lib/api";
 import { fmtLocalTime } from "@/lib/utils";
@@ -8,22 +8,25 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function ReplayConfigPage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, board, refresh, showToast } = usePlant();
   const [scenarios, setScenarios] = useState<any[]>([]);
   const [simState, setSimState] = useState<any | null>(null);
   const [cfg, setCfg] = useState<any | null>(null);
+  const [adapters, setAdapters] = useState<any | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
     try {
-      const [sc, st, cf] = await Promise.all([
-        api.scenarios(role),
-        api.replayState(role),
-        api.getConfig(role),
+      const [sc, st, cf, ad] = await Promise.all([
+        api.scenarios(role, plantId),
+        api.replayState(role, plantId),
+        api.getConfig(role, plantId),
+        api.adapterContracts(role, plantId),
       ]);
       setScenarios(sc);
       setSimState(st);
       setCfg(cf);
+      setAdapters(ad);
     } catch {
       // ignore
     }
@@ -31,15 +34,15 @@ export default function ReplayConfigPage() {
 
   useEffect(() => {
     load();
-  }, [role, board]);
+  }, [role, board, plantId]);
 
   const runScenario = async (key: string, autoComplete: boolean) => {
     setBusy(true);
     try {
-      await api.replayStart(key, autoComplete, role);
+      await api.replayStart(key, autoComplete, role, plantId);
       await load();
       await refresh();
-      showToast(`Scenario '${key}' started${autoComplete ? " (auto-completed)" : ""}`);
+      showToast(`Scenario '${key}' started on ${plantId}${autoComplete ? " (auto-completed)" : ""}`);
     } catch (e: any) {
       showToast(`Error: ${e.message}`);
     } finally {
@@ -49,7 +52,7 @@ export default function ReplayConfigPage() {
 
   const updateThreshold = async (key: string, valNum: number) => {
     try {
-      await api.updateThreshold(key, valNum, null, role);
+      await api.updateThreshold(key, valNum, null, role, plantId);
       await load();
       await refresh();
       showToast(`Updated '${key}' -> ${valNum}`);
@@ -60,7 +63,7 @@ export default function ReplayConfigPage() {
 
   const toggleBoundary = async (b: any) => {
     try {
-      await api.updateMeterBoundary(b.id, !b.supports_idle_calc, !b.supports_mv, role);
+      await api.updateMeterBoundary(b.id, !b.supports_idle_calc, !b.supports_mv, role, plantId);
       await load();
       showToast(`Updated meter boundary ${b.meter_code}`);
     } catch (e: any) {
@@ -68,27 +71,44 @@ export default function ReplayConfigPage() {
     }
   };
 
+  const toggleLive = async () => {
+    setBusy(true);
+    try {
+      const res = await api.toggleLiveStream(!simState?.live_stream_active, role, plantId);
+      await load();
+      await refresh();
+      showToast(res.live_stream_active ? "Continuous telemetry ticker started" : "Continuous telemetry ticker paused");
+    } catch (e: any) {
+      showToast(`Error: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">Deterministic Replay Controls & Plant Config</h1>
+          <h1 className="text-lg font-semibold tracking-tight">Deterministic Replay Controls & Plant Config ({plantId})</h1>
           <p className="text-xs text-muted-foreground">
             Replay deterministic disruption variations or adjust plant thresholds, ranking weights, and meter boundaries (Plant Head / System Administrator only).
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          <Button size="sm" disabled={busy} onClick={() => api.replayStep(role).then(load).then(refresh)}>
+          <Button size="sm" variant={simState?.live_stream_active ? "success" : "outline"} disabled={busy} onClick={toggleLive}>
+            <Radio className="w-3.5 h-3.5" /> {simState?.live_stream_active ? "Live Ticker On" : "Live Ticker Off"}
+          </Button>
+          <Button size="sm" disabled={busy} onClick={() => api.replayStep(role, plantId).then(load).then(refresh)}>
             <StepForward className="w-3.5 h-3.5" /> Step
           </Button>
           <Button
             size="sm"
             disabled={busy}
-            onClick={() => (simState?.status === "paused" ? api.replayResume(role) : api.replayPause(role)).then(load)}
+            onClick={() => (simState?.status === "paused" ? api.replayResume(role, plantId) : api.replayPause(role, plantId)).then(load)}
           >
             <Pause className="w-3.5 h-3.5" /> {simState?.status === "paused" ? "Resume" : "Pause"}
           </Button>
-          <Button size="sm" variant="destructive" disabled={busy} onClick={() => api.replayReset(role).then(load).then(refresh)}>
+          <Button size="sm" variant="destructive" disabled={busy} onClick={() => api.replayReset(role, plantId).then(load).then(refresh)}>
             <RotateCcw className="w-3.5 h-3.5" /> Reset
           </Button>
         </div>
@@ -141,6 +161,7 @@ export default function ReplayConfigPage() {
                 <div key={t.key} className="flex items-center justify-between gap-2 border-b border-border/40 pb-1">
                   <span className="text-[11px]">{t.description} ({t.unit})</span>
                   <input
+                    key={`${cfg?.plant?.id}-${t.key}-${t.value_num}`}
                     type="number"
                     defaultValue={t.value_num}
                     step="0.1"
@@ -167,6 +188,43 @@ export default function ReplayConfigPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Customer OT/IT Adapter Boundaries */}
+      {adapters?.adapters?.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>OT/IT Adapter Contracts & Production Integration Boundary</CardTitle>
+            <Badge variant="purple">Synthetic Adapters Active</Badge>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            <p className="text-[11px] text-muted-foreground">{adapters.customer_integration_note}</p>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-[11px] text-muted-foreground border-b border-border">
+                  <tr>
+                    <th className="py-1.5">Domain</th>
+                    <th>Contract Protocol</th>
+                    <th>Safety Mode</th>
+                    <th>Active Adapter</th>
+                    <th>Required Customer Integration</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/50">
+                  {adapters.adapters.map((ad: any) => (
+                    <tr key={ad.domain}>
+                      <td className="py-1.5 font-medium uppercase">{ad.domain}</td>
+                      <td className="font-mono text-[11px]">{ad.contract_protocol}</td>
+                      <td><Badge variant="info">{ad.mode}</Badge></td>
+                      <td className="font-mono text-[11px] text-emerald-300">{ad.synthetic_implementation}</td>
+                      <td className="text-[11px] text-muted-foreground">{ad.customer_requirements}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

@@ -7,37 +7,62 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function WorkforcePage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, board, refresh, showToast } = usePlant();
   const [data, setData] = useState<any | null>(null);
   const [skill, setSkill] = useState("Compressor Maintenance");
-  const [shiftId, setShiftId] = useState("SH-A");
-  const [lineId, setLineId] = useState("LN-A");
+  const [shiftId, setShiftId] = useState("");
+  const [lineId, setLineId] = useState("");
   const [searchRes, setSearchRes] = useState<any | null>(null);
-  const [absEmp, setAbsEmp] = useState("E005");
+  const [absEmp, setAbsEmp] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const load = async () => {
+  const load = async (targetShift: string | null = shiftId || null) => {
     try {
-      const ov = await api.workforceOverview(shiftId, role);
+      const ov = await api.workforceOverview(targetShift, role, plantId);
       setData(ov);
+      if (ov?.target_shift && (!shiftId || !ov.shifts?.some((s: any) => s.id === shiftId))) {
+        setShiftId(ov.target_shift);
+      }
+      if (ov?.employees_sample?.length && (!absEmp || !ov.employees_sample.some((e: any) => e.id === absEmp))) {
+        setAbsEmp(ov.employees_sample[0].id);
+      }
+      if (ov?.staffing?.length && (!lineId || !ov.staffing.some((l: any) => l.line_id === lineId))) {
+        setLineId(ov.staffing[0].line_id);
+      }
     } catch {
       // ignore
     }
   };
 
   useEffect(() => {
-    load();
+    setShiftId("");
+    setAbsEmp("");
+    setLineId("");
+    setSearchRes(null);
+    load(null);
+  }, [plantId]);
+
+  useEffect(() => {
+    load(shiftId || null);
   }, [shiftId, role, board]);
 
   const runSearch = async () => {
-    const res = await api.searchCandidates(skill, shiftId, lineId, skill === "Compressor Maintenance", role);
+    const res = await api.searchCandidates(
+      skill,
+      shiftId || data?.target_shift || "SH-A",
+      lineId || board?.lines?.[0]?.id || "LN-A",
+      skill === "Compressor Maintenance",
+      role,
+      plantId
+    );
     setSearchRes(res);
   };
 
   const reportAbsence = async () => {
+    if (!absEmp) return;
     setBusy(true);
     try {
-      const c = await api.reportAbsence(absEmp, "Unplanned sick leave (synthetic demo)", role);
+      const c = await api.reportAbsence(absEmp, "Unplanned sick leave (synthetic demo)", role, plantId);
       await load();
       await refresh();
       showToast(`Absence logged -> opened ${c.case_code}`);

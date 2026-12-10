@@ -8,14 +8,17 @@ import { Badge, statusVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function EnergyFollowupPage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, currencySymbol, board, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const [data, setData] = useState<any | null>(null);
   const [busy, setBusy] = useState(false);
+  const sym = data?.currency_symbol || currencySymbol;
+  const defaultLine = board?.lines?.[2]?.id || board?.lines?.[0]?.id || (plantId === "PL-02" ? "P2-LN-1" : "LN-C");
+  const defaultComp = plantId === "PL-02" ? "P2-AC-01" : "AC-01";
 
   const load = async () => {
     try {
-      setData(await api.energyOverview(role));
+      setData(await api.energyOverview(role, plantId));
     } catch {
       // ignore
     }
@@ -23,12 +26,12 @@ export default function EnergyFollowupPage() {
 
   useEffect(() => {
     load();
-  }, [role, board]);
+  }, [role, board, plantId]);
 
   const evalMv = async (id: string, insufficient: boolean) => {
     setBusy(true);
     try {
-      const r = await api.evaluateMv(id, insufficient, role);
+      const r = await api.evaluateMv(id, insufficient, role, plantId);
       await load();
       await refresh();
       showToast(`${r.mv_code}: ${r.status}${r.rejection_reason ? ` — ${r.rejection_reason}` : ""}`);
@@ -43,8 +46,9 @@ export default function EnergyFollowupPage() {
     setBusy(true);
     try {
       const c = await api.triggerEnergy(
-        { measure_type: measureType, line_id: "LN-C", asset_id: "AC-01" },
-        role
+        { measure_type: measureType, line_id: defaultLine, asset_id: defaultComp },
+        role,
+        plantId
       );
       await load();
       await refresh();
@@ -67,10 +71,10 @@ export default function EnergyFollowupPage() {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="default" disabled={busy} onClick={() => triggerEnergy("tou_shift")}>
-            <Zap className="w-3.5 h-3.5" /> Trigger Line C ToU Shift
+            <Zap className="w-3.5 h-3.5" /> Trigger {defaultLine} ToU Shift
           </Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => triggerEnergy("air_leak_repair")}>
-            Trigger AC-01 Air-Leak M&V
+            Trigger {defaultComp} Air-Leak M&V
           </Button>
         </div>
       </div>
@@ -78,7 +82,7 @@ export default function EnergyFollowupPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card>
           <CardHeader>
-            <CardTitle>SEC by Line vs Baseline (Active Tariff: {data?.current_tariff?.name} ₹{data?.current_tariff?.rate_inr_kwh}/kWh)</CardTitle>
+            <CardTitle>SEC by Line vs Baseline (Active Tariff: {data?.current_tariff?.name} {sym}{data?.current_tariff?.rate_inr_kwh}/kWh)</CardTitle>
           </CardHeader>
           <CardContent>
             <table className="w-full text-xs">
@@ -166,10 +170,10 @@ export default function EnergyFollowupPage() {
                     </div>
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px]">
-                    <div>Est. Saving: <b>{m.est_kwh} kWh / ₹{m.est_inr}</b></div>
+                    <div>Est. Saving: <b>{m.est_kwh} kWh / {sym}{m.est_inr}</b></div>
                     <div>Baseline kWh: <b>{m.baseline_kwh ?? "Pending"}</b></div>
                     <div>Post-Action kWh: <b>{m.post_action_kwh ?? "Pending"}</b></div>
-                    <div>Measured Saving: <b className="text-emerald-300">{m.measured_savings_kwh != null ? `${m.measured_savings_kwh} kWh / ₹${m.measured_savings_inr}` : "Not verified"}</b></div>
+                    <div>Measured Saving: <b className="text-emerald-300">{m.measured_savings_kwh != null ? `${m.measured_savings_kwh} kWh / ${sym}${m.measured_savings_inr}` : "Not verified"}</b></div>
                     <div>Boundary / Quality: <b>{m.boundary_supported ? "Boundary OK" : "Unsupported"} · {m.quality_passed ? "Quality OK" : "Unverified"}</b></div>
                   </div>
                   <div className="text-[11px] text-muted-foreground">

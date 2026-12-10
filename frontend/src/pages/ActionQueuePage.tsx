@@ -9,14 +9,14 @@ import { Badge, statusVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function ActionQueuePage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, board, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const [queue, setQueue] = useState<any | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
     try {
-      setQueue(await api.actionQueue(role));
+      setQueue(await api.actionQueue(role, plantId));
     } catch {
       // ignore
     }
@@ -24,12 +24,12 @@ export default function ActionQueuePage() {
 
   useEffect(() => {
     load();
-  }, [role, board]);
+  }, [role, board, plantId]);
 
   const checkSlas = async () => {
     setBusy(true);
     try {
-      const r = await api.checkSlas(role);
+      const r = await api.checkSlas(role, plantId);
       await load();
       await refresh();
       showToast(`SLA check complete: ${r.escalated?.length || 0} escalated`);
@@ -43,7 +43,7 @@ export default function ActionQueuePage() {
   const quickComplete = async (a: any) => {
     setBusy(true);
     try {
-      await api.updateAction(a.case_id, a.id, "complete", "Completed from Action Queue", role);
+      await api.updateAction(a.case_id, a.id, "complete", "Completed from Action Queue", role, undefined, plantId);
       await load();
       await refresh();
       showToast(`${a.action_code} completed`);
@@ -77,8 +77,9 @@ export default function ActionQueuePage() {
                 <div>
                   <span className="font-mono font-bold text-primary mr-2">{ap.case_code}</span>
                   <span className="font-medium">{ap.action_scope}</span>
-                  <div className="text-[11px] text-muted-foreground">
-                    Level {ap.level} · Required: {(ap.required_roles || []).join(" / ")} · Timer: {fmtDuration(ap.remaining_s)}
+                  <div className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-1.5">
+                    <span>Level {ap.level} · Required: {(ap.required_roles || []).join(" / ")} · Timer: {fmtDuration(ap.remaining_s)}</span>
+                    {ap.overdue && <Badge variant="bad">Overdue SLA</Badge>}
                   </div>
                 </div>
                 <Button size="sm" variant="default" onClick={() => navigate(`/incidents/${ap.case_id}`)}>
@@ -136,8 +137,8 @@ export default function ActionQueuePage() {
                       </td>
                       <td className="pr-2 font-mono text-[11px]">
                         {a.due_local ? fmtLocalDateTime(a.due_local) : "—"}
-                        <div className={a.remaining_s != null && a.remaining_s < 0 ? "text-rose-400" : "text-muted-foreground"}>
-                          {fmtDuration(a.remaining_s)}
+                        <div className={a.overdue || (a.remaining_s != null && a.remaining_s < 0) ? "text-rose-400" : "text-muted-foreground"}>
+                          {fmtDuration(a.remaining_s)} {a.overdue ? "(OVERDUE)" : ""}
                         </div>
                       </td>
                       <td className="pr-2">

@@ -9,7 +9,7 @@ import { Badge, severityVariant, statusVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function OperationsBoardPage() {
-  const { board, loading, error, role, refresh, showToast } = usePlant();
+  const { board, loading, error, role, plantId, currencySymbol, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const [injecting, setInjecting] = useState(false);
 
@@ -17,28 +17,36 @@ export default function OperationsBoardPage() {
     return <div className="text-xs text-muted-foreground p-6">Loading synthetic operations board…</div>;
   }
   if (error) {
-    return <div className="text-xs text-rose-400 p-4 border border-rose-800 rounded">{error}</div>;
+    return (
+      <div className="text-xs text-rose-400 p-4 border border-rose-800 rounded flex items-center justify-between">
+        <span>{error}</span>
+        <Button size="sm" variant="outline" onClick={() => refresh()}>Retry</Button>
+      </div>
+    );
   }
 
   const kpis = board?.kpis || {};
+  const vs = board?.value_summary || {};
   const lines = board?.lines || [];
   const zones = board?.zones || [];
   const cases = board?.cases || [];
   const signals = board?.signals || [];
   const qualityEvents = board?.quality_events || [];
   const orders = board?.orders || [];
+  const compSensor = plantId === "PL-02" ? "S-P2-AC-01-press" : "S-AC-01-press";
 
   const injectCompressorFault = async (qualityFlag: "good" | "stale" = "good") => {
     setInjecting(true);
     try {
       const res = await api.injectUtility(
         {
-          sensor_id: "S-AC-01-press",
+          sensor_id: compSensor,
           values: qualityFlag === "stale" ? [7.1] : [4.65, 4.6, 4.55],
           quality_flag: qualityFlag,
           age_offset_s: qualityFlag === "stale" ? 45 : 0,
         },
-        role
+        role,
+        plantId
       );
       await refresh();
       showToast(`Utility event processed: ${res.status}${res.case_code ? ` (${res.case_code})` : ""}`);
@@ -53,16 +61,16 @@ export default function OperationsBoardPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">Operations Board</h1>
+          <h1 className="text-lg font-semibold tracking-tight">Operations Board · {board?.plant?.short_name || plantId}</h1>
           <p className="text-xs text-muted-foreground">
-            Event-driven synthetic plant view · Simulated plant time:{" "}
-            <span className="font-mono text-foreground">{fmtLocalTime(board?.simulation?.sim_time_local)} IST</span>{" "}
+            Event-driven synthetic plant view ({board?.plant?.manufacturing_type}) · Simulated plant time:{" "}
+            <span className="font-mono text-foreground">{fmtLocalTime(board?.simulation?.sim_time_local)} ({board?.plant?.timezone})</span>{" "}
             (UTC stored in PostgreSQL)
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="destructive" disabled={injecting} onClick={() => injectCompressorFault("good")}>
-            <AlertTriangle className="w-3.5 h-3.5" /> Inject AC-01 Pressure Drop (4.55 bar)
+            <AlertTriangle className="w-3.5 h-3.5" /> Inject Compressor Drop (4.55 bar)
           </Button>
           <Button size="sm" variant="warning" disabled={injecting} onClick={() => injectCompressorFault("stale")}>
             <Radio className="w-3.5 h-3.5" /> Inject Stale Reading
@@ -106,7 +114,7 @@ export default function OperationsBoardPage() {
           <CardHeader><CardTitle>Verified Savings</CardTitle></CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-emerald-400">{kpis.verified_savings_kwh ?? 0} kWh</div>
-            <div className="text-[11px] text-muted-foreground">₹{kpis.verified_savings_inr ?? 0} M&V verified</div>
+            <div className="text-[11px] text-muted-foreground">{currencySymbol}{(kpis.verified_savings_inr ?? 0).toLocaleString()} M&V verified</div>
           </CardContent>
         </Card>
         <Card>
@@ -117,6 +125,49 @@ export default function OperationsBoardPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Plant-Level Operational Value Summary */}
+      <Card className="border-sky-800/40 bg-sky-950/10">
+        <CardHeader>
+          <CardTitle>Plant-Level Operational Value Summary (Synthetic / Estimated Basis)</CardTitle>
+          <Badge variant="info">Est. vs Verified Tracked Separately</Badge>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Open Risk Exposure</div>
+              <div className="font-bold text-sm text-rose-300">{currencySymbol}{(vs.open_risk_exposure ?? 0).toLocaleString()}</div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Avg MTTA</div>
+              <div className="font-bold text-sm">{vs.mtta_seconds != null ? `${(vs.mtta_seconds / 60).toFixed(1)} min` : "—"}</div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Avg MTTR</div>
+              <div className="font-bold text-sm">{vs.mttr_seconds != null ? `${(vs.mttr_seconds / 60).toFixed(1)} min` : "—"}</div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Cumul. Downtime</div>
+              <div className="font-bold text-sm">{vs.cumulative_est_downtime_min ?? 0} min</div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">SEC / Cost/Unit</div>
+              <div className="font-bold text-sm">
+                {vs.factory_sec_kwh_per_unit ?? "—"} kWh/u
+                {vs.energy_cost_per_unit != null ? ` (${currencySymbol}${vs.energy_cost_per_unit})` : ""}
+              </div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Action Completion</div>
+              <div className="font-bold text-sm">{vs.action_completion_pct ?? 0}%</div>
+            </div>
+            <div className="p-2 rounded bg-secondary/40 border border-border">
+              <div className="text-[11px] text-muted-foreground">Verification Pass</div>
+              <div className="font-bold text-sm text-emerald-300">{vs.verification_pass_pct ?? 0}%</div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* Data Quality Banner if stale/missing present */}
       {qualityEvents.length > 0 && (
@@ -176,7 +227,7 @@ export default function OperationsBoardPage() {
                       <span>Domains: {(c.domains_involved || []).join(", ")}</span>
                       <span>Lines: {(c.affected_lines || []).join(", ") || "—"}</span>
                       <span>Output loss: {c.business_impact?.output_loss_uph ?? 0} u/h</span>
-                      <span>Exposure: ₹{(c.business_impact?.estimated_total_exposure_inr ?? 0).toLocaleString()}</span>
+                      <span>Exposure: {c.currency_symbol || currencySymbol}{(c.business_impact?.estimated_total_exposure_inr ?? 0).toLocaleString()}</span>
                     </div>
                   </div>
                 ))}
@@ -203,7 +254,7 @@ export default function OperationsBoardPage() {
                   {ord && (
                     <div className="text-[11px] mt-1 flex items-center justify-between text-sky-300">
                       <span>{ord.order_code} ({ord.urgency_tier})</span>
-                      <span>₹{ord.revenue_per_hour_inr.toLocaleString()}/h</span>
+                      <span>{currencySymbol}{ord.revenue_per_hour_inr.toLocaleString()}/h</span>
                     </div>
                   )}
                   {l.status_reason && (

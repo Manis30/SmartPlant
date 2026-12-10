@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.core.time_utils import ensure_utc
+from app.core.time_utils import ensure_utc, utcnow
 from app.models import (
     EnergyBaselineMv,
     LineBaselineSec,
@@ -17,12 +17,14 @@ from app.models import (
     TagMapping,
     TelemetryReading,
 )
+from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.config_service import (
     current_tariff_rate,
     get_meter_boundary,
     get_num_config,
     get_plant,
     get_threshold_map,
+    next_prefixed_code,
 )
 
 
@@ -88,11 +90,22 @@ def assess_idle_load_with_boundary(
             unsupported_reasons.append(f"{l.id}: meter boundary missing or does not support idle load")
             continue
 
-        # Check latest meter load reading quality on the line panel (LA-PNL, LB-PNL, ...)
-        panel_sensor = f"S-L{l.short_code}-PNL-load"
+        # Check latest meter load reading quality on the meter boundary's asset
+        panel_tag = (
+            db.scalar(
+                select(TagMapping).where(
+                    TagMapping.plant_id == plant_id,
+                    TagMapping.asset_id == mb.asset_id,
+                    TagMapping.metric_key == "load",
+                )
+            )
+            if mb.asset_id
+            else None
+        )
+        panel_sensor = panel_tag.id if panel_tag else f"S-L{l.short_code}-PNL-load"
         latest = db.scalar(
             select(TelemetryReading)
-            .where(TelemetryReading.sensor_id == panel_sensor)
+            .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == panel_sensor)
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         )
         if not latest or latest.quality_flag != "good" or latest.value is None:
@@ -174,10 +187,9 @@ def create_pending_mv_record(
         if line_id
         else None
     )
-    count = len(db.scalars(select(EnergyBaselineMv.id)).all()) + 1
     mv = EnergyBaselineMv(
         id=str(uuid.uuid4()),
-        mv_code=f"MV-{1000 + count}",
+        mv_code=next_prefixed_code(db, EnergyBaselineMv.mv_code, "MV-", 1001),
         case_id=case_id,
         line_id=line_id,
         asset_id=asset_id,
@@ -202,14 +214,84 @@ def evaluate_energy_mv(
     now_utc: datetime,
     plant_id: str = "PL-01",
     force_insufficient_window: bool = False,
+    *,
+    parent_run_id: str | None = None,
+    trigger_kind: str = "direct_mv_evaluation",
+    expected_plant_id: str | None = None,
 ) -> EnergyBaselineMv:
     """
     Evaluate an Energy M&V record against comparable post-action window, meter boundary,
     and telemetry quality checks. Never verifies savings if quality or boundary checks fail.
     """
+    run_started_utc = utcnow()
+    try:
+        return _evaluate_energy_mv_core(
+            db,
+            mv_id=mv_id,
+            now_utc=now_utc,
+            plant_id=plant_id,
+            force_insufficient_window=force_insufficient_window,
+            parent_run_id=parent_run_id,
+            trigger_kind=trigger_kind,
+            expected_plant_id=expected_plant_id,
+            run_started_utc=run_started_utc,
+        )
+    except Exception as exc:
+        record_failed_agent_run_isolated(
+            plant_id=expected_plant_id or plant_id,
+            agent_name="EnergyMvAgent",
+            trigger_kind=trigger_kind,
+            started_at_utc=run_started_utc,
+            parent_run_id=parent_run_id,
+            exc=exc,
+            summary=f"Energy M&V evaluation failed before completion ({type(exc).__name__}).",
+        )
+        raise
+
+
+def _evaluate_energy_mv_core(
+    db: Session,
+    mv_id: str,
+    now_utc: datetime,
+    plant_id: str = "PL-01",
+    force_insufficient_window: bool = False,
+    *,
+    parent_run_id: str | None = None,
+    trigger_kind: str = "direct_mv_evaluation",
+    expected_plant_id: str | None = None,
+    run_started_utc: datetime | None = None,
+) -> EnergyBaselineMv:
+    from app.models import IncidentCase
+
+    started_utc = run_started_utc or utcnow()
     mv = db.get(EnergyBaselineMv, mv_id)
     if not mv:
         raise ValueError(f"M&V record '{mv_id}' not found")
+    parent_case = db.get(IncidentCase, mv.case_id)
+    if expected_plant_id and (not parent_case or parent_case.plant_id != expected_plant_id):
+        raise ValueError(f"M&V record '{mv_id}' not found for plant {expected_plant_id}")
+    if parent_case:
+        plant_id = parent_case.plant_id
+
+    def _trace_mv_result(failure_cat: str | None, outcome: str) -> EnergyBaselineMv:
+        record_agent_run(
+            db,
+            plant_id=plant_id,
+            agent_name="EnergyMvAgent",
+            trigger_kind=trigger_kind,
+            started_at_utc=started_utc,
+            ended_at_utc=utcnow(),
+            status="succeeded" if mv.status == "Verified" else "partial",
+            parent_run_id=parent_run_id,
+            case_id=mv.case_id,
+            decision_mode="deterministic",
+            model_used=False,
+            evidence_ids=[mv.mv_code],
+            failure_category=failure_cat,
+            retry_or_fallback_outcome=outcome,
+            summary=f"Evaluated {mv.mv_code} ({mv.measure_type}) -> {mv.status}.",
+        )
+        return mv
 
     tmap = get_threshold_map(db, plant_id)
     min_samples = int(get_num_config(tmap, "min_mv_samples", 3.0))
@@ -228,18 +310,24 @@ def evaluate_energy_mv(
         mv.measured_savings_kwh = None
         mv.measured_savings_inr = None
         mv.evaluated_at_utc = ensure_utc(now_utc)
-        return mv
+        return _trace_mv_result("unsupported_meter_boundary", "savings_claim_rejected")
 
     mv.boundary_supported = True
     line = db.get(ProductionLine, mv.line_id) if mv.line_id else None
-    sensor_id = (
-        f"S-L{line.short_code}-PNL-load"
-        if line
-        else f"S-{mv.asset_id}-load"
-        if mv.asset_id
-        else "S-EL-01-load"
+    tag = (
+        db.scalar(
+            select(TagMapping).where(
+                TagMapping.plant_id == plant_id,
+                TagMapping.asset_id == mb.asset_id,
+                TagMapping.metric_key == "load",
+            )
+        )
+        if mb.asset_id
+        else None
     )
-    tag = db.get(TagMapping, sensor_id)
+    sensor_id = tag.id if tag else (f"S-{mb.asset_id}-load" if mb.asset_id else "S-EL-01-load")
+    if not tag:
+        tag = db.get(TagMapping, sensor_id)
     readings = db.scalars(
         select(TelemetryReading)
         .where(TelemetryReading.sensor_id == sensor_id)
@@ -259,7 +347,7 @@ def evaluate_energy_mv(
         mv.measured_savings_kwh = None
         mv.measured_savings_inr = None
         mv.evaluated_at_utc = ensure_utc(now_utc)
-        return mv
+        return _trace_mv_result("mv_data_quality_rejected", "savings_claim_rejected")
 
     if readings and tag:
         age_s = (ensure_utc(now_utc) - ensure_utc(readings[0].ts_utc)).total_seconds()
@@ -273,7 +361,7 @@ def evaluate_energy_mv(
             mv.measured_savings_kwh = None
             mv.measured_savings_inr = None
             mv.evaluated_at_utc = ensure_utc(now_utc)
-            return mv
+            return _trace_mv_result("stale_telemetry_data", "savings_claim_rejected")
 
     if force_insufficient_window or len(readings) < min_samples:
         mv.quality_passed = False
@@ -282,7 +370,7 @@ def evaluate_energy_mv(
             f"Comparable post-action window still accumulating ({len(readings)}/{min_samples} valid meter samples)."
         )
         mv.evaluated_at_utc = ensure_utc(now_utc)
-        return mv
+        return _trace_mv_result("insufficient_mv_window", "held_pending")
 
     # Valid comparable M&V calculation
     mv.quality_passed = True
@@ -311,11 +399,11 @@ def evaluate_energy_mv(
     mv.status = "Verified"
     mv.rejection_reason = None
     mv.evaluated_at_utc = ensure_utc(now_utc)
-    return mv
+    return _trace_mv_result(None, "mv_verified")
 
 
 def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-01") -> dict[str, Any]:
-    """Return SEC by line, PF status, tariff schedule, and M&V summary."""
+    """Return SEC by line, PF status, tariff schedule, and M&V summary scoped to plant_id."""
     plant = get_plant(db, plant_id)
     local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
     tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
@@ -362,9 +450,18 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
             }
         )
 
-    mvs = db.scalars(select(EnergyBaselineMv).order_by(EnergyBaselineMv.mv_code.desc())).all()
+    from app.models import IncidentCase  # local import avoids cycle
+    mvs = db.scalars(
+        select(EnergyBaselineMv)
+        .join(IncidentCase, EnergyBaselineMv.case_id == IncidentCase.id)
+        .where(IncidentCase.plant_id == plant_id)
+        .order_by(EnergyBaselineMv.mv_code.desc())
+    ).all()
     return {
-        "current_tariff": {"name": tariff_name, "rate_inr_kwh": rate},
+        "plant_id": plant_id,
+        "currency_symbol": plant.currency_symbol,
+        "currency_code": plant.currency_code,
+        "current_tariff": {"name": tariff_name, "rate": rate, "rate_inr_kwh": rate},
         "line_sec": line_sec,
         "power_factor": pf_list,
         "mv_records": mvs,

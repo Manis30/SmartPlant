@@ -1,8 +1,9 @@
 from fastapi import APIRouter
 
-from app.api.v1 import cases, config_copilot, domains, operations, replay
+from app.api.v1 import auth, cases, config_copilot, domains, operations, replay
 
 api_router = APIRouter()
+api_router.include_router(auth.router, tags=["auth"])
 api_router.include_router(operations.router, tags=["operations"])
 api_router.include_router(cases.router, tags=["cases"])
 api_router.include_router(domains.router, tags=["domains"])

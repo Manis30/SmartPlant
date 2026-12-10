@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Pause,
   Play,
+  Radio,
   RotateCcw,
   ShieldCheck,
   Sliders,
@@ -38,13 +39,14 @@ const NAV_ITEMS = [
 ];
 
 export function Layout() {
-  const { role, setRole, board, sseConnected, refresh, toast, showToast } = usePlant();
+  const { role, setRole, plantId, setPlantId, plants, board, sseConnected, refresh, toast, showToast } = usePlant();
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const sim = board?.simulation;
   const kpis = board?.kpis;
   const openCases = kpis?.open_cases ?? 0;
+  const tzLabel = board?.plant?.timezone || "Asia/Kolkata";
 
   const handleReplayAction = async (fn: () => Promise<any>, label: string) => {
     setBusy(true);
@@ -77,13 +79,13 @@ export function Layout() {
               </Badge>
             </div>
             <p className="text-[11px] text-muted-foreground">
-              {board?.plant?.name || "Nexus Precision Manufacturing — Plant 01"} ({board?.plant?.timezone || "Asia/Kolkata"})
+              {board?.plant?.name || "Nexus Precision Manufacturing — Plant 01"} ({tzLabel} · {board?.plant?.currency_code || "INR"})
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 text-xs bg-secondary/70 border border-border rounded-md px-2.5 py-1">
-          <span className="text-muted-foreground">Sim Time (IST):</span>
+          <span className="text-muted-foreground">Sim Time ({tzLabel.split("/").pop()}):</span>
           <span className="font-mono font-semibold text-foreground">
             {fmtLocalTime(sim?.sim_time_local)}
           </span>
@@ -101,8 +103,8 @@ export function Layout() {
             disabled={busy}
             onClick={() =>
               handleReplayAction(
-                () => api.replayStart("compressor_full_recovery", false, role),
-                "Started primary E2E compressed-air disruption"
+                () => api.replayStart("compressor_full_recovery", false, role, plantId),
+                `Started compressed-air disruption on ${plantId}`
               )
             }
             title="Start Primary Compressed-Air Scenario"
@@ -113,7 +115,7 @@ export function Layout() {
             size="sm"
             disabled={busy}
             onClick={() =>
-              handleReplayAction(() => api.replayStep(role), "Advanced replay step")
+              handleReplayAction(() => api.replayStep(role, plantId), "Advanced replay step")
             }
             title="Step replay"
           >
@@ -124,7 +126,7 @@ export function Layout() {
             disabled={busy}
             onClick={() =>
               handleReplayAction(
-                () => (sim?.status === "paused" ? api.replayResume(role) : api.replayPause(role)),
+                () => (sim?.status === "paused" ? api.replayResume(role, plantId) : api.replayPause(role, plantId)),
                 sim?.status === "paused" ? "Replay resumed" : "Replay paused"
               )
             }
@@ -134,14 +136,47 @@ export function Layout() {
           <Button
             size="sm"
             disabled={busy}
-            onClick={() => handleReplayAction(() => api.replayReset(role), "Reset synthetic plant to baseline")}
+            onClick={() => handleReplayAction(() => api.replayReset(role, plantId), "Reset synthetic plant to baseline")}
             title="Reset baseline"
           >
             <RotateCcw className="w-3 h-3" /> Reset
           </Button>
+          <Button
+            size="sm"
+            variant={sim?.live_stream_active ? "success" : "outline"}
+            disabled={busy}
+            onClick={() =>
+              handleReplayAction(
+                () => api.toggleLiveStream(!sim?.live_stream_active, role, plantId),
+                sim?.live_stream_active ? "Live telemetry stream paused" : "Continuous synthetic telemetry stream active"
+              )
+            }
+            title="Toggle continuous synthetic telemetry ticker"
+          >
+            <Radio className="w-3 h-3" /> {sim?.live_stream_active ? "Live On" : "Live Off"}
+          </Button>
         </div>
 
         <div className="flex-1" />
+
+        {/* Plant Profile Switch */}
+        {plants.length > 0 && (
+          <div className="flex items-center gap-1.5 bg-sky-950/30 border border-sky-700/40 rounded-md px-2 py-1">
+            <span className="text-[11px] font-medium text-sky-300">Plant:</span>
+            <select
+              aria-label="Plant Profile Switch"
+              value={plantId}
+              onChange={(e) => setPlantId(e.target.value)}
+              className="bg-background border border-border rounded px-2 py-0.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+            >
+              {plants.map((p: any) => (
+                <option key={p.id} value={p.id}>
+                  {p.id} · {p.short_name} ({p.currency_code})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Synthetic Role Switch */}
         <div className="flex items-center gap-1.5 bg-amber-950/30 border border-amber-700/40 rounded-md px-2 py-1">
@@ -195,7 +230,7 @@ export function Layout() {
           })}
           <div className="mt-auto pt-3 border-t border-border text-[11px] text-muted-foreground px-2 space-y-1">
             <div>All telemetry, orders, rosters & savings are synthetic demo data.</div>
-            <div>Config v{board?.plant?.config_version ?? 1} · UTC DB / IST UI</div>
+            <div>Config v{board?.plant?.config_version ?? 1} · UTC DB / {tzLabel.split("/").pop()} UI</div>
           </div>
         </aside>
 

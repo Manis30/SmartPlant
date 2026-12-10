@@ -11,9 +11,11 @@ from app.models import (
     Alarm,
     ApprovalRecord,
     CaseEvent,
+    CaseImpactEntry,
     EnergyBaselineMv,
     EvidenceRef,
     IncidentCase,
+    Plant,
     ProductionLine,
     ProductionOrder,
     UtilityAsset,
@@ -23,10 +25,18 @@ from app.models import (
 )
 
 
-def serialize_case_summary(c: IncidentCase, tz: str) -> dict[str, Any]:
+def serialize_case_summary(
+    c: IncidentCase,
+    tz: str,
+    currency_code: str = "INR",
+    currency_symbol: str = "₹",
+) -> dict[str, Any]:
     return {
         "id": c.id,
+        "plant_id": c.plant_id,
         "case_code": c.case_code,
+        "currency_code": currency_code,
+        "currency_symbol": currency_symbol,
         "title": c.title,
         "cause": c.cause,
         "primary_domain": c.primary_domain,
@@ -62,12 +72,23 @@ def serialize_case_summary(c: IncidentCase, tz: str) -> dict[str, Any]:
         "closed_at_local": to_plant_local_iso(c.closed_at_utc, tz),
         "config_version": c.config_version,
         "llm_narrative": c.llm_narrative,
+        "recommendations": c.recommendations or [],
+        "options_compared": c.options_compared or [],
         "is_synthetic": c.is_synthetic,
     }
 
 
 def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, Any]:
-    data = serialize_case_summary(c, tz)
+    from app.services.impact_ledger import recalculate_case_impact_ledger, serialize_case_impact_ledger
+    from app.services.recovery_coordinator import AGENT_TOOLS_POLICY
+
+    plant = db.get(Plant, c.plant_id)
+    currency_code = plant.currency_code if plant else "INR"
+    currency_symbol = plant.currency_symbol if plant else "₹"
+    data = serialize_case_summary(c, tz, currency_code=currency_code, currency_symbol=currency_symbol)
+    data["plant_name"] = plant.name if plant else c.plant_id
+    data["plant_timezone"] = tz
+    data["agent_tools_policy"] = AGENT_TOOLS_POLICY
     events = db.scalars(
         select(CaseEvent).where(CaseEvent.case_id == c.id).order_by(CaseEvent.seq)
     ).all()
@@ -96,19 +117,25 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
         .where(WorkforceCandidateEval.case_id == c.id)
         .order_by(desc(WorkforceCandidateEval.eligible), desc(WorkforceCandidateEval.rank_score))
     ).all()
-    alarms = db.scalars(select(Alarm).where(Alarm.case_id == c.id)).all()
+    alarms = db.scalars(select(Alarm).where(Alarm.plant_id == c.plant_id, Alarm.case_id == c.id)).all()
     lines = (
-        db.scalars(select(ProductionLine).where(ProductionLine.id.in_(c.affected_lines))).all()
+        db.scalars(
+            select(ProductionLine).where(ProductionLine.plant_id == c.plant_id, ProductionLine.id.in_(c.affected_lines))
+        ).all()
         if c.affected_lines
         else []
     )
     orders = (
-        db.scalars(select(ProductionOrder).where(ProductionOrder.line_id.in_(c.affected_lines))).all()
+        db.scalars(
+            select(ProductionOrder).where(ProductionOrder.plant_id == c.plant_id, ProductionOrder.line_id.in_(c.affected_lines))
+        ).all()
         if c.affected_lines
         else []
     )
     assets = (
-        db.scalars(select(UtilityAsset).where(UtilityAsset.id.in_(c.affected_assets))).all()
+        db.scalars(
+            select(UtilityAsset).where(UtilityAsset.plant_id == c.plant_id, UtilityAsset.id.in_(c.affected_assets))
+        ).all()
         if c.affected_assets
         else []
     )
@@ -179,6 +206,11 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
             "status": a.status,
             "notes": a.notes,
             "evidence_ids": a.evidence_ids,
+            "recommendation_id": a.recommendation_id,
+            "expected_benefit": a.expected_benefit,
+            "risks_constraints": a.risks_constraints,
+            "confidence": a.confidence,
+            "auto_executed": a.auto_executed,
             "retry_count": a.retry_count,
             "started_at_local": to_plant_local_iso(a.started_at_utc, tz),
             "completed_at_local": to_plant_local_iso(a.completed_at_utc, tz),
@@ -298,4 +330,12 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
         {"id": a.id, "name": a.name, "asset_type": a.asset_type, "state": a.state, "owner_role": a.owner_role}
         for a in assets
     ]
+    ledger_rows = db.scalars(
+        select(CaseImpactEntry)
+        .where(CaseImpactEntry.plant_id == c.plant_id, CaseImpactEntry.case_id == c.id)
+        .order_by(CaseImpactEntry.measure_key)
+    ).all()
+    if not ledger_rows:
+        ledger_rows = recalculate_case_impact_ledger(db, case=c)
+    data["impact_ledger"] = serialize_case_impact_ledger(ledger_rows, tz, currency_code)
     return data

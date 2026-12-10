@@ -93,3 +93,19 @@ def get_meter_boundary(
             )
         )
     return None
+
+
+def next_prefixed_code(db: Session, column: Any, prefix: str, start: int) -> str:
+    """Return a monotonically increasing unique code '<prefix><max+1>' safe across per-plant resets."""
+    codes = db.scalars(select(column)).all()
+    max_num = start - 1
+    plen = len(prefix)
+    for code in codes:
+        if isinstance(code, str) and code.startswith(prefix):
+            try:
+                num = int(code[plen:])
+                if num > max_num:
+                    max_num = num
+            except ValueError:
+                continue
+    return f"{prefix}{max_num + 1}"

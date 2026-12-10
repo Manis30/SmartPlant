@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -19,6 +21,7 @@ from app.models import (
     WorkAction,
 )
 from app.seed.seeder import reset_runtime_state
+from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.agents.energy_agent import create_pending_mv_record, evaluate_energy_mv
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
@@ -109,11 +112,42 @@ SCENARIO_CATALOG = [
 ]
 
 
-def _get_sim(db: Session) -> SimulationRun:
-    sim = db.get(SimulationRun, "SIM-CURRENT")
+def _get_sim(db: Session, plant_id: str = "PL-01") -> SimulationRun:
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
     if not sim:
-        raise ValueError("Simulation state not initialized; run seeder.")
+        raise ValueError(f"Simulation state not initialized for plant '{plant_id}'; run seeder.")
     return sim
+
+
+def _plant_compressor_sensor(plant_id: str) -> str:
+    return "S-P2-AC-01-press" if plant_id == "PL-02" else "S-AC-01-press"
+
+
+def _plant_panel_sensor(db: Session, plant_id: str, line_id: str | None = None) -> str:
+    stmt = (
+        select(MeterBoundary)
+        .where(
+            MeterBoundary.plant_id == plant_id,
+            MeterBoundary.line_id == line_id if line_id else MeterBoundary.line_id.is_not(None),
+        )
+        .order_by(MeterBoundary.line_id)
+    )
+    mb = db.scalar(stmt)
+    if mb:
+        tag = db.scalar(
+            select(TagMapping).where(
+                TagMapping.plant_id == plant_id,
+                TagMapping.asset_id == mb.asset_id,
+                TagMapping.metric_key == "load",
+            )
+        )
+        if tag:
+            return tag.id
+    return "S-LA-PNL-load"
+
+
+def _plant_unmetered_asset(plant_id: str) -> str:
+    return "P2-AC-02" if plant_id == "PL-02" else "AC-02"
 
 
 def _push_readings(
@@ -128,6 +162,7 @@ def _push_readings(
     tag = db.get(TagMapping, sensor_id)
     if not tag:
         raise ValueError(f"Unknown sensor '{sensor_id}'")
+    mb = db.scalar(select(MeterBoundary).where(MeterBoundary.plant_id == tag.plant_id, MeterBoundary.asset_id == tag.asset_id))
     ts = ensure_utc(start_utc)
     for idx, val in enumerate(values):
         sample_ts = ts + timedelta(seconds=idx * step_s) - timedelta(seconds=age_offset_s)
@@ -136,7 +171,7 @@ def _push_readings(
                 plant_id=tag.plant_id,
                 sensor_id=tag.id,
                 asset_id=tag.asset_id,
-                line_id="LN-A" if tag.asset_id == "LA-PNL" else None,
+                line_id=mb.line_id if mb else ("LN-A" if tag.asset_id == "LA-PNL" else None),
                 ts_utc=sample_ts,
                 value=val,
                 unit=tag.unit,
@@ -163,72 +198,237 @@ def start_replay(
     scenario_key: str,
     auto_complete: bool = False,
     actor: ActorContext,
+    plant_id: str = "PL-01",
 ) -> dict[str, Any]:
     valid_keys = {s["key"] for s in SCENARIO_CATALOG}
     if scenario_key not in valid_keys:
         raise ValueError(f"Unknown scenario '{scenario_key}'")
 
-    reset_runtime_state(db)
-    sim = _get_sim(db)
+    reset_runtime_state(db, plant_id=plant_id)
+    sim = _get_sim(db, plant_id)
     sim.scenario_key = scenario_key
     sim.status = "running"
     sim.step_index = 0
-    _append_sim_log(sim, sim.sim_time_utc, f"Started scenario '{scenario_key}' (auto_complete={auto_complete}).")
+    _append_sim_log(sim, sim.sim_time_utc, f"Started scenario '{scenario_key}' on {plant_id} (auto_complete={auto_complete}).")
     db.commit()
 
-    res = step_replay(db, actor=actor)
+    res = step_replay(db, actor=actor, plant_id=plant_id)
     if auto_complete:
         while sim.status == "running":
-            res = step_replay(db, actor=actor)
-    live_bus.publish("replay_updated", {"scenario_key": scenario_key, "status": sim.status, "step": sim.step_index})
+            res = step_replay(db, actor=actor, plant_id=plant_id)
+    live_bus.emit_durable(
+        db,
+        event_type="replay_updated",
+        data={"plant_id": plant_id, "scenario_key": scenario_key, "status": sim.status, "step": sim.step_index},
+        plant_id=plant_id,
+    )
+    db.commit()
     return res
 
 
-def pause_replay(db: Session) -> SimulationRun:
-    sim = _get_sim(db)
+def pause_replay(db: Session, plant_id: str = "PL-01") -> SimulationRun:
+    sim = _get_sim(db, plant_id)
     if sim.status == "running":
         sim.status = "paused"
         _append_sim_log(sim, sim.sim_time_utc, "Simulation paused by operator.")
+        live_bus.emit_durable(
+            db,
+            event_type="replay_updated",
+            data={"plant_id": plant_id, "scenario_key": sim.scenario_key, "status": sim.status, "step": sim.step_index},
+            plant_id=plant_id,
+        )
         db.commit()
-        live_bus.publish("replay_updated", {"scenario_key": sim.scenario_key, "status": sim.status, "step": sim.step_index})
     return sim
 
 
-def resume_replay(db: Session) -> SimulationRun:
-    sim = _get_sim(db)
+def resume_replay(db: Session, plant_id: str = "PL-01") -> SimulationRun:
+    sim = _get_sim(db, plant_id)
     if sim.status == "paused":
         sim.status = "running"
         _append_sim_log(sim, sim.sim_time_utc, "Simulation resumed by operator.")
+        live_bus.emit_durable(
+            db,
+            event_type="replay_updated",
+            data={"plant_id": plant_id, "scenario_key": sim.scenario_key, "status": sim.status, "step": sim.step_index},
+            plant_id=plant_id,
+        )
         db.commit()
-        live_bus.publish("replay_updated", {"scenario_key": sim.scenario_key, "status": sim.status, "step": sim.step_index})
     return sim
 
 
-def reset_replay(db: Session) -> SimulationRun:
-    reset_runtime_state(db)
-    sim = _get_sim(db)
-    live_bus.publish("replay_reset", {"scenario_key": sim.scenario_key, "status": sim.status})
+def reset_replay(db: Session, plant_id: str = "PL-01") -> SimulationRun:
+    reset_runtime_state(db, plant_id=plant_id)
+    sim = _get_sim(db, plant_id)
+    live_bus.emit_durable(
+        db,
+        event_type="replay_reset",
+        data={"plant_id": plant_id, "scenario_key": sim.scenario_key, "status": sim.status},
+        plant_id=plant_id,
+    )
+    db.commit()
     return sim
 
 
-def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
-    sim = _get_sim(db)
+def set_live_stream(db: Session, *, plant_id: str = "PL-01", active: bool) -> SimulationRun:
+    sim = _get_sim(db, plant_id)
+    sim.live_stream_active = active
+    _append_sim_log(sim, sim.sim_time_utc, f"Continuous synthetic stream {'enabled' if active else 'paused'}.")
+    live_bus.emit_durable(
+        db,
+        event_type="live_stream_toggled",
+        data={"plant_id": plant_id, "live_stream_active": sim.live_stream_active, "status": sim.status},
+        plant_id=plant_id,
+    )
+    db.commit()
+    return sim
+
+
+def tick_live_stream(db: Session, *, plant_id: str = "PL-01") -> dict[str, Any]:
+    sim = _get_sim(db, plant_id)
+    if not sim.live_stream_active or sim.status == "paused":
+        return {"ticked": False, "plant_id": plant_id, "status": sim.status}
+
+    if sim.status == "running":
+        # Delegate directly to step_replay so only one parent ReplayOrchestrator run is recorded per step.
+        step_res = step_replay(
+            db,
+            actor=ActorContext("Recovery Coordinator", "Synthetic Live Stream"),
+            plant_id=plant_id,
+            _trigger_source="live_stream_step",
+        )
+        return {"ticked": True, "mode": "scenario_step", "plant_id": plant_id, "details": step_res}
+
+    tick_run_id = str(uuid.uuid4())
+    run_started_utc = utcnow()
+    try:
+        interval = max(5, int(sim.tick_interval_s or 5))
+        sim.sim_time_utc = ensure_utc(sim.sim_time_utc) + timedelta(seconds=interval)
+        now = sim.sim_time_utc
+        comp_sensor = _plant_compressor_sensor(plant_id)
+        panel_sensor = _plant_panel_sensor(db, plant_id)
+        phase = now.timestamp() / 15.0
+        comp_val = round(7.2 + 0.08 * math.sin(phase), 3)
+        panel_val = round(235.0 + 4.5 * math.cos(phase), 2)
+        _push_readings(db, comp_sensor, [comp_val], now, step_s=1)
+        _push_readings(db, panel_sensor, [panel_val], now, step_s=1)
+        escalations = check_and_escalate_slas(
+            db,
+            now,
+            plant_id=plant_id,
+            parent_run_id=tick_run_id,
+            trigger_kind="live_stream_sla_sweep",
+            emit_when_idle=False,
+        )
+        sim.updated_at_utc = utcnow()
+        esc_case_ids = list(dict.fromkeys(e["case_id"] for e in escalations))
+        record_agent_run(
+            db,
+            run_id=tick_run_id,
+            plant_id=plant_id,
+            agent_name="LiveStreamTicker",
+            trigger_kind="live_stream_tick",
+            started_at_utc=run_started_utc,
+            ended_at_utc=utcnow(),
+            status="succeeded",
+            case_id=esc_case_ids[0] if len(esc_case_ids) == 1 else None,
+            decision_mode="deterministic",
+            model_used=False,
+            summary=f"Live telemetry tick ({comp_sensor}={comp_val}, {panel_sensor}={panel_val}); {len(escalations)} SLA escalation(s).",
+        )
+        payload = {
+            "ticked": True,
+            "mode": "telemetry_jitter",
+            "plant_id": plant_id,
+            "sim_time_utc": now.isoformat(),
+            "readings": {comp_sensor: comp_val, panel_sensor: panel_val},
+            "escalations": len(escalations),
+        }
+        live_bus.emit_durable(
+            db,
+            event_type="telemetry_tick",
+            data=payload,
+            plant_id=plant_id,
+            case_id=esc_case_ids[0] if len(esc_case_ids) == 1 else None,
+        )
+        db.commit()
+    except Exception as exc:
+        record_failed_agent_run_isolated(
+            plant_id=plant_id,
+            agent_name="LiveStreamTicker",
+            trigger_kind="live_stream_tick",
+            started_at_utc=run_started_utc,
+            run_id=tick_run_id,
+            exc=exc,
+            summary=f"Live stream tick failed ({type(exc).__name__}).",
+        )
+        raise
+    return payload
+
+
+def step_replay(
+    db: Session,
+    *,
+    actor: ActorContext,
+    plant_id: str = "PL-01",
+    _trigger_source: str = "replay_step",
+) -> dict[str, Any]:
+    step_run_id = str(uuid.uuid4())
+    run_started_utc = utcnow()
+    try:
+        return _step_replay_core(
+            db,
+            actor=actor,
+            plant_id=plant_id,
+            step_run_id=step_run_id,
+            trigger_kind=_trigger_source,
+            run_started_utc=run_started_utc,
+        )
+    except Exception as exc:
+        record_failed_agent_run_isolated(
+            plant_id=plant_id,
+            agent_name="ReplayOrchestrator",
+            trigger_kind=_trigger_source,
+            started_at_utc=run_started_utc,
+            run_id=step_run_id,
+            exc=exc,
+            summary=f"Replay step failed ({type(exc).__name__}).",
+        )
+        raise
+
+
+def _step_replay_core(
+    db: Session,
+    *,
+    actor: ActorContext,
+    plant_id: str,
+    step_run_id: str,
+    trigger_kind: str,
+    run_started_utc: datetime,
+) -> dict[str, Any]:
+    sim = _get_sim(db, plant_id)
     if sim.status == "paused":
         sim.status = "running"
     key = sim.scenario_key
     step = sim.step_index
     now = ensure_utc(sim.sim_time_utc)
-    outcome: dict[str, Any] = {"scenario_key": key, "step_executed": step, "details": {}}
+    comp_sensor = _plant_compressor_sensor(plant_id)
+    panel_sensor = _plant_panel_sensor(db, plant_id)
+    unmetered_asset = _plant_unmetered_asset(plant_id)
+    step_case_id: str | None = None
+    outcome: dict[str, Any] = {"plant_id": plant_id, "scenario_key": key, "step_executed": step, "details": {}}
 
     if key == "normal_operation":
-        now = _push_readings(db, "S-AC-01-press", [7.2, 7.18, 7.21], now, step_s=2)
+        now = _push_readings(db, comp_sensor, [7.2, 7.18, 7.21], now, step_s=2)
         res = process_utility_sensor_event(
             db,
-            sensor_id="S-AC-01-press",
-            idempotency_key=f"normal-ac01-{step}",
+            sensor_id=comp_sensor,
+            idempotency_key=f"normal-{plant_id}-{step}",
             now_utc=now,
             actor=actor,
+            plant_id=plant_id,
+            parent_run_id=step_run_id,
         )
+        step_case_id = res.get("case_id")
         sim.sim_time_utc = now + timedelta(seconds=5)
         sim.step_index += 1
         sim.status = "completed"
@@ -237,22 +437,28 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "compressor_full_recovery":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.65, 4.62, 4.58, 4.55], now, step_s=1)
+            now = _push_readings(db, comp_sensor, [4.65, 4.62, 4.58, 4.55], now, step_s=1)
             res = process_utility_sensor_event(
                 db,
-                sensor_id="S-AC-01-press",
-                idempotency_key="sc-full-ac01-drop",
+                sensor_id=comp_sensor,
+                idempotency_key=f"sc-full-{plant_id}-drop",
                 now_utc=now,
                 actor=actor,
+                plant_id=plant_id,
+                parent_run_id=step_run_id,
             )
+            step_case_id = res.get("case_id")
             sim.sim_time_utc = now + timedelta(seconds=10)
             sim.step_index = 1
-            _append_sim_log(sim, sim.sim_time_utc, f"Step 1: AC-01 pressure drop opened {res.get('case_code')}.")
+            _append_sim_log(sim, sim.sim_time_utc, f"Step 1: {comp_sensor} pressure drop opened {res.get('case_code')}.")
             outcome["details"] = res
         elif step == 1:
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
             if case:
-                acknowledge_case(db, case.id, ActorContext("Maintenance Lead", "Divya Das"), now + timedelta(seconds=15))
+                acknowledge_case(db, case.id, ActorContext("Maintenance Lead", "Divya Das"), now + timedelta(seconds=15), plant_id=plant_id)
                 if case.status == "Pending Approval":
                     decide_approval(
                         db,
@@ -261,26 +467,31 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
                         comment="LOTO isolation and technician dispatch approved.",
                         actor=ActorContext("Shift Lead", "Deepa Shetty"),
                         now_utc=now + timedelta(seconds=30),
+                        plant_id=plant_id,
                     )
                 for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
                     record_work_action(
                         db,
                         action_id=act.id,
                         operation="complete",
-                        note="Replaced leaking coupling seal on AC-01 header under LOTO.",
+                        note="Replaced leaking coupling seal on compressor header under LOTO.",
                         actor=ActorContext("Maintenance Lead", "Divya Das"),
                         now_utc=now + timedelta(seconds=120),
                         evidence_desc="LOTO tag cleared + coupling pressure test passed",
+                        plant_id=plant_id,
                     )
             sim.sim_time_utc = now + timedelta(seconds=150)
             sim.step_index = 2
             _append_sim_log(sim, sim.sim_time_utc, "Step 2: Owner ack, human approval, and maintenance repair recorded.")
             outcome["details"] = {"case_code": case.case_code if case else None}
         elif step == 2:
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
-            # Push 25s of stable good pressure on AC-01 and restore lines
-            now = _push_readings(db, "S-AC-01-press", [7.15] * 6, now, step_s=5)
-            for lid in (case.affected_lines or []) if case else ["LN-A", "LN-B", "LN-C"]:
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
+            # Push 25s of stable good pressure and restore affected lines
+            now = _push_readings(db, comp_sensor, [7.15] * 6, now, step_s=5)
+            for lid in (case.affected_lines or []) if case else []:
                 line = db.get(ProductionLine, lid)
                 if line:
                     line.status = "running"
@@ -289,21 +500,31 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
                     line.current_kw = round(line.base_kw * 0.74, 2)
                     line.status_reason = None
             db.flush()
-            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor) if case else {}
+            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             sim.sim_time_utc = now + timedelta(seconds=30)
             sim.step_index = 3
             _append_sim_log(sim, sim.sim_time_utc, f"Step 3: Equipment & production recovery verified -> {ver.get('status')}.")
             outcome["details"] = ver
         else:
             # Step 3: Push good comparable meter readings and verify Energy M&V + Handover
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
-            now = _push_readings(db, "S-LA-PNL-load", [228.0, 226.5, 229.0, 227.5], now, step_s=5)
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
             mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all() if case else []
+            target_sensor = _plant_panel_sensor(db, plant_id, line_id=mvs[0].line_id if mvs else None)
+            now = _push_readings(db, target_sensor, [228.0, 226.5, 229.0, 227.5], now, step_s=5)
             mv_statuses = []
             for mv in mvs:
-                ev_mv = evaluate_energy_mv(db, mv.id, now)
+                ev_mv = evaluate_energy_mv(
+                    db,
+                    mv.id,
+                    now,
+                    parent_run_id=step_run_id,
+                    trigger_kind="replay_mv_evaluation",
+                )
                 mv_statuses.append({"mv_code": ev_mv.mv_code, "status": ev_mv.status, "kwh": ev_mv.measured_savings_kwh})
-            ho = generate_shift_handover(db, actor=actor, now_utc=now)
+            ho = generate_shift_handover(db, actor=actor, now_utc=now, plant_id=plant_id, parent_run_id=step_run_id)
             sim.sim_time_utc = now + timedelta(seconds=10)
             sim.step_index = 4
             sim.status = "completed"
@@ -312,9 +533,10 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "duplicate_replayed_event":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.7, 4.68, 4.65, 4.62], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="replay-key-ac01-01", now_utc=now, actor=actor)
-            r2 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="replay-key-ac01-01", now_utc=now + timedelta(seconds=12), actor=actor)
+            now = _push_readings(db, comp_sensor, [4.7, 4.68, 4.65, 4.62], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"replay-key-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
+            r2 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"replay-key-{plant_id}-01", now_utc=now + timedelta(seconds=12), actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
+            step_case_id = r1.get("case_id")
             sim.sim_time_utc = now + timedelta(seconds=20)
             sim.step_index = 1
             sim.status = "completed"
@@ -323,25 +545,38 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "stale_meter":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.6, 4.58, 4.55, 4.54], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="sc-stale-01", now_utc=now, actor=actor)
+            now = _push_readings(db, comp_sensor, [4.6, 4.58, 4.55, 4.54], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"sc-stale-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
+            step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved for inspection", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10))
+                decide_approval(db, case_id=case.id, decision="approve", comment="Approved for inspection", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Repair logged", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40))
+                    record_work_action(db, action_id=act.id, operation="complete", note="Repair logged", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Case opened & repair logged; preparing stale telemetry check.")
             outcome["details"] = r1
         else:
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
             # Push stale readings (60s old) and stale meter reading
-            now = _push_readings(db, "S-AC-01-press", [7.2], now, quality_flag="stale", age_offset_s=60)
-            now = _push_readings(db, "S-LA-PNL-load", [220.0, 220.0, 220.0], now, quality_flag="stale", age_offset_s=60)
-            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor) if case else {}
+            now = _push_readings(db, comp_sensor, [7.2], now, quality_flag="stale", age_offset_s=60)
+            now = _push_readings(db, panel_sensor, [220.0, 220.0, 220.0], now, quality_flag="stale", age_offset_s=60)
+            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all() if case else []
-            mv_out = [evaluate_energy_mv(db, m.id, now).status for m in mvs]
+            mv_out = [
+                evaluate_energy_mv(
+                    db,
+                    m.id,
+                    now,
+                    parent_run_id=step_run_id,
+                    trigger_kind="replay_mv_evaluation",
+                ).status
+                for m in mvs
+            ]
             sim.sim_time_utc = now + timedelta(seconds=10)
             sim.step_index = 2
             sim.status = "completed"
@@ -350,14 +585,24 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "missed_ack_escalation":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.8, 4.75, 4.72, 4.70], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="sc-ack-miss-01", now_utc=now, actor=actor)
+            now = _push_readings(db, comp_sensor, [4.8, 4.75, 4.72, 4.70], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"sc-ack-miss-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
+            step_case_id = r1.get("case_id")
             sim.sim_time_utc = now + timedelta(seconds=360)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, f"Step 1: Opened {r1.get('case_code')}; advancing clock +360s without owner ack.")
             outcome["details"] = r1
         else:
-            esc = check_and_escalate_slas(db, now)
+            esc = check_and_escalate_slas(
+                db,
+                now,
+                plant_id=plant_id,
+                parent_run_id=step_run_id,
+                trigger_kind="replay_sla_check",
+                emit_when_idle=True,
+            )
+            if len(esc) == 1:
+                step_case_id = esc[0].get("case_id")
             sim.sim_time_utc = now + timedelta(seconds=10)
             sim.step_index = 2
             sim.status = "completed"
@@ -366,21 +611,25 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "failed_repair_verification":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [5.35, 5.32, 5.28, 5.25], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="sc-fail-ver-01", now_utc=now, actor=actor)
+            now = _push_readings(db, comp_sensor, [5.35, 5.32, 5.28, 5.25], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"sc-fail-ver-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
+            step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10))
+                decide_approval(db, case_id=case.id, decision="approve", comment="Approved repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Tightened valve; awaiting check", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50))
+                    record_work_action(db, action_id=act.id, operation="complete", note="Tightened valve; awaiting check", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
-            _append_sim_log(sim, sim.sim_time_utc, "Step 1: Repair completed while AC-01 pressure stays low (5.3 bar).")
+            _append_sim_log(sim, sim.sim_time_utc, "Step 1: Repair completed while compressor pressure stays low (5.3 bar).")
             outcome["details"] = r1
         else:
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
-            now = _push_readings(db, "S-AC-01-press", [5.30, 5.29, 5.31], now, step_s=5)
-            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor) if case else {}
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
+            now = _push_readings(db, comp_sensor, [5.30, 5.29, 5.31], now, step_s=5)
+            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             sim.sim_time_utc = now + timedelta(seconds=15)
             sim.step_index = 2
             sim.status = "completed"
@@ -389,22 +638,26 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "equipment_without_production_recovery":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.6, 4.55, 4.52, 4.50], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="sc-split-rec-01", now_utc=now, actor=actor)
+            now = _push_readings(db, comp_sensor, [4.6, 4.55, 4.52, 4.50], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"sc-split-rec-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
+            step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved isolation & repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10))
+                decide_approval(db, case_id=case.id, decision="approve", comment="Approved isolation & repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Air header restored", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50))
+                    record_work_action(db, action_id=act.id, operation="complete", note="Air header restored", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
-            _append_sim_log(sim, sim.sim_time_utc, "Step 1: AC-01 repair logged; lines remain stopped.")
+            _append_sim_log(sim, sim.sim_time_utc, "Step 1: Compressor repair logged; lines remain stopped.")
             outcome["details"] = r1
         else:
-            case = db.scalar(select(IncidentCase).order_by(IncidentCase.opened_at_utc.desc()))
-            # Pressure stabilizes at 7.2 bar, but LN-A & LN-B remain stopped!
-            now = _push_readings(db, "S-AC-01-press", [7.2] * 6, now, step_s=5)
-            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor) if case else {}
+            case = db.scalar(
+                select(IncidentCase).where(IncidentCase.plant_id == plant_id).order_by(IncidentCase.opened_at_utc.desc())
+            )
+            step_case_id = case.id if case else None
+            # Pressure stabilizes at 7.2 bar, but affected lines remain stopped!
+            now = _push_readings(db, comp_sensor, [7.2] * 6, now, step_s=5)
+            ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             sim.sim_time_utc = now + timedelta(seconds=15)
             sim.step_index = 2
             sim.status = "completed"
@@ -413,14 +666,15 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
 
     elif key == "energy_mv_rejected_or_pending":
         if step == 0:
-            now = _push_readings(db, "S-AC-01-press", [4.6, 4.58, 4.55, 4.52], now, step_s=1)
-            r1 = process_utility_sensor_event(db, sensor_id="S-AC-01-press", idempotency_key="sc-mv-01", now_utc=now, actor=actor)
+            now = _push_readings(db, comp_sensor, [4.6, 4.58, 4.55, 4.52], now, step_s=1)
+            r1 = process_utility_sensor_event(db, sensor_id=comp_sensor, idempotency_key=f"sc-mv-{plant_id}-01", now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
+            step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10))
+                decide_approval(db, case_id=case.id, decision="approve", comment="Approved", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Fixed", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40))
-                now = _push_readings(db, "S-AC-01-press", [7.2] * 6, now + timedelta(seconds=45), step_s=5)
+                    record_work_action(db, action_id=act.id, operation="complete", note="Fixed", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
+                now = _push_readings(db, comp_sensor, [7.2] * 6, now + timedelta(seconds=45), step_s=5)
                 for lid in (case.affected_lines or []):
                     l = db.get(ProductionLine, lid)
                     if l:
@@ -428,23 +682,41 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
                         l.output_factor = 1.0
                         l.units_per_hour_actual = l.rated_uph
                         l.current_kw = round(l.base_kw * 0.74, 2)
-                ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor)
-                # Push 1 fresh meter reading (< min_mv_samples=3) so primary M&V stays Pending, and add AC-02 unsupported boundary -> Rejected
-                now = _push_readings(db, "S-LA-PNL-load", [228.0], now, step_s=1)
+                ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
                 mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
-                mv_pending = evaluate_energy_mv(db, mvs[0].id, now, force_insufficient_window=True) if mvs else None
+                target_sensor = _plant_panel_sensor(db, plant_id, line_id=mvs[0].line_id if mvs else None)
+                now = _push_readings(db, target_sensor, [228.0], now, step_s=1)
+                mv_pending = (
+                    evaluate_energy_mv(
+                        db,
+                        mvs[0].id,
+                        now,
+                        force_insufficient_window=True,
+                        parent_run_id=step_run_id,
+                        trigger_kind="replay_mv_evaluation",
+                    )
+                    if mvs
+                    else None
+                )
                 mv_unmetered = create_pending_mv_record(
                     db,
                     case_id=case.id,
                     line_id=None,
-                    asset_id="AC-02",
+                    asset_id=unmetered_asset,
                     measure_type="air_leak_repair",
                     est_kwh=140.0,
                     est_inr=1106.0,
                     now_utc=now,
+                    plant_id=plant_id,
                 )
                 db.flush()
-                mv_rej = evaluate_energy_mv(db, mv_unmetered.id, now)
+                mv_rej = evaluate_energy_mv(
+                    db,
+                    mv_unmetered.id,
+                    now,
+                    parent_run_id=step_run_id,
+                    trigger_kind="replay_mv_evaluation",
+                )
                 outcome["details"] = {
                     "case_status": ver.get("status"),
                     "mv_pending": mv_pending.status if mv_pending else None,
@@ -454,8 +726,40 @@ def step_replay(db: Session, *, actor: ActorContext) -> dict[str, Any]:
             sim.sim_time_utc = now + timedelta(seconds=10)
             sim.step_index = 1
             sim.status = "completed"
-            _append_sim_log(sim, sim.sim_time_utc, "Operational case closed while Energy M&V remained Pending and unmetered AC-02 M&V was Rejected.")
+            _append_sim_log(sim, sim.sim_time_utc, f"Operational case closed while Energy M&V remained Pending and unmetered {unmetered_asset} M&V was Rejected.")
 
+    if not (key == "missed_ack_escalation" and step in {0, 1}):
+        esc = check_and_escalate_slas(
+            db,
+            sim.sim_time_utc,
+            plant_id=plant_id,
+            parent_run_id=step_run_id,
+            trigger_kind="replay_sla_sweep",
+            emit_when_idle=False,
+        )
+        if esc:
+            outcome["sla_escalations"] = esc
+
+    record_agent_run(
+        db,
+        run_id=step_run_id,
+        plant_id=plant_id,
+        agent_name="ReplayOrchestrator",
+        trigger_kind=trigger_kind,
+        started_at_utc=run_started_utc,
+        ended_at_utc=utcnow(),
+        status="succeeded",
+        case_id=step_case_id,
+        decision_mode="deterministic",
+        model_used=False,
+        summary=f"Executed replay scenario '{key}' step {step} -> sim status '{sim.status}'.",
+    )
+    live_bus.emit_durable(
+        db,
+        event_type="replay_stepped",
+        data=outcome,
+        plant_id=plant_id,
+        case_id=step_case_id,
+    )
     db.commit()
-    live_bus.publish("replay_stepped", outcome)
     return outcome

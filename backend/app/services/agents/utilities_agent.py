@@ -158,7 +158,7 @@ def evaluate_sensor_event(
 
     recent = db.scalars(
         select(TelemetryReading)
-        .where(TelemetryReading.sensor_id == sensor_id)
+        .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == sensor_id)
         .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         .limit(max(persist_s, 5))
     ).all()
@@ -281,7 +281,7 @@ def verify_equipment_recovery(
 
     # Focus on primary pressure/rule sensors that had alarms or are on the faulted assets
     active_alarms = db.scalars(
-        select(Alarm).where(Alarm.asset_id.in_(asset_ids), Alarm.state == "Active")
+        select(Alarm).where(Alarm.plant_id == plant_id, Alarm.asset_id.in_(asset_ids), Alarm.state == "Active")
     ).all()
     target_sensor_ids = {a.sensor_id for a in active_alarms}
     target_sensors = [s for s in sensors if s.id in target_sensor_ids] or [
@@ -291,7 +291,7 @@ def verify_equipment_recovery(
     for s in target_sensors:
         readings = db.scalars(
             select(TelemetryReading)
-            .where(TelemetryReading.sensor_id == s.id)
+            .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == s.id)
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
             .limit(30)
         ).all()

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.core.security import ActorContext, resolve_actor
+from app.core.security import ActorContext, resolve_actor, resolve_plant_id
 from app.core.time_utils import to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import ApprovalRecord, IncidentCase, Plant, SimulationRun, WorkAction
 from app.schemas.api import ActionUpdateRequest, ApprovalDecisionRequest
+from app.services.agent_observability import get_agent_execution_trace
+from app.services.impact_ledger import recalculate_case_impact_ledger, serialize_case_impact_ledger
 from app.services.recovery_coordinator import (
     acknowledge_case,
     check_and_escalate_slas,
@@ -23,45 +25,85 @@ from app.services.serializers import serialize_case_detail, serialize_case_summa
 router = APIRouter()
 
 
-def _sim_now(db: Session):
-    sim = db.get(SimulationRun, "SIM-CURRENT")
+def _sim_now(db: Session, plant_id: str = "PL-01"):
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
     return sim.sim_time_utc if sim else utcnow()
 
 
 @router.get("/cases")
 def list_cases(
     status: str | None = None,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
 ) -> list[dict[str, Any]]:
-    plant = db.get(Plant, "PL-01")
-    tz = plant.timezone if plant else "Asia/Kolkata"
-    stmt = select(IncidentCase).where(IncidentCase.plant_id == "PL-01")
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    tz = plant.timezone
+    stmt = select(IncidentCase).where(IncidentCase.plant_id == plant_id)
     if status:
         stmt = stmt.where(IncidentCase.status == status)
     rows = db.scalars(stmt.order_by(desc(IncidentCase.priority_score), desc(IncidentCase.opened_at_utc))).all()
-    return [serialize_case_summary(c, tz) for c in rows]
+    return [serialize_case_summary(c, tz, plant.currency_code, plant.currency_symbol) for c in rows]
 
 
 @router.get("/cases/{case_id}")
-def get_case(case_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_case(
+    case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
     case = db.get(IncidentCase, case_id)
     if not case:
-        case = db.scalar(select(IncidentCase).where(IncidentCase.case_code == case_id))
-    if not case:
-        raise HTTPException(status_code=404, detail="Case not found")
+        case = db.scalar(
+            select(IncidentCase).where(IncidentCase.plant_id == plant_id, IncidentCase.case_code == case_id)
+        )
+    if not case or case.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Case not found for plant")
     plant = db.get(Plant, case.plant_id)
     tz = plant.timezone if plant else "Asia/Kolkata"
     return serialize_case_detail(db, case, tz)
 
 
+@router.get("/cases/{case_id}/impact-ledger")
+def get_case_impact_ledger(
+    case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Idempotently compute and return the operational impact ledger for a single case."""
+    case = db.get(IncidentCase, case_id)
+    if not case:
+        case = db.scalar(
+            select(IncidentCase).where(IncidentCase.plant_id == plant_id, IncidentCase.case_code == case_id)
+        )
+    if not case or case.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Case not found for plant")
+    plant = db.get(Plant, case.plant_id)
+    tz = plant.timezone if plant else "Asia/Kolkata"
+    currency = plant.currency_code if plant else "INR"
+    entries = recalculate_case_impact_ledger(db, case=case, now_utc=_sim_now(db, plant_id))
+    db.commit()
+    return {
+        "plant_id": case.plant_id,
+        "case_id": case.id,
+        "case_code": case.case_code,
+        "impact_ledger": serialize_case_impact_ledger(entries, tz, currency),
+    }
+
+
 @router.post("/cases/{case_id}/ack")
 def ack_case_endpoint(
     case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     try:
-        case = acknowledge_case(db, case_id, actor, _sim_now(db))
+        case = acknowledge_case(db, case_id, actor, _sim_now(db, plant_id), plant_id=plant_id)
         plant = db.get(Plant, case.plant_id)
         return serialize_case_detail(db, case, plant.timezone if plant else "Asia/Kolkata")
     except ValueError as exc:
@@ -72,6 +114,7 @@ def ack_case_endpoint(
 def approve_case_endpoint(
     case_id: str,
     body: ApprovalDecisionRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
@@ -82,7 +125,8 @@ def approve_case_endpoint(
             decision=body.decision,
             comment=body.comment,
             actor=actor,
-            now_utc=_sim_now(db),
+            now_utc=_sim_now(db, plant_id),
+            plant_id=plant_id,
         )
         plant = db.get(Plant, case.plant_id)
         return serialize_case_detail(db, case, plant.timezone if plant else "Asia/Kolkata")
@@ -95,24 +139,26 @@ def update_action_endpoint(
     case_id: str,
     action_id: str,
     body: ActionUpdateRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     act = db.get(WorkAction, action_id)
-    if not act or act.case_id != case_id:
+    case = db.get(IncidentCase, case_id)
+    if not act or not case or act.case_id != case_id or case.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="Work action not found for case")
     try:
-        updated = record_work_action(
+        record_work_action(
             db,
             action_id=action_id,
             operation=body.operation,
             note=body.note,
             actor=actor,
-            now_utc=_sim_now(db),
+            now_utc=_sim_now(db, plant_id),
             evidence_desc=body.evidence_desc,
+            plant_id=plant_id,
         )
-        plant = db.get(Plant, "PL-01")
-        case = db.get(IncidentCase, case_id)
+        plant = db.get(Plant, case.plant_id)
         return serialize_case_detail(db, case, plant.timezone if plant else "Asia/Kolkata")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -121,28 +167,48 @@ def update_action_endpoint(
 @router.post("/cases/{case_id}/verify")
 def verify_case_endpoint(
     case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     try:
-        res = run_recovery_verification(db, case_id=case_id, now_utc=_sim_now(db), actor=actor)
-        plant = db.get(Plant, "PL-01")
+        res = run_recovery_verification(db, case_id=case_id, now_utc=_sim_now(db, plant_id), actor=actor, plant_id=plant_id)
         case = db.get(IncidentCase, case_id)
+        plant = db.get(Plant, case.plant_id)
         return {"verification": res, "case": serialize_case_detail(db, case, plant.timezone if plant else "Asia/Kolkata")}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/actions/queue")
-def action_queue(db: Session = Depends(get_db)) -> dict[str, Any]:
-    plant = db.get(Plant, "PL-01")
-    tz = plant.timezone if plant else "Asia/Kolkata"
-    sim = db.get(SimulationRun, "SIM-CURRENT")
+def action_queue(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    tz = plant.timezone
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
     now_utc = sim.sim_time_utc if sim else utcnow()
 
-    actions = db.scalars(select(WorkAction).order_by(desc(WorkAction.created_at_utc))).all()
-    approvals = db.scalars(select(ApprovalRecord).where(ApprovalRecord.status == "Pending")).all()
-    cases = {c.id: c for c in db.scalars(select(IncidentCase)).all()}
+    cases = {c.id: c for c in db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()}
+    case_ids = set(cases.keys())
+    actions = (
+        db.scalars(
+            select(WorkAction).where(WorkAction.case_id.in_(case_ids)).order_by(desc(WorkAction.created_at_utc))
+        ).all()
+        if case_ids
+        else []
+    )
+    approvals = (
+        db.scalars(
+            select(ApprovalRecord).where(ApprovalRecord.case_id.in_(case_ids), ApprovalRecord.status == "Pending")
+        ).all()
+        if case_ids
+        else []
+    )
 
     items = []
     for a in actions:
@@ -167,9 +233,14 @@ def action_queue(db: Session = Depends(get_db)) -> dict[str, Any]:
                 "requires_approval": a.requires_approval,
                 "restricted_action_type": a.restricted_action_type,
                 "status": a.status,
+                "expected_benefit": a.expected_benefit,
+                "risks_constraints": a.risks_constraints,
+                "confidence": a.confidence,
+                "auto_executed": a.auto_executed,
                 "retry_count": a.retry_count,
                 "due_local": to_plant_local_iso(a.due_utc, tz),
                 "remaining_s": remaining_s,
+                "overdue": remaining_s is not None and remaining_s < 0 and a.status in ("Assigned", "In Progress", "Pending Approval"),
                 "evidence_ids": a.evidence_ids,
                 "notes": a.notes,
             }
@@ -186,14 +257,76 @@ def action_queue(db: Session = Depends(get_db)) -> dict[str, Any]:
             "required_roles": ap.required_roles,
             "due_local": to_plant_local_iso(ap.due_utc, tz),
             "remaining_s": int((ap.due_utc - now_utc).total_seconds()) if ap.due_utc else None,
+            "overdue": ap.due_utc is not None and (ap.due_utc - now_utc).total_seconds() < 0,
         }
         for ap in approvals
     ]
 
-    return {"sim_time_local": to_plant_local_iso(now_utc, tz), "actions": items, "pending_approvals": pending_approvals}
+    return {
+        "plant_id": plant_id,
+        "sim_time_local": to_plant_local_iso(now_utc, tz),
+        "actions": items,
+        "pending_approvals": pending_approvals,
+    }
 
 
 @router.post("/slas/check")
-def check_slas_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
-    escalated = check_and_escalate_slas(db, _sim_now(db))
-    return {"escalated": escalated}
+def check_slas_endpoint(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    escalated = check_and_escalate_slas(db, _sim_now(db, plant_id), plant_id=plant_id)
+    return {"plant_id": plant_id, "escalated": escalated}
+
+
+@router.get("/agent-runs")
+def list_agent_runs_endpoint(
+    case_id: str | None = Query(default=None),
+    source_event_id: str | None = Query(default=None),
+    agent_name: str | None = Query(default=None),
+    status: Literal["succeeded", "partial", "failed"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    try:
+        return get_agent_execution_trace(
+            db,
+            plant_id=plant_id,
+            case_id=case_id,
+            source_event_id=source_event_id,
+            agent_name=agent_name,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/cases/{case_id}/agent-trace")
+def get_case_agent_trace_endpoint(
+    case_id: str,
+    agent_name: str | None = Query(default=None),
+    status: Literal["succeeded", "partial", "failed"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    try:
+        return get_agent_execution_trace(
+            db,
+            plant_id=plant_id,
+            case_id=case_id,
+            agent_name=agent_name,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

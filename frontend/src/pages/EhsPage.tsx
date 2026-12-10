@@ -9,7 +9,7 @@ import { Badge, severityVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export default function EhsPage() {
-  const { role, board, refresh, showToast } = usePlant();
+  const { role, plantId, board, refresh, showToast } = usePlant();
   const navigate = useNavigate();
   const [data, setData] = useState<any | null>(null);
   const [zoneId, setZoneId] = useState("Z01");
@@ -20,21 +20,27 @@ export default function EhsPage() {
 
   const load = async () => {
     try {
-      setData(await api.ehsIncidents(role));
+      setData(await api.ehsIncidents(role, plantId));
     } catch {
       // ignore
     }
   };
 
   useEffect(() => {
+    if (board?.zones?.length && !board.zones.some((z: any) => z.id === zoneId)) {
+      setZoneId(board.zones[0].id);
+    }
+  }, [board?.zones]);
+
+  useEffect(() => {
     load();
-  }, [role, board]);
+  }, [role, board, plantId]);
 
   const submitReport = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     try {
-      const c = await api.reportEhs({ zone_id: zoneId, incident_type: incidentType, severity, description }, role);
+      const c = await api.reportEhs({ zone_id: zoneId, incident_type: incidentType, severity, description }, role, plantId);
       await load();
       await refresh();
       showToast(`EHS incident reported -> opened ${c.case_code}`);
@@ -48,7 +54,7 @@ export default function EhsPage() {
   const clearHazard = async (id: string) => {
     setBusy(true);
     try {
-      await api.clearEhs(id, role);
+      await api.clearEhs(id, role, plantId);
       await load();
       await refresh();
       showToast("Hazard cleared & CAPA closed");

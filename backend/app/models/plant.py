@@ -17,8 +17,13 @@ class Plant(Base):
     short_name: Mapped[str] = mapped_column(String(64), nullable=False)
     manufacturing_type: Mapped[str] = mapped_column(String(120), default="Precision Discrete Manufacturing")
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata")
+    currency_code: Mapped[str] = mapped_column(String(8), default="INR")
+    currency_symbol: Mapped[str] = mapped_column(String(8), default="₹")
+    unit_system: Mapped[str] = mapped_column(String(16), default="metric")
+    overtime_hourly_rate: Mapped[float] = mapped_column(Float, default=380.0)
     config_version: Mapped[int] = mapped_column(Integer, default=1)
     priority_weights: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    workforce_demographics_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     safety_boundary_note: Mapped[str] = mapped_column(
         Text,
         default="Advisory AI only. Never writes to PLC, SCADA, interlocks, or certified emergency systems.",

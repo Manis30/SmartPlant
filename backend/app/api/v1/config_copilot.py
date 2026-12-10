@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.core.security import ActorContext, assert_can_edit_config, resolve_actor
+from app.core.security import ActorContext, assert_can_edit_config, resolve_actor, resolve_plant_id
 from app.core.time_utils import to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import (
@@ -25,6 +25,7 @@ from app.schemas.api import (
     PriorityWeightsRequest,
     ThresholdUpdateRequest,
 )
+from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.domo_client import domo_client
 from app.services.recovery_coordinator import log_audit
 
@@ -32,22 +33,32 @@ router = APIRouter()
 
 
 @router.get("/config")
-def get_plant_config(db: Session = Depends(get_db)) -> dict[str, Any]:
-    plant = db.get(Plant, "PL-01")
-    thresholds = db.scalars(select(RuleThreshold).where(RuleThreshold.plant_id == "PL-01").order_by(RuleThreshold.category, RuleThreshold.key)).all()
-    deps = db.scalars(select(AssetDependency).where(AssetDependency.plant_id == "PL-01")).all()
-    boundaries = db.scalars(select(MeterBoundary).where(MeterBoundary.plant_id == "PL-01")).all()
+def get_plant_config(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    thresholds = db.scalars(
+        select(RuleThreshold).where(RuleThreshold.plant_id == plant_id).order_by(RuleThreshold.category, RuleThreshold.key)
+    ).all()
+    deps = db.scalars(select(AssetDependency).where(AssetDependency.plant_id == plant_id)).all()
+    boundaries = db.scalars(select(MeterBoundary).where(MeterBoundary.plant_id == plant_id)).all()
     return {
         "plant": {
             "id": plant.id,
             "name": plant.name,
             "manufacturing_type": plant.manufacturing_type,
             "timezone": plant.timezone,
+            "currency_code": plant.currency_code,
+            "currency_symbol": plant.currency_symbol,
+            "unit_system": plant.unit_system,
+            "overtime_hourly_rate": plant.overtime_hourly_rate,
             "config_version": plant.config_version,
             "priority_weights": plant.priority_weights,
-        }
-        if plant
-        else None,
+        },
         "thresholds": [
             {
                 "key": t.key,
@@ -90,14 +101,15 @@ def get_plant_config(db: Session = Depends(get_db)) -> dict[str, Any]:
 @router.put("/config/thresholds")
 def update_threshold(
     body: ThresholdUpdateRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     assert_can_edit_config(actor.role)
-    row = db.scalar(select(RuleThreshold).where(RuleThreshold.plant_id == "PL-01", RuleThreshold.key == body.key))
+    row = db.scalar(select(RuleThreshold).where(RuleThreshold.plant_id == plant_id, RuleThreshold.key == body.key))
     if not row:
-        raise HTTPException(status_code=404, detail=f"Threshold '{body.key}' not found")
-    plant = db.get(Plant, "PL-01")
+        raise HTTPException(status_code=404, detail=f"Threshold '{body.key}' not found for {plant_id}")
+    plant = db.get(Plant, plant_id)
     if plant:
         plant.config_version += 1
     if body.value_num is not None:
@@ -109,7 +121,7 @@ def update_threshold(
     row.updated_at_utc = utcnow()
     log_audit(
         db,
-        plant_id="PL-01",
+        plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
         kind="config",
@@ -122,18 +134,19 @@ def update_threshold(
 @router.put("/config/priority-weights")
 def update_priority_weights(
     body: PriorityWeightsRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     assert_can_edit_config(actor.role)
-    plant = db.get(Plant, "PL-01")
+    plant = db.get(Plant, plant_id)
     if not plant:
         raise HTTPException(status_code=404, detail="Plant not found")
     plant.priority_weights = body.model_dump()
     plant.config_version += 1
     log_audit(
         db,
-        plant_id="PL-01",
+        plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
         kind="config",
@@ -147,13 +160,14 @@ def update_priority_weights(
 def update_meter_boundary(
     boundary_id: str,
     body: MeterBoundaryUpdateRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     assert_can_edit_config(actor.role)
     mb = db.get(MeterBoundary, boundary_id)
-    if not mb:
-        raise HTTPException(status_code=404, detail="Meter boundary not found")
+    if not mb or mb.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Meter boundary not found for plant")
     mb.supports_idle_calc = body.supports_idle_calc
     mb.supports_mv = body.supports_mv
     db.commit()
@@ -163,20 +177,35 @@ def update_meter_boundary(
 @router.post("/copilot/chat")
 def copilot_chat(
     body: CopilotChatRequest,
+    plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     """Optional advisory Q&A grounded in persisted synthetic incident/plant state with deterministic fallback."""
-    plant = db.get(Plant, "PL-01")
-    tz = plant.timezone if plant else "Asia/Kolkata"
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    tz = plant.timezone
+    case = None
+    if body.case_id:
+        case = db.get(IncidentCase, body.case_id)
+        if not case or case.plant_id != plant_id:
+            raise HTTPException(status_code=404, detail="Case not found for plant")
+    else:
+        case = db.scalar(
+            select(IncidentCase)
+            .where(IncidentCase.plant_id == plant_id, IncidentCase.status != "Closed")
+            .order_by(desc(IncidentCase.priority_score))
+        )
+
     if body.session_id:
         session = db.get(CopilotSession, body.session_id)
-        if not session:
+        if not session or session.plant_id != plant_id:
             raise HTTPException(status_code=404, detail="Copilot session not found")
     else:
         session = CopilotSession(
             id=str(uuid.uuid4()),
-            plant_id="PL-01",
+            plant_id=plant_id,
             case_id=body.case_id,
             actor_role=actor.role,
             title=body.message[:80],
@@ -184,10 +213,9 @@ def copilot_chat(
         db.add(session)
         db.flush()
 
-    case = db.get(IncidentCase, body.case_id) if body.case_id else db.scalar(
-        select(IncidentCase).where(IncidentCase.status != "Closed").order_by(desc(IncidentCase.priority_score))
-    )
-    open_cases = db.scalars(select(IncidentCase).where(IncidentCase.status != "Closed")).all()
+    open_cases = db.scalars(
+        select(IncidentCase).where(IncidentCase.plant_id == plant_id, IncidentCase.status != "Closed")
+    ).all()
 
     ctx = {
         "question": body.message,
@@ -207,6 +235,7 @@ def copilot_chat(
         if case
         else None,
     }
+    run_started_utc = utcnow()
     fallback = (
         f"[Deterministic Advisory] Open cases: {len(open_cases)}. "
         + (
@@ -217,12 +246,24 @@ def copilot_chat(
             else "No active incidents."
         )
     )
-    nar = domo_client.generate_advisory_text(
-        purpose="Operator Q&A explanation",
-        system_prompt="You are SmartPlant AI's advisory copilot. Answer strictly from the provided synthetic context. Never claim live PLC writes or unverified ROI.",
-        evidence_context=ctx,
-        fallback_text=fallback,
-    )
+    try:
+        nar = domo_client.generate_advisory_text(
+            purpose="Operator Q&A explanation",
+            system_prompt="You are SmartPlant AI's advisory copilot. Answer strictly from the provided synthetic context. Never claim live PLC writes or unverified ROI.",
+            evidence_context=ctx,
+            fallback_text=fallback,
+        )
+    except Exception as exc:
+        record_failed_agent_run_isolated(
+            plant_id=plant_id,
+            agent_name="CopilotAgent",
+            trigger_kind="copilot_chat",
+            started_at_utc=run_started_utc,
+            case_id=case.id if case else None,
+            exc=exc,
+            summary="Unhandled error during copilot advisory generation.",
+        )
+        raise
 
     last_seq = db.scalar(
         select(CopilotMessage.seq)
@@ -252,6 +293,27 @@ def copilot_chat(
             citations=[case.case_code] if case else [],
         )
     )
+    has_model_error = bool(nar.fallback_used and nar.failure_category and nar.failure_category != "domo_not_configured")
+    record_agent_run(
+        db,
+        plant_id=plant_id,
+        agent_name="CopilotAgent",
+        trigger_kind="copilot_chat",
+        started_at_utc=run_started_utc,
+        ended_at_utc=utcnow(),
+        status="partial" if has_model_error else "succeeded",
+        case_id=case.id if case else None,
+        decision_mode="model_advisory_with_fallback" if nar.source == "domo_ai" else "deterministic",
+        model_used=(nar.source == "domo_ai"),
+        model_provider=nar.model_provider,
+        model_id=nar.model_id,
+        model_version=nar.model_version,
+        evidence_ids=[case.case_code] if case else [],
+        failure_category=nar.failure_category if has_model_error else None,
+        retry_count=max(0, nar.attempts - 1),
+        retry_or_fallback_outcome="deterministic_fallback_used" if nar.fallback_used else "model_succeeded",
+        summary=f"Copilot response generated via {nar.source}.",
+    )
     session.updated_at_utc = utcnow()
     db.commit()
 
@@ -266,8 +328,17 @@ def copilot_chat(
 
 
 @router.get("/copilot/sessions")
-def list_copilot_sessions(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    sessions = db.scalars(select(CopilotSession).order_by(desc(CopilotSession.updated_at_utc)).limit(20)).all()
+def list_copilot_sessions(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> list[dict[str, Any]]:
+    sessions = db.scalars(
+        select(CopilotSession)
+        .where(CopilotSession.plant_id == plant_id)
+        .order_by(desc(CopilotSession.updated_at_utc))
+        .limit(20)
+    ).all()
     out = []
     for s in sessions:
         msgs = db.scalars(

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import DateTime, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc
@@ -14,7 +15,13 @@ from app.models import (
     Certification,
     Employee,
     EmployeeSkill,
+    IncidentCase,
+    ProductionLine,
     Shift,
+    SourceEvent,
+    Vendor,
+    WorkforceAbsenceRecord,
+    WorkforceAttritionRecord,
     WorkforceCandidateEval,
 )
 from app.services.config_service import get_num_config, get_plant, get_threshold_map
@@ -48,7 +55,7 @@ def current_shift_for_time(db: Session, now_utc: datetime, plant_id: str = "PL-0
         else:
             if h >= sh.start_hour or h < sh.end_hour:
                 return sh.id
-    return "SH-A"
+    return shifts[0].id if shifts else "SH-A"
 
 
 def skill_for_asset(asset_id: str) -> str:
@@ -78,13 +85,18 @@ def evaluate_workforce_candidates(
     Applies skill, valid certification, availability, rest-hour (>=11h), and weekly OT cap (<=20h).
     """
     tmap = get_threshold_map(db, plant_id)
+    plant = get_plant(db, plant_id)
     max_ot_week = get_num_config(tmap, "max_overtime_per_week", 20.0)
     ot_shift_len = get_num_config(tmap, "overtime_shift_length", 8.0)
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)
+    ot_rate = plant.overtime_hourly_rate or 380.0
 
-    employees = db.scalars(select(Employee).where(Employee.plant_id == plant_id)).all()
-    skills_rows = db.scalars(select(EmployeeSkill)).all()
-    cert_rows = db.scalars(select(Certification)).all()
+    employees = db.scalars(
+        select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True))
+    ).all()
+    emp_ids = [e.id for e in employees]
+    skills_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id.in_(emp_ids))).all() if emp_ids else []
+    cert_rows = db.scalars(select(Certification).where(Certification.employee_id.in_(emp_ids))).all() if emp_ids else []
 
     skills_by_emp: dict[str, dict[str, int]] = {}
     for sk in skills_rows:
@@ -148,7 +160,7 @@ def evaluate_workforce_candidates(
             kind = "on_shift" if is_on_target_shift else "call_in_ot"
             requires_approval = kind == "call_in_ot" or (target_line_id is not None and emp.line_id != target_line_id)
             restricted_type = "overtime" if kind == "call_in_ot" else "reassignment" if requires_approval else None
-            ot_cost = round(ot_shift_len * 380.0 * 2.0, 0) if kind == "call_in_ot" else 0.0
+            ot_cost = round(ot_shift_len * ot_rate * 2.0, 0) if kind == "call_in_ot" else 0.0
             score = round(
                 lvl * 15.0
                 + (25.0 if kind == "on_shift" else 5.0)
@@ -239,3 +251,1206 @@ def evaluate_workforce_candidates(
             )
 
     return eligible, excluded
+
+
+def _resolve_plant_window_utc(
+    tz_name: str,
+    start_date: date | None,
+    end_date: date | None,
+    default_now_utc: datetime | None = None,
+) -> tuple[datetime, datetime, date, date]:
+    """Convert inclusive plant-local dates into [start_utc, end_utc_exclusive) bounds."""
+    tz = ZoneInfo(tz_name)
+    ref_utc = ensure_utc(default_now_utc or datetime.now(timezone.utc))
+    ref_local_date = ref_utc.astimezone(tz).date()
+    eff_end = end_date or ref_local_date
+    eff_start = start_date or (eff_end - timedelta(days=365))
+    if eff_start > eff_end:
+        eff_start, eff_end = eff_end, eff_start
+    start_local = datetime.combine(eff_start, time.min, tzinfo=tz)
+    end_excl_local = datetime.combine(eff_end + timedelta(days=1), time.min, tzinfo=tz)
+    return start_local.astimezone(timezone.utc), end_excl_local.astimezone(timezone.utc), eff_start, eff_end
+
+
+def _format_bucket_label(bucket_dt: datetime, interval: Literal["day", "month", "year"]) -> str:
+    if interval == "day":
+        return bucket_dt.strftime("%Y-%m-%d")
+    if interval == "month":
+        return bucket_dt.strftime("%Y-%m")
+    return bucket_dt.strftime("%Y")
+
+
+def compute_workforce_analytics(
+    db: Session,
+    *,
+    plant_id: str,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    interval: Literal["day", "month", "year"] = "month",
+    shift_id: str | None = None,
+    line_id: str | None = None,
+    vendor_id: str | None = None,
+    employment_type: Literal["direct", "contractor"] | None = None,
+    page: int = 1,
+    page_size: int = 25,
+    reference_now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Compute plant-scoped synthetic workforce analytics using PostgreSQL SQL aggregation,
+    plant-local timezone boundaries, explicit attrition denominators, and stable pagination.
+    """
+    plant = get_plant(db, plant_id)
+    tmap = get_threshold_map(db, plant_id)
+    default_min_per_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
+    start_utc, end_excl_utc, eff_start_date, eff_end_date = _resolve_plant_window_utc(
+        plant.timezone, start_date, end_date, reference_now_utc
+    )
+
+    # 1. Active employee counts (SQL aggregation)
+    emp_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
+    if shift_id:
+        emp_filters.append(Employee.shift_id == shift_id)
+    if line_id:
+        emp_filters.append(Employee.line_id == line_id)
+    if vendor_id:
+        emp_filters.append(Employee.vendor_id == vendor_id)
+    if employment_type:
+        emp_filters.append(Employee.employment_type == employment_type)
+
+    emp_counts_row = db.execute(
+        select(
+            func.count(Employee.id).label("total"),
+            func.coalesce(func.sum(case((Employee.employment_type == "direct", 1), else_=0)), 0).label("direct"),
+            func.coalesce(func.sum(case((Employee.employment_type == "contractor", 1), else_=0)), 0).label("contractor"),
+            func.coalesce(func.sum(case((Employee.absent.is_(True), 1), else_=0)), 0).label("marked_absent"),
+            func.coalesce(func.sum(case((Employee.on_leave.is_(True), 1), else_=0)), 0).label("on_leave"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                Employee.absent.is_(False),
+                                Employee.on_leave.is_(False),
+                                Employee.weekly_off.is_(False),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("available_now"),
+            func.coalesce(func.sum(case((Employee.gender.is_not(None), 1), else_=0)), 0).label("gender_populated"),
+            func.coalesce(func.sum(case((func.lower(Employee.gender) == "male", 1), else_=0)), 0).label("gender_male"),
+            func.coalesce(func.sum(case((func.lower(Employee.gender) == "female", 1), else_=0)), 0).label("gender_female"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            or_(
+                                Employee.gender.is_(None),
+                                ~func.lower(Employee.gender).in_(["male", "female"]),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("gender_unknown"),
+        ).where(*emp_filters)
+    ).one()
+
+    total_employees = int(emp_counts_row.total or 0)
+    direct_employees = int(emp_counts_row.direct or 0)
+    contractor_employees = int(emp_counts_row.contractor or 0)
+    demographics_available = bool(plant.workforce_demographics_approved) and int(emp_counts_row.gender_populated or 0) > 0
+    if demographics_available:
+        gender_breakdown: dict[str, Any] = {
+            "status": "available",
+            "male": int(emp_counts_row.gender_male or 0),
+            "female": int(emp_counts_row.gender_female or 0),
+            "unknown": int(emp_counts_row.gender_unknown or 0),
+            "aggregate_only": True,
+            "is_synthetic": plant.is_synthetic,
+            "reason": "Aggregate demographic counts only (synthetic demo); gender is never exposed per employee or used in staffing eligibility, ranking, or recommendations.",
+        }
+    else:
+        gender_breakdown = {
+            "status": "unavailable",
+            "male": None,
+            "female": None,
+            "unknown": None,
+            "aggregate_only": True,
+            "is_synthetic": plant.is_synthetic,
+            "reason": (
+                "Demographic reporting is not approved for this plant."
+                if not plant.workforce_demographics_approved
+                else "No approved employee gender records exist for the selected filters."
+            ),
+        }
+
+    # 2. Absence SQL filters & aggregations
+    abs_filters = [
+        WorkforceAbsenceRecord.plant_id == plant_id,
+        WorkforceAbsenceRecord.absence_date_utc >= start_utc,
+        WorkforceAbsenceRecord.absence_date_utc < end_excl_utc,
+    ]
+    if shift_id:
+        abs_filters.append(WorkforceAbsenceRecord.shift_id == shift_id)
+    if line_id:
+        abs_filters.append(WorkforceAbsenceRecord.line_id == line_id)
+    if vendor_id:
+        abs_filters.append(WorkforceAbsenceRecord.vendor_id == vendor_id)
+    if employment_type:
+        abs_filters.append(WorkforceAbsenceRecord.employment_type == employment_type)
+
+    abs_totals_row = db.execute(
+        select(
+            func.count(WorkforceAbsenceRecord.id).label("total"),
+            func.coalesce(func.sum(case((WorkforceAbsenceRecord.planned.is_(True), 1), else_=0)), 0).label("planned"),
+            func.coalesce(func.sum(case((WorkforceAbsenceRecord.planned.is_(False), 1), else_=0)), 0).label("unplanned"),
+        ).where(*abs_filters)
+    ).one()
+
+    total_abs = int(abs_totals_row.total or 0)
+    planned_abs = int(abs_totals_row.planned or 0)
+    unplanned_abs = int(abs_totals_row.unplanned or 0)
+
+    abs_cat_rows = db.execute(
+        select(
+            WorkforceAbsenceRecord.category,
+            func.count(WorkforceAbsenceRecord.id).label("cnt"),
+            func.coalesce(func.sum(case((WorkforceAbsenceRecord.planned.is_(False), 1), else_=0)), 0).label("unplanned_cnt"),
+        )
+        .where(*abs_filters)
+        .group_by(WorkforceAbsenceRecord.category)
+        .order_by(func.count(WorkforceAbsenceRecord.id).desc(), WorkforceAbsenceRecord.category.asc())
+    ).all()
+
+    abs_bucket_subq = (
+        select(
+            func.date_trunc(
+                interval,
+                func.timezone(plant.timezone, WorkforceAbsenceRecord.absence_date_utc),
+            ).label("bucket"),
+            WorkforceAbsenceRecord.planned.label("planned"),
+        )
+        .where(*abs_filters)
+        .subquery()
+    )
+    abs_trend_rows = db.execute(
+        select(
+            abs_bucket_subq.c.bucket,
+            func.count().label("total"),
+            func.coalesce(func.sum(case((abs_bucket_subq.c.planned.is_(True), 1), else_=0)), 0).label("planned"),
+            func.coalesce(func.sum(case((abs_bucket_subq.c.planned.is_(False), 1), else_=0)), 0).label("unplanned"),
+        )
+        .group_by(abs_bucket_subq.c.bucket)
+        .order_by(abs_bucket_subq.c.bucket.asc())
+    ).all()
+
+    # 3. Attrition SQL filters & aggregations
+    attr_filters = [
+        WorkforceAttritionRecord.plant_id == plant_id,
+        WorkforceAttritionRecord.separation_date_utc >= start_utc,
+        WorkforceAttritionRecord.separation_date_utc < end_excl_utc,
+    ]
+    if shift_id:
+        attr_filters.append(WorkforceAttritionRecord.shift_id == shift_id)
+    if line_id:
+        attr_filters.append(WorkforceAttritionRecord.line_id == line_id)
+    if vendor_id:
+        attr_filters.append(WorkforceAttritionRecord.vendor_id == vendor_id)
+    if employment_type:
+        attr_filters.append(WorkforceAttritionRecord.employment_type == employment_type)
+
+    attr_totals_row = db.execute(
+        select(
+            func.count(WorkforceAttritionRecord.id).label("total"),
+            func.coalesce(func.sum(case((WorkforceAttritionRecord.voluntary.is_(True), 1), else_=0)), 0).label("voluntary"),
+            func.coalesce(func.sum(case((WorkforceAttritionRecord.voluntary.is_(False), 1), else_=0)), 0).label("involuntary"),
+        ).where(*attr_filters)
+    ).one()
+    total_attr = int(attr_totals_row.total or 0)
+    voluntary_attr = int(attr_totals_row.voluntary or 0)
+    involuntary_attr = int(attr_totals_row.involuntary or 0)
+
+    attr_cat_rows = db.execute(
+        select(
+            WorkforceAttritionRecord.category,
+            func.count(WorkforceAttritionRecord.id).label("cnt"),
+        )
+        .where(*attr_filters)
+        .group_by(WorkforceAttritionRecord.category)
+        .order_by(func.count(WorkforceAttritionRecord.id).desc(), WorkforceAttritionRecord.category.asc())
+    ).all()
+
+    attr_bucket_subq = (
+        select(
+            func.date_trunc(
+                interval,
+                func.timezone(plant.timezone, WorkforceAttritionRecord.separation_date_utc),
+            ).label("bucket"),
+            WorkforceAttritionRecord.voluntary.label("voluntary"),
+        )
+        .where(*attr_filters)
+        .subquery()
+    )
+    attr_trend_rows = db.execute(
+        select(
+            attr_bucket_subq.c.bucket,
+            func.count().label("total"),
+            func.coalesce(func.sum(case((attr_bucket_subq.c.voluntary.is_(True), 1), else_=0)), 0).label("voluntary"),
+            func.coalesce(func.sum(case((attr_bucket_subq.c.voluntary.is_(False), 1), else_=0)), 0).label("involuntary"),
+        )
+        .group_by(attr_bucket_subq.c.bucket)
+        .order_by(attr_bucket_subq.c.bucket.asc())
+    ).all()
+
+    # Attrition rate denominator: average matched headcount across window start & window end
+    base_dim_filters = [Employee.plant_id == plant_id]
+    if shift_id:
+        base_dim_filters.append(Employee.shift_id == shift_id)
+    if line_id:
+        base_dim_filters.append(Employee.line_id == line_id)
+    if vendor_id:
+        base_dim_filters.append(Employee.vendor_id == vendor_id)
+    if employment_type:
+        base_dim_filters.append(Employee.employment_type == employment_type)
+
+    sep_after_start_subq = (
+        select(WorkforceAttritionRecord.employee_id)
+        .where(
+            WorkforceAttritionRecord.plant_id == plant_id,
+            WorkforceAttritionRecord.separation_date_utc >= start_utc,
+        )
+        .subquery()
+    )
+    sep_after_end_subq = (
+        select(WorkforceAttritionRecord.employee_id)
+        .where(
+            WorkforceAttritionRecord.plant_id == plant_id,
+            WorkforceAttritionRecord.separation_date_utc >= end_excl_utc,
+        )
+        .subquery()
+    )
+    start_headcount = int(
+        db.scalar(
+            select(func.count(Employee.id)).where(
+                *base_dim_filters,
+                or_(Employee.hire_date.is_(None), Employee.hire_date <= eff_start_date),
+                or_(Employee.is_active.is_(True), Employee.id.in_(select(sep_after_start_subq.c.employee_id))),
+            )
+        )
+        or 0
+    )
+    end_headcount = int(
+        db.scalar(
+            select(func.count(Employee.id)).where(
+                *base_dim_filters,
+                or_(Employee.hire_date.is_(None), Employee.hire_date <= eff_end_date),
+                or_(Employee.is_active.is_(True), Employee.id.in_(select(sep_after_end_subq.c.employee_id))),
+            )
+        )
+        or 0
+    )
+    avg_headcount = round((start_headcount + end_headcount) / 2.0, 2)
+    attrition_rate_pct = round((total_attr / avg_headcount) * 100.0, 2) if avg_headcount > 0 else None
+
+    # 4. Vendor metrics (SQL aggregation)
+    v_filters = [Vendor.plant_id == plant_id]
+    if vendor_id:
+        v_filters.append(Vendor.id == vendor_id)
+    vendors = db.scalars(select(Vendor).where(*v_filters).order_by(Vendor.id.asc())).all()
+
+    emp_by_vendor = {
+        row.vendor_id: int(row.cnt)
+        for row in db.execute(
+            select(Employee.vendor_id, func.count(Employee.id).label("cnt"))
+            .where(*emp_filters, Employee.vendor_id.is_not(None))
+            .group_by(Employee.vendor_id)
+        ).all()
+    }
+    abs_by_vendor = {
+        row.vendor_id: int(row.cnt)
+        for row in db.execute(
+            select(WorkforceAbsenceRecord.vendor_id, func.count(WorkforceAbsenceRecord.id).label("cnt"))
+            .where(*abs_filters, WorkforceAbsenceRecord.vendor_id.is_not(None))
+            .group_by(WorkforceAbsenceRecord.vendor_id)
+        ).all()
+    }
+    attr_by_vendor = {
+        row.vendor_id: int(row.cnt)
+        for row in db.execute(
+            select(WorkforceAttritionRecord.vendor_id, func.count(WorkforceAttritionRecord.id).label("cnt"))
+            .where(*attr_filters, WorkforceAttritionRecord.vendor_id.is_not(None))
+            .group_by(WorkforceAttritionRecord.vendor_id)
+        ).all()
+    }
+
+    vendor_items: list[dict[str, Any]] = []
+    for v in vendors:
+        headcount = emp_by_vendor.get(v.id, 0)
+        cap = max(0, int(v.contract_headcount_cap or 0))
+        vendor_items.append(
+            {
+                "vendor_id": v.id,
+                "vendor_code": v.vendor_code,
+                "name": v.name,
+                "specialty": v.specialty,
+                "active": v.active,
+                "active_employees": headcount,
+                "contract_headcount_cap": cap,
+                "utilization_pct": round((headcount / cap) * 100.0, 1) if cap > 0 else None,
+                "remaining_capacity": max(0, cap - headcount),
+                "absences_in_window": abs_by_vendor.get(v.id, 0),
+                "attritions_in_window": attr_by_vendor.get(v.id, 0),
+                "hourly_rate": v.hourly_rate,
+                "currency_code": plant.currency_code,
+                "sla_response_hours": v.sla_response_hours,
+                "is_synthetic": v.is_synthetic,
+            }
+        )
+
+    # 5. Staffing coverage & gaps by plant, shift, and line (SQL aggregation)
+    shifts = db.scalars(select(Shift).where(Shift.plant_id == plant_id).order_by(Shift.id.asc())).all()
+    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id).order_by(ProductionLine.id.asc())).all()
+    matched_lines = [ln for ln in lines if not line_id or ln.id == line_id]
+    shift_target_total = sum(int(ln.required_crew or default_min_per_line) for ln in matched_lines)
+
+    shift_agg = {
+        row.shift_id: row
+        for row in db.execute(
+            select(
+                Employee.shift_id,
+                func.count(Employee.id).label("headcount"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (and_(Employee.absent.is_(False), Employee.on_leave.is_(False), Employee.weekly_off.is_(False)), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("available"),
+                func.coalesce(func.sum(case((Employee.employment_type == "direct", 1), else_=0)), 0).label("direct"),
+                func.coalesce(func.sum(case((Employee.employment_type == "contractor", 1), else_=0)), 0).label("contractor"),
+            )
+            .where(*emp_filters)
+            .group_by(Employee.shift_id)
+        ).all()
+    }
+    by_shift_coverage = []
+    for sh in shifts:
+        if shift_id and sh.id != shift_id:
+            continue
+        r = shift_agg.get(sh.id)
+        hc = int(r.headcount) if r else 0
+        avail = int(r.available) if r else 0
+        gap = max(0, shift_target_total - avail)
+        by_shift_coverage.append(
+            {
+                "shift_id": sh.id,
+                "shift_name": sh.name,
+                "headcount": hc,
+                "available": avail,
+                "direct": int(r.direct) if r else 0,
+                "contractor": int(r.contractor) if r else 0,
+                "target_available": shift_target_total,
+                "gap": gap,
+                "coverage_pct": round((avail / shift_target_total) * 100.0, 1) if shift_target_total > 0 else None,
+            }
+        )
+
+    line_agg = {
+        (row.line_id, row.shift_id): row
+        for row in db.execute(
+            select(
+                Employee.line_id,
+                Employee.shift_id,
+                func.count(Employee.id).label("headcount"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (and_(Employee.absent.is_(False), Employee.on_leave.is_(False), Employee.weekly_off.is_(False)), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("available"),
+                func.coalesce(func.sum(case((Employee.employment_type == "direct", 1), else_=0)), 0).label("direct"),
+                func.coalesce(func.sum(case((Employee.employment_type == "contractor", 1), else_=0)), 0).label("contractor"),
+            )
+            .where(*emp_filters, Employee.line_id.is_not(None))
+            .group_by(Employee.line_id, Employee.shift_id)
+        ).all()
+    }
+    by_line_coverage = []
+    for ln in lines:
+        if line_id and ln.id != line_id:
+            continue
+        req_crew = int(ln.required_crew or default_min_per_line)
+        for sh in shifts:
+            if shift_id and sh.id != shift_id:
+                continue
+            r = line_agg.get((ln.id, sh.id))
+            hc = int(r.headcount) if r else 0
+            avail = int(r.available) if r else 0
+            gap = max(0, req_crew - avail)
+            by_line_coverage.append(
+                {
+                    "line_id": ln.id,
+                    "line_name": ln.name,
+                    "shift_id": sh.id,
+                    "headcount": hc,
+                    "available": avail,
+                    "direct": int(r.direct) if r else 0,
+                    "contractor": int(r.contractor) if r else 0,
+                    "target_available": req_crew,
+                    "gap": gap,
+                    "status": "understaffed" if gap > 0 else "covered",
+                }
+            )
+
+    plant_target = sum(s["target_available"] for s in by_shift_coverage)
+    plant_avail = int(emp_counts_row.available_now or 0)
+    plant_gap = max(0, plant_target - plant_avail)
+
+    # 6. Stable SQL pagination for filtered active operational employee list
+    safe_page = max(1, page)
+    safe_size = max(1, min(100, page_size))
+    paged_rows = db.scalars(
+        select(Employee)
+        .where(*emp_filters)
+        .order_by(Employee.id.asc())
+        .offset((safe_page - 1) * safe_size)
+        .limit(safe_size)
+    ).all()
+    vendor_name_map = {v.id: v.name for v in db.scalars(select(Vendor).where(Vendor.plant_id == plant_id)).all()}
+
+    # 7. Deterministic staffing risk summary
+    risk_assessment = assess_workforce_staffing_risk(
+        db,
+        plant_id=plant_id,
+        now_utc=ensure_utc(reference_now_utc) if reference_now_utc else datetime.now(timezone.utc),
+        shift_id=shift_id,
+        line_id=line_id,
+    )
+
+    return {
+        "plant_id": plant.id,
+        "plant_name": plant.name,
+        "timezone": plant.timezone,
+        "currency_code": plant.currency_code,
+        "currency_symbol": plant.currency_symbol,
+        "is_synthetic": True,
+        "filters": {
+            "start_date": eff_start_date.isoformat(),
+            "end_date": eff_end_date.isoformat(),
+            "window_start_utc": start_utc.isoformat(),
+            "window_end_exclusive_utc": end_excl_utc.isoformat(),
+            "interval": interval,
+            "shift_id": shift_id,
+            "line_id": line_id,
+            "vendor_id": vendor_id,
+            "employment_type": employment_type,
+        },
+        "headcount": {
+            "total_employees": total_employees,
+            "direct_employees": direct_employees,
+            "contractor_employees": contractor_employees,
+            "available_now": plant_avail,
+            "on_leave": int(emp_counts_row.on_leave or 0),
+            "marked_absent": int(emp_counts_row.marked_absent or 0),
+        },
+        "gender_breakdown": gender_breakdown,
+        "vendor_summary": {
+            "total_vendors": len(vendor_items),
+            "total_vendor_workforce": contractor_employees,
+            "vendors": vendor_items,
+        },
+        "absences": {
+            "total_absences": total_abs,
+            "planned_absences": planned_abs,
+            "unplanned_absences": unplanned_abs,
+            "unplanned_share_pct": round((unplanned_abs / total_abs) * 100.0, 1) if total_abs > 0 else None,
+            "by_category": [
+                {"category": r.category, "total": int(r.cnt), "unplanned": int(r.unplanned_cnt)}
+                for r in abs_cat_rows
+            ],
+            "trend": [
+                {
+                    "period": _format_bucket_label(r.bucket, interval),
+                    "total": int(r.total),
+                    "planned": int(r.planned),
+                    "unplanned": int(r.unplanned),
+                }
+                for r in abs_trend_rows
+            ],
+        },
+        "attrition": {
+            "total_separations": total_attr,
+            "voluntary_separations": voluntary_attr,
+            "involuntary_or_contract_end": involuntary_attr,
+            "attrition_rate_pct": attrition_rate_pct,
+            "numerator": total_attr,
+            "denominator": avg_headcount,
+            "start_headcount": start_headcount,
+            "end_headcount": end_headcount,
+            "calculation_method": (
+                "(separations_in_window / average_headcount) * 100 "
+                "where average_headcount = (matched_headcount_at_window_start + matched_headcount_at_window_end) / 2"
+            ),
+            "by_category": [
+                {"category": r.category, "count": int(r.cnt)}
+                for r in attr_cat_rows
+            ],
+            "trend": [
+                {
+                    "period": _format_bucket_label(r.bucket, interval),
+                    "total": int(r.total),
+                    "voluntary": int(r.voluntary),
+                    "involuntary_or_contract_end": int(r.involuntary),
+                }
+                for r in attr_trend_rows
+            ],
+        },
+        "coverage": {
+            "plant": {
+                "active_employees": total_employees,
+                "available_now": plant_avail,
+                "target_available": plant_target,
+                "gap": plant_gap,
+                "coverage_pct": round((plant_avail / plant_target) * 100.0, 1) if plant_target > 0 else None,
+                "default_min_operators_per_line": default_min_per_line,
+            },
+            "by_shift": by_shift_coverage,
+            "by_line": by_line_coverage,
+        },
+        "staffing_risk": risk_assessment,
+        "employees": {
+            "items": [
+                {
+                    "id": e.id,
+                    "name": e.name,
+                    "role": e.role,
+                    "department": e.department,
+                    "shift_id": e.shift_id,
+                    "line_id": e.line_id,
+                    "employment_type": e.employment_type,
+                    "vendor_id": e.vendor_id,
+                    "vendor_name": vendor_name_map.get(e.vendor_id) if e.vendor_id else None,
+                    "hire_date": e.hire_date.isoformat() if e.hire_date else None,
+                    "ot_week_hours": e.ot_week_hours,
+                    "hours_since_last_shift": e.hours_since_last_shift,
+                    "weekly_off": e.weekly_off,
+                    "on_leave": e.on_leave,
+                    "absent": e.absent,
+                    "is_synthetic": e.is_synthetic,
+                }
+                for e in paged_rows
+            ],
+            "pagination": {
+                "page": safe_page,
+                "page_size": safe_size,
+                "total": total_employees,
+                "total_pages": max(1, math.ceil(total_employees / safe_size)) if total_employees > 0 else 1,
+                "order_by": "id ASC",
+            },
+        },
+        "integration_notice": "Synthetic analytics dataset only; production deployment requires customer HRMS attendance/attrition feeds and vendor VMS sync.",
+    }
+
+
+def assess_workforce_staffing_risk(
+    db: Session,
+    *,
+    plant_id: str,
+    now_utc: datetime,
+    shift_id: str | None = None,
+    line_id: str | None = None,
+    required_skill: str | None = None,
+    case_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Deterministic Workforce Agent risk & option assessment using coverage gaps,
+    recent unplanned absences, attrition history, and qualified internal/vendor supply.
+    Never uses employee gender and never writes to HRMS or vendor systems.
+    """
+    plant = get_plant(db, plant_id)
+    tmap = get_threshold_map(db, plant_id)
+    default_min_per_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
+    ref_utc = ensure_utc(now_utc)
+    target_shift = shift_id or current_shift_for_time(db, ref_utc, plant_id=plant_id)
+
+    abs_30d_start = ref_utc - timedelta(days=30)
+    attr_90d_start = ref_utc - timedelta(days=90)
+
+    # Check active line coverage on target shift
+    lines = db.scalars(
+        select(ProductionLine).where(
+            ProductionLine.plant_id == plant_id,
+            *( [ProductionLine.id == line_id] if line_id else [] ),
+        ).order_by(ProductionLine.id.asc())
+    ).all()
+
+    identified_gaps: list[dict[str, Any]] = []
+    max_gap = 0
+    for ln in lines:
+        counts = db.execute(
+            select(
+                func.count(Employee.id).label("total"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (and_(Employee.absent.is_(False), Employee.on_leave.is_(False), Employee.weekly_off.is_(False)), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("available"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Employee.employment_type == "direct",
+                                    Employee.absent.is_(False),
+                                    Employee.on_leave.is_(False),
+                                    Employee.weekly_off.is_(False),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("direct_avail"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Employee.employment_type == "contractor",
+                                    Employee.absent.is_(False),
+                                    Employee.on_leave.is_(False),
+                                    Employee.weekly_off.is_(False),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("contractor_avail"),
+            ).where(
+                Employee.plant_id == plant_id,
+                Employee.is_active.is_(True),
+                Employee.shift_id == target_shift,
+                Employee.line_id == ln.id,
+            )
+        ).one()
+        avail = int(counts.available or 0)
+        req_crew = int(ln.required_crew or min_per_line)
+        gap = max(0, req_crew - avail)
+        if gap > 0:
+            max_gap = max(max_gap, gap)
+            identified_gaps.append(
+                {
+                    "scope": "line_shift",
+                    "shift_id": target_shift,
+                    "line_id": ln.id,
+                    "line_name": ln.name,
+                    "available": avail,
+                    "required": req_crew,
+                    "gap": gap,
+                    "direct_available": int(counts.direct_avail or 0),
+                    "contractor_available": int(counts.contractor_avail or 0),
+                }
+            )
+
+    unplanned_30d = int(
+        db.scalar(
+            select(func.count(WorkforceAbsenceRecord.id)).where(
+                WorkforceAbsenceRecord.plant_id == plant_id,
+                WorkforceAbsenceRecord.planned.is_(False),
+                WorkforceAbsenceRecord.absence_date_utc >= abs_30d_start,
+                WorkforceAbsenceRecord.absence_date_utc <= ref_utc,
+                *( [WorkforceAbsenceRecord.shift_id == target_shift] if shift_id else [] ),
+                *( [WorkforceAbsenceRecord.line_id == line_id] if line_id else [] ),
+            )
+        )
+        or 0
+    )
+    attrition_90d = int(
+        db.scalar(
+            select(func.count(WorkforceAttritionRecord.id)).where(
+                WorkforceAttritionRecord.plant_id == plant_id,
+                WorkforceAttritionRecord.separation_date_utc >= attr_90d_start,
+                WorkforceAttritionRecord.separation_date_utc <= ref_utc,
+                *( [WorkforceAttritionRecord.shift_id == target_shift] if shift_id else [] ),
+                *( [WorkforceAttritionRecord.line_id == line_id] if line_id else [] ),
+            )
+        )
+        or 0
+    )
+
+    # Check standby vendor headroom
+    vendors = db.scalars(
+        select(Vendor).where(Vendor.plant_id == plant_id, Vendor.active.is_(True)).order_by(Vendor.sla_response_hours.asc())
+    ).all()
+    active_by_vendor = {
+        row.vendor_id: int(row.cnt)
+        for row in db.execute(
+            select(Employee.vendor_id, func.count(Employee.id).label("cnt"))
+            .where(Employee.plant_id == plant_id, Employee.is_active.is_(True), Employee.vendor_id.is_not(None))
+            .group_by(Employee.vendor_id)
+        ).all()
+    }
+    vendor_headroom = [
+        {
+            "vendor_id": v.id,
+            "name": v.name,
+            "specialty": v.specialty,
+            "current_headcount": active_by_vendor.get(v.id, 0),
+            "cap": v.contract_headcount_cap,
+            "available_slots": max(0, v.contract_headcount_cap - active_by_vendor.get(v.id, 0)),
+            "sla_response_hours": v.sla_response_hours,
+            "hourly_rate": v.hourly_rate,
+        }
+        for v in vendors
+        if (v.contract_headcount_cap - active_by_vendor.get(v.id, 0)) > 0
+    ]
+
+    # Deterministic risk score
+    gap_points = sum(g["gap"] * 18 for g in identified_gaps)
+    abs_points = min(25, unplanned_30d * 4)
+    attr_points = min(25, attrition_90d * 6)
+    risk_score = min(100, gap_points + abs_points + attr_points)
+    risk_level = "high" if (risk_score >= 55 or max_gap >= 2) else "medium" if (risk_score >= 25 or identified_gaps) else "low"
+
+    # Recommend qualified internal & vendor options (read-only/advisory; restricted actions require approval)
+    target_ln = line_id or (identified_gaps[0]["line_id"] if identified_gaps else None)
+    eff_skill = required_skill or ("Press Operation" if plant_id == "PL-02" else "CNC Operation")
+    eligible_internal, excluded_internal = evaluate_workforce_candidates(
+        db,
+        required_skill=eff_skill,
+        target_shift=target_shift,
+        target_line_id=target_ln,
+        need_loto=False,
+        case_id=case_id,
+        request_type="STAFFING_RISK_ASSESSMENT",
+        persist=False,
+        plant_id=plant_id,
+    )
+
+    options: list[dict[str, Any]] = []
+    if eligible_internal:
+        top = eligible_internal[0]
+        options.append(
+            {
+                "option_type": "internal_candidate_coverage",
+                "employee_id": top.employee_id,
+                "employee_name": top.name,
+                "kind": top.kind,
+                "reason": "; ".join(top.reasons),
+                "evidence": [f"Employee {top.employee_id} ({top.role}) on {top.shift_id}", f"Skill match: {eff_skill}"],
+                "confidence": 0.9,
+                "expected_benefit": f"Covers gap on {target_ln or target_shift} with est. overtime cost {plant.currency_symbol}{top.est_ot_cost_inr:,.0f}",
+                "constraints_and_risks": (
+                    "Requires OT approval and rest-hour compliance"
+                    if top.kind == "call_in_ot"
+                    else "Cross-line reassignment leaves source workstation short if unbackfilled"
+                ),
+                "owner": "HR / Shift Planner",
+                "approval_required": True,
+                "restricted_action_type": top.restricted_action_type or "reassignment",
+                "advisory_only": True,
+            }
+        )
+    if vendor_headroom:
+        top_v = vendor_headroom[0]
+        options.append(
+            {
+                "option_type": "vendor_standby_dispatch",
+                "vendor_id": top_v["vendor_id"],
+                "vendor_name": top_v["name"],
+                "specialty": top_v["specialty"],
+                "reason": (
+                    f"{top_v['name']} has {top_v['available_slots']} open contract slots "
+                    f"({top_v['current_headcount']}/{top_v['cap']}) and {top_v['sla_response_hours']}h SLA."
+                ),
+                "evidence": [
+                    f"Vendor {top_v['vendor_id']} rate {plant.currency_symbol}{top_v['hourly_rate']:.0f}/hr",
+                    f"30d unplanned absences: {unplanned_30d}; 90d separations: {attrition_90d}",
+                ],
+                "confidence": 0.82,
+                "expected_benefit": f"Restores shift capacity within {top_v['sla_response_hours']}h without exceeding direct-staff OT caps.",
+                "constraints_and_risks": "Requires Plant Manager & Shift Planner approval; external vendor portal dispatch is outside SmartPlant scope.",
+                "owner": "Plant Manager",
+                "approval_required": True,
+                "restricted_action_type": "vendor_dispatch",
+                "advisory_only": True,
+            }
+        )
+
+    return {
+        "plant_id": plant_id,
+        "evaluated_at_utc": ref_utc.isoformat(),
+        "target_shift": target_shift,
+        "risk_level": risk_level,
+        "risk_score": risk_score,
+        "evidence": [
+            f"{len(identified_gaps)} line-shift slots below configured line crew target on {target_shift}",
+            f"{unplanned_30d} unplanned absences recorded in trailing 30 days",
+            f"{attrition_90d} separations recorded in trailing 90 days",
+            f"{len(eligible_internal)} eligible internal candidates / {len(excluded_internal)} evaluated & excluded for '{eff_skill}'",
+            f"{len(vendor_headroom)} active synthetic vendors with available contract capacity",
+        ],
+        "identified_gaps": identified_gaps,
+        "metrics_window": {
+            "unplanned_absences_30d": unplanned_30d,
+            "separations_90d": attrition_90d,
+            "eligible_internal_candidates": len(eligible_internal),
+            "vendor_headroom_count": len(vendor_headroom),
+        },
+        "recommended_options": options,
+        "advisory_note": "Deterministic Workforce Agent assessment only (gender excluded); overtime, reassignment, and vendor/roster changes require human approval and no HRMS/vendor writes occur.",
+    }
+
+
+def recalculate_affected_coverage(
+    db: Session,
+    *,
+    plant_id: str,
+    shift_ids: list[str],
+    line_ids: list[str],
+) -> dict[str, Any]:
+    """Recalculate active crew coverage using SQL aggregation strictly for affected shifts and lines."""
+    tmap = get_threshold_map(db, plant_id)
+    min_cov_pct = get_num_config(tmap, "min_line_coverage_pct", 100.0)
+    default_min_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
+    clean_shifts = sorted({s for s in shift_ids if s})
+    clean_lines = sorted({l for l in line_ids if l})
+
+    if not clean_shifts or not clean_lines:
+        return {
+            "plant_id": plant_id,
+            "affected_shift_ids": clean_shifts,
+            "affected_line_ids": clean_lines,
+            "affected_slots": [],
+            "total_gap": 0,
+            "max_shortfall": 0,
+            "min_line_coverage_pct": min_cov_pct,
+            "threshold_crossed": False,
+        }
+
+    lines = {
+        ln.id: ln
+        for ln in db.scalars(
+            select(ProductionLine).where(
+                ProductionLine.plant_id == plant_id,
+                ProductionLine.id.in_(clean_lines),
+            )
+        ).all()
+    }
+    agg_rows = {
+        (r.line_id, r.shift_id): r
+        for r in db.execute(
+            select(
+                Employee.line_id,
+                Employee.shift_id,
+                func.count(Employee.id).label("headcount"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (and_(Employee.absent.is_(False), Employee.on_leave.is_(False), Employee.weekly_off.is_(False)), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("available"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Employee.employment_type == "direct",
+                                    Employee.absent.is_(False),
+                                    Employee.on_leave.is_(False),
+                                    Employee.weekly_off.is_(False),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("direct_available"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Employee.employment_type == "contractor",
+                                    Employee.absent.is_(False),
+                                    Employee.on_leave.is_(False),
+                                    Employee.weekly_off.is_(False),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("contractor_available"),
+            )
+            .where(
+                Employee.plant_id == plant_id,
+                Employee.is_active.is_(True),
+                Employee.shift_id.in_(clean_shifts),
+                Employee.line_id.in_(clean_lines),
+            )
+            .group_by(Employee.line_id, Employee.shift_id)
+        ).all()
+    }
+
+    slots: list[dict[str, Any]] = []
+    total_gap = 0
+    max_shortfall = 0
+    any_crossed = False
+    for sh_id in clean_shifts:
+        for ln_id in clean_lines:
+            ln = lines.get(ln_id)
+            if not ln:
+                continue
+            req = int(ln.required_crew or default_min_line)
+            row = agg_rows.get((ln_id, sh_id))
+            hc = int(row.headcount) if row else 0
+            avail = int(row.available) if row else 0
+            gap = max(0, req - avail)
+            cov_pct = round((avail / req) * 100.0, 1) if req > 0 else 100.0
+            crossed = gap > 0 and (cov_pct < min_cov_pct or min_cov_pct >= 100.0)
+            if crossed:
+                any_crossed = True
+            total_gap += gap
+            max_shortfall = max(max_shortfall, gap)
+            slots.append(
+                {
+                    "shift_id": sh_id,
+                    "line_id": ln_id,
+                    "line_name": ln.name,
+                    "headcount": hc,
+                    "available": avail,
+                    "direct_available": int(row.direct_available) if row else 0,
+                    "contractor_available": int(row.contractor_available) if row else 0,
+                    "required": req,
+                    "gap": gap,
+                    "coverage_pct": cov_pct,
+                    "threshold_pct": min_cov_pct,
+                    "threshold_crossed": crossed,
+                }
+            )
+
+    return {
+        "plant_id": plant_id,
+        "affected_shift_ids": clean_shifts,
+        "affected_line_ids": clean_lines,
+        "affected_slots": slots,
+        "total_gap": total_gap,
+        "max_shortfall": max_shortfall,
+        "min_line_coverage_pct": min_cov_pct,
+        "threshold_crossed": any_crossed,
+    }
+
+
+def assess_vendor_capacity_impact(
+    db: Session,
+    *,
+    plant_id: str,
+    vendor: Vendor,
+) -> dict[str, Any]:
+    """Evaluate operational exposure from a vendor capacity/status change across only its deployed shifts & lines."""
+    tmap = get_threshold_map(db, plant_id)
+    min_buffer = int(round(get_num_config(tmap, "vendor_buffer_min_slots", 2.0)))
+
+    deployments = db.execute(
+        select(
+            Employee.shift_id,
+            Employee.line_id,
+            func.count(Employee.id).label("cnt"),
+        )
+        .where(
+            Employee.plant_id == plant_id,
+            Employee.is_active.is_(True),
+            Employee.vendor_id == vendor.id,
+        )
+        .group_by(Employee.shift_id, Employee.line_id)
+    ).all()
+
+    active_contractors = sum(int(r.cnt) for r in deployments)
+    affected_shifts = sorted({r.shift_id for r in deployments if r.shift_id})
+    affected_lines = sorted({r.line_id for r in deployments if r.line_id})
+    coverage = recalculate_affected_coverage(
+        db,
+        plant_id=plant_id,
+        shift_ids=affected_shifts,
+        line_ids=affected_lines,
+    )
+
+    cap = max(0, int(vendor.contract_headcount_cap or 0))
+    remaining_slots = cap - active_contractors
+    over_cap = active_contractors > cap
+    buffer_breached = active_contractors > 0 and remaining_slots < min_buffer
+    deactivated_with_crew = (not vendor.active) and active_contractors > 0
+    threshold_crossed = bool(
+        deactivated_with_crew
+        or over_cap
+        or buffer_breached
+    )
+
+    reasons: list[str] = []
+    if deactivated_with_crew:
+        reasons.append(f"Vendor '{vendor.name}' deactivated while {active_contractors} active contractors are deployed")
+    if over_cap:
+        reasons.append(f"Active vendor headcount ({active_contractors}) exceeds new contract cap ({cap})")
+    elif buffer_breached:
+        reasons.append(f"Remaining vendor buffer ({remaining_slots} slots) dropped below configured minimum ({min_buffer})")
+    if coverage["threshold_crossed"]:
+        reasons.append(f"Deployed line coverage dropped below {coverage['min_line_coverage_pct']}% (gap={coverage['total_gap']})")
+
+    return {
+        "vendor_id": vendor.id,
+        "vendor_name": vendor.name,
+        "specialty": vendor.specialty,
+        "active": vendor.active,
+        "contract_headcount_cap": cap,
+        "active_contractors": active_contractors,
+        "remaining_slots": remaining_slots,
+        "min_buffer_threshold": min_buffer,
+        "over_cap": over_cap,
+        "buffer_breached": buffer_breached,
+        "deactivated_with_crew": deactivated_with_crew,
+        "affected_coverage": coverage,
+        "threshold_crossed": threshold_crossed,
+        "reasons": reasons,
+    }
+
+
+def verify_workforce_coverage_recovery(
+    db: Session,
+    *,
+    case: IncidentCase,
+    now_utc: datetime,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Deterministic Workforce verification: confirm affected shift/line coverage & vendor capacity meet thresholds."""
+    src_rows = db.scalars(
+        select(SourceEvent).where(
+            SourceEvent.case_id == case.id,
+            SourceEvent.source_domain == "workforce",
+            SourceEvent.dedupe_status == "accepted",
+        )
+    ).all()
+
+    emp_ids = sorted({s.employee_id for s in src_rows if s.employee_id})
+    emps = (
+        db.scalars(select(Employee).where(Employee.plant_id == case.plant_id, Employee.id.in_(emp_ids))).all()
+        if emp_ids
+        else []
+    )
+    shift_ids = sorted({e.shift_id for e in emps if e.shift_id})
+    if not shift_ids:
+        shift_ids = [current_shift_for_time(db, now_utc, plant_id=case.plant_id)]
+
+    vendor_ids = sorted(
+        {
+            (s.payload or {}).get("vendor_id")
+            for s in src_rows
+            if isinstance(s.payload, dict) and (s.payload or {}).get("vendor_id")
+        }
+    )
+
+    checks: list[dict[str, Any]] = []
+    all_ok = True
+    reasons: list[str] = []
+
+    if case.affected_lines:
+        cov = recalculate_affected_coverage(
+            db,
+            plant_id=case.plant_id,
+            shift_ids=shift_ids,
+            line_ids=list(case.affected_lines),
+        )
+        for slot in cov["affected_slots"]:
+            slot_ok = not slot["threshold_crossed"]
+            if not slot_ok:
+                all_ok = False
+                reasons.append(
+                    f"{slot['line_id']} ({slot['shift_id']}): {slot['available']}/{slot['required']} ({slot['coverage_pct']}% < {slot['threshold_pct']}%)"
+                )
+            checks.append(
+                {
+                    "name": f"Line {slot['line_id']} crew coverage ({slot['shift_id']})",
+                    "ok": slot_ok,
+                    "detail": f"{slot['available']}/{slot['required']} available ({slot['coverage_pct']}%; threshold {slot['threshold_pct']}%)",
+                }
+            )
+    elif emps:
+        # Shared/float department staffing verification
+        for e in emps:
+            dept_avail = int(
+                db.scalar(
+                    select(func.count(Employee.id)).where(
+                        Employee.plant_id == case.plant_id,
+                        Employee.is_active.is_(True),
+                        Employee.shift_id == e.shift_id,
+                        Employee.department == e.department,
+                        Employee.absent.is_(False),
+                        Employee.on_leave.is_(False),
+                        Employee.weekly_off.is_(False),
+                    )
+                )
+                or 0
+            )
+            dept_ok = dept_avail >= 2
+            if not dept_ok:
+                all_ok = False
+                reasons.append(f"{e.department} ({e.shift_id}) has only {dept_avail} available (< 2 required)")
+            checks.append(
+                {
+                    "name": f"Department {e.department} shift redundancy ({e.shift_id})",
+                    "ok": dept_ok,
+                    "detail": f"{dept_avail} available specialists (minimum 2)",
+                }
+            )
+
+    for vid in vendor_ids:
+        v = db.get(Vendor, vid)
+        if not v or v.plant_id != case.plant_id:
+            continue
+        v_imp = assess_vendor_capacity_impact(db, plant_id=case.plant_id, vendor=v)
+        v_ok = not v_imp["threshold_crossed"]
+        if not v_ok:
+            all_ok = False
+            reasons.extend(v_imp["reasons"])
+        checks.append(
+            {
+                "name": f"Vendor capacity {v.vendor_code}",
+                "ok": v_ok,
+                "detail": (
+                    f"active={v.active}, deployed={v_imp['active_contractors']}/{v.contract_headcount_cap}, "
+                    f"remaining={v_imp['remaining_slots']} (min buffer {v_imp['min_buffer_threshold']})"
+                ),
+            }
+        )
+
+    if not checks:
+        checks.append({"name": "Workforce staffing threshold", "ok": True, "detail": "No active staffing deficits linked to case."})
+
+    expl = (
+        "Staffing coverage and vendor capacity meet configured requirements."
+        if all_ok
+        else f"Staffing requirements remain unmet: {'; '.join(reasons)}."
+    )
+    return all_ok, checks, expl
