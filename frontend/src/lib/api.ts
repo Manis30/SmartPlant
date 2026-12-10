@@ -1,12 +1,7 @@
 export const VALID_ROLES = [
-  "Shift Lead",
-  "Maintenance Lead",
-  "Energy Manager",
-  "Workforce Manager",
-  "EHS Officer",
-  "Department Manager",
-  "Plant Head",
-  "System Administrator",
+  "Workforce Coordinator",
+  "Production Line Supervisor",
+  "Plant Manager",
 ] as const;
 
 export type DemoRole = (typeof VALID_ROLES)[number];
@@ -16,7 +11,7 @@ const API_BASE = "/api/v1";
 async function request<T>(
   path: string,
   options: RequestInit = {},
-  role: string = "Shift Lead",
+  role: string = "Production Line Supervisor",
   plantId: string = "PL-01"
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -46,7 +41,7 @@ async function request<T>(
 }
 
 export const api = {
-  health: (plantId: string = "PL-01") => request<any>("/health", {}, "Shift Lead", plantId),
+  health: (plantId: string = "PL-01") => request<any>("/health", {}, "Production Line Supervisor", plantId),
   ready: () => request<any>("/ready"),
   listPlants: () => request<any[]>("/plants"),
   adapterContracts: (role: string, plantId: string = "PL-01") =>
@@ -62,10 +57,10 @@ export const api = {
     request<any>(`/cases/${encodeURIComponent(id)}`, {}, role, plantId),
   ackCase: (id: string, role: string, plantId: string = "PL-01") =>
     request<any>(`/cases/${encodeURIComponent(id)}/ack`, { method: "POST" }, role, plantId),
-  approveCase: (id: string, decision: string, comment: string, role: string, plantId: string = "PL-01") =>
+  approveCase: (id: string, decision: string, comment: string, role: string, plantId: string = "PL-01", approvalId?: string) =>
     request<any>(
       `/cases/${encodeURIComponent(id)}/approve`,
-      { method: "POST", body: JSON.stringify({ decision, comment }) },
+      { method: "POST", body: JSON.stringify({ decision, comment, approval_id: approvalId }) },
       role,
       plantId
     ),

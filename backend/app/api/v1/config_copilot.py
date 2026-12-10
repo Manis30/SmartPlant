@@ -1,27 +1,36 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
+from datetime import timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.core.security import ActorContext, assert_can_edit_config, resolve_actor, resolve_plant_id
+from app.core.security import ActorContext, VALID_ROLES, assert_can_edit_config, resolve_actor, resolve_plant_id
 from app.core.time_utils import to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import (
     AssetDependency,
+    ApprovalRecord,
     CopilotMessage,
     CopilotSession,
     IncidentCase,
     MeterBoundary,
     Plant,
+    PlantActionPolicy,
+    LineBaselineSec,
+    ProductionLine,
     RuleThreshold,
+    WorkAction,
 )
 from app.schemas.api import (
     CopilotChatRequest,
+    CustomerAgreedBaselineRequest,
     MeterBoundaryUpdateRequest,
+    PlantActionPolicyUpdateRequest,
     PriorityWeightsRequest,
     ThresholdUpdateRequest,
 )
@@ -30,6 +39,102 @@ from app.services.domo_client import domo_client
 from app.services.recovery_coordinator import log_audit
 
 router = APIRouter()
+
+
+@router.get("/config/action-policies/autonomy-review")
+def review_earned_autonomy(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Summarize live action outcomes and offer a conservative, human-approved policy suggestion."""
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    cutoff = utcnow() - timedelta(days=180)
+    actions = db.scalars(
+        select(WorkAction)
+        .join(IncidentCase, IncidentCase.id == WorkAction.case_id)
+        .where(
+            IncidentCase.plant_id == plant_id,
+            WorkAction.is_synthetic.is_(False),
+            WorkAction.created_at_utc >= cutoff,
+        )
+    ).all()
+    action_ids = [action.id for action in actions]
+    approvals = db.scalars(select(ApprovalRecord).where(ApprovalRecord.action_id.in_(action_ids))).all() if action_ids else []
+    actions_by_kind: dict[str, list[WorkAction]] = defaultdict(list)
+    approvals_by_action: dict[str, list[ApprovalRecord]] = defaultdict(list)
+    for action in actions:
+        actions_by_kind[action.action_kind].append(action)
+    for approval in approvals:
+        if approval.action_id:
+            approvals_by_action[approval.action_id].append(approval)
+
+    policies = db.scalars(
+        select(PlantActionPolicy)
+        .where(PlantActionPolicy.plant_id == plant_id, PlantActionPolicy.is_current.is_(True))
+        .order_by(PlantActionPolicy.action_kind)
+    ).all()
+    review_rows = []
+    for policy in policies:
+        kind_actions = actions_by_kind.get(policy.action_kind, [])
+        terminal_actions = [action for action in kind_actions if action.status in {"Completed", "Failed"}]
+        completed = sum(action.status == "Completed" for action in terminal_actions)
+        failed = sum(action.status == "Failed" for action in terminal_actions)
+        decisions = [
+            approval
+            for action in kind_actions
+            for approval in approvals_by_action.get(action.id, [])
+            if approval.status in {"Approved", "Rejected", "Revision Requested"}
+        ]
+        approved = sum(item.status == "Approved" for item in decisions)
+        overridden = sum(item.status in {"Rejected", "Revision Requested"} for item in decisions)
+        acceptance_rate = round(approved / len(decisions), 3) if decisions else None
+        completion_rate = round(completed / len(terminal_actions), 3) if terminal_actions else None
+
+        suggested_tier = None
+        reason = "Insufficient live outcome history for an autonomy proposal."
+        if (
+            policy.action_kind == "reassign_followup"
+            and policy.tier == 1
+            and len(terminal_actions) >= 20
+            and failed == 0
+            and overridden == 0
+            and completion_rate is not None
+            and completion_rate >= 0.95
+        ):
+            suggested_tier = 0
+            reason = "At least 20 live follow-ups completed without failure or recorded override in the review window."
+        elif len(terminal_actions) >= 20:
+            reason = "Live sample threshold reached, but the conservative success/override criteria for a tier change were not met."
+
+        review_rows.append(
+            {
+                "action_kind": policy.action_kind,
+                "current_tier": policy.tier,
+                "policy_version": policy.version,
+                "live_actions_in_window": len(kind_actions),
+                "completed": completed,
+                "failed": failed,
+                "approval_decisions": len(decisions),
+                "approved": approved,
+                "rejected_or_revised": overridden,
+                "acceptance_rate": acceptance_rate,
+                "completion_rate": completion_rate,
+                "suggested_tier": suggested_tier,
+                "suggestion_reason": reason,
+                "change_requires_manager_review": suggested_tier is not None,
+            }
+        )
+    return {
+        "plant_id": plant_id,
+        "window_days": 180,
+        "origin_filter": "live actions only; synthetic outcomes excluded",
+        "minimum_action_sample": 20,
+        "policies": review_rows,
+        "automatic_policy_changes": False,
+    }
 
 
 @router.get("/config")
@@ -46,6 +151,16 @@ def get_plant_config(
     ).all()
     deps = db.scalars(select(AssetDependency).where(AssetDependency.plant_id == plant_id)).all()
     boundaries = db.scalars(select(MeterBoundary).where(MeterBoundary.plant_id == plant_id)).all()
+    policies = db.scalars(
+        select(PlantActionPolicy)
+        .where(PlantActionPolicy.plant_id == plant_id, PlantActionPolicy.is_current.is_(True))
+        .order_by(PlantActionPolicy.action_kind)
+    ).all()
+    line_baselines = db.scalars(
+        select(LineBaselineSec)
+        .where(LineBaselineSec.plant_id == plant_id)
+        .order_by(LineBaselineSec.line_id)
+    ).all()
     return {
         "plant": {
             "id": plant.id,
@@ -71,6 +186,20 @@ def get_plant_config(
             }
             for t in thresholds
         ],
+        "line_baselines": [
+            {
+                "line_id": baseline.line_id,
+                "baseline_sec": baseline.baseline_sec,
+                "target_sec": baseline.target_sec,
+                "agreement_status": baseline.agreement_status,
+                "baseline_source": baseline.baseline_source,
+                "evidence_reference": baseline.evidence_reference,
+                "customer_agreed_by": baseline.customer_agreed_by,
+                "customer_agreed_at_utc": to_plant_local_iso(baseline.customer_agreed_at_utc, plant.timezone),
+                "effective_from_utc": to_plant_local_iso(baseline.effective_from_utc, plant.timezone),
+            }
+            for baseline in line_baselines
+        ],
         "dependencies": [
             {
                 "id": d.id,
@@ -95,6 +224,84 @@ def get_plant_config(
             }
             for m in boundaries
         ],
+        "action_policies": [
+            {
+                "action_kind": policy.action_kind,
+                "tier": policy.tier,
+                "approver_roles": policy.approver_roles,
+                "undo_window_seconds": policy.undo_window_seconds,
+                "version": policy.version,
+                "changed_by_role": policy.changed_by_role,
+                "changed_by_name": policy.changed_by_name,
+                "change_reason": policy.change_reason,
+                "created_at_local": to_plant_local_iso(policy.created_at_utc, plant.timezone),
+            }
+            for policy in policies
+        ],
+    }
+
+
+@router.put("/config/lines/{line_id}/baseline/agreement")
+def attest_customer_agreed_baseline(
+    line_id: str,
+    body: CustomerAgreedBaselineRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Record a human-attested customer baseline with its evidence locator and effective date."""
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
+    line = db.scalar(
+        select(ProductionLine).where(ProductionLine.plant_id == plant_id, ProductionLine.id == line_id)
+    )
+    if not line:
+        raise HTTPException(status_code=404, detail="Production line not found for selected plant.")
+    baseline = db.scalar(
+        select(LineBaselineSec).where(
+            LineBaselineSec.plant_id == plant_id,
+            LineBaselineSec.line_id == line_id,
+        )
+    )
+    if baseline is None:
+        baseline = LineBaselineSec(
+            plant_id=plant_id,
+            line_id=line_id,
+            baseline_sec=body.baseline_sec,
+            target_sec=body.target_sec,
+            history_30d=[],
+        )
+        db.add(baseline)
+    baseline.baseline_sec = body.baseline_sec
+    baseline.target_sec = body.target_sec
+    baseline.agreement_status = "customer_agreed"
+    baseline.baseline_source = "customer_attestation"
+    baseline.evidence_reference = body.evidence_reference.strip()
+    baseline.customer_agreed_by = actor.actor_name
+    baseline.customer_agreed_at_utc = utcnow()
+    baseline.effective_from_utc = body.effective_from_utc.astimezone(timezone.utc)
+    plant = db.get(Plant, plant_id)
+    if plant:
+        plant.config_version += 1
+    log_audit(
+        db,
+        plant_id=plant_id,
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        kind="config",
+        message=f"Recorded customer-agreed SEC baseline for line {line_id} from {body.effective_from_utc.isoformat()} (evidence {body.evidence_reference.strip()})",
+        details={"line_id": line_id, "evidence_reference": body.evidence_reference.strip()},
+    )
+    db.commit()
+    return {
+        "line_id": line_id,
+        "baseline_sec": baseline.baseline_sec,
+        "target_sec": baseline.target_sec,
+        "agreement_status": baseline.agreement_status,
+        "baseline_source": baseline.baseline_source,
+        "evidence_reference": baseline.evidence_reference,
+        "customer_agreed_by": baseline.customer_agreed_by,
+        "customer_agreed_at_utc": to_plant_local_iso(baseline.customer_agreed_at_utc, plant.timezone if plant else "UTC"),
+        "effective_from_utc": body.effective_from_utc.isoformat(),
     }
 
 
@@ -105,7 +312,7 @@ def update_threshold(
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    assert_can_edit_config(actor.role)
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
     row = db.scalar(select(RuleThreshold).where(RuleThreshold.plant_id == plant_id, RuleThreshold.key == body.key))
     if not row:
         raise HTTPException(status_code=404, detail=f"Threshold '{body.key}' not found for {plant_id}")
@@ -138,7 +345,7 @@ def update_priority_weights(
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    assert_can_edit_config(actor.role)
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
     plant = db.get(Plant, plant_id)
     if not plant:
         raise HTTPException(status_code=404, detail="Plant not found")
@@ -164,7 +371,7 @@ def update_meter_boundary(
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    assert_can_edit_config(actor.role)
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
     mb = db.get(MeterBoundary, boundary_id)
     if not mb or mb.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="Meter boundary not found for plant")
@@ -172,6 +379,69 @@ def update_meter_boundary(
     mb.supports_mv = body.supports_mv
     db.commit()
     return {"id": mb.id, "supports_idle_calc": mb.supports_idle_calc, "supports_mv": mb.supports_mv}
+
+
+@router.put("/config/action-policies/{action_kind}")
+def update_action_policy(
+    action_kind: str,
+    body: PlantActionPolicyUpdateRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
+    hard_locked = {"plc_write", "scada_control", "interlock_override", "ehs_clearance", "ehs_hazard_clearance"}
+    current = db.scalar(
+        select(PlantActionPolicy).where(
+            PlantActionPolicy.plant_id == plant_id,
+            PlantActionPolicy.action_kind == action_kind,
+            PlantActionPolicy.is_current.is_(True),
+        )
+    )
+    if not current:
+        raise HTTPException(status_code=404, detail=f"Action policy '{action_kind}' not found for this plant")
+    if any(role not in VALID_ROLES for role in body.approver_roles):
+        raise HTTPException(status_code=400, detail="Policy contains an unknown approver role")
+    if action_kind in hard_locked and body.tier != 4:
+        raise HTTPException(status_code=400, detail=f"Action '{action_kind}' is permanently human-only at tier 4")
+    approval_required = {"equipment_isolation", "overtime", "reassignment", "schedule_change", "vendor_dispatch", "repair_downtime", "repair_execution"}
+    if action_kind in approval_required and body.tier < 2:
+        raise HTTPException(status_code=400, detail=f"Action '{action_kind}' requires at least tier 2 human approval")
+    current.is_current = False
+    next_policy = PlantActionPolicy(
+        id=str(uuid.uuid4()),
+        plant_id=plant_id,
+        action_kind=action_kind,
+        tier=body.tier,
+        approver_roles=body.approver_roles,
+        undo_window_seconds=body.undo_window_seconds,
+        version=current.version + 1,
+        is_current=True,
+        changed_by_role=actor.role,
+        changed_by_name=actor.actor_name,
+        change_reason=body.change_reason,
+        created_at_utc=utcnow(),
+    )
+    db.add(next_policy)
+    plant = db.get(Plant, plant_id)
+    if plant:
+        plant.config_version += 1
+    log_audit(
+        db,
+        plant_id=plant_id,
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        kind="action_policy",
+        message=f"Updated action policy '{action_kind}' to tier {body.tier}, version {next_policy.version}: {body.change_reason}",
+    )
+    db.commit()
+    return {
+        "action_kind": next_policy.action_kind,
+        "tier": next_policy.tier,
+        "approver_roles": next_policy.approver_roles,
+        "undo_window_seconds": next_policy.undo_window_seconds,
+        "version": next_policy.version,
+    }
 
 
 @router.post("/copilot/chat")
@@ -249,7 +519,7 @@ def copilot_chat(
     try:
         nar = domo_client.generate_advisory_text(
             purpose="Operator Q&A explanation",
-            system_prompt="You are SmartPlant AI's advisory copilot. Answer strictly from the provided synthetic context. Never claim live PLC writes or unverified ROI.",
+            system_prompt="You are SmartPlant AI's advisory copilot. Answer strictly from the provided plant context and respect its synthetic/live provenance. Never claim live PLC writes or unverified ROI.",
             evidence_context=ctx,
             fallback_text=fallback,
         )

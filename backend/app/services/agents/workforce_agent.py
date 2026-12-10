@@ -10,8 +10,9 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import DateTime, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.time_utils import ensure_utc
+from app.core.time_utils import ensure_utc, utcnow
 from app.models import (
+    AuditEvent,
     Certification,
     Employee,
     EmployeeSkill,
@@ -25,6 +26,7 @@ from app.models import (
     WorkforceCandidateEval,
 )
 from app.services.config_service import get_num_config, get_plant, get_threshold_map
+from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
 
 
 @dataclass
@@ -37,7 +39,7 @@ class CandidateResult:
     eligible: bool
     kind: str  # on_shift, call_in_ot, ineligible
     score: float
-    est_ot_cost_inr: float
+    est_ot_cost: float
     reasons: list[str]
     excluded_reasons: list[str]
     requires_approval: bool
@@ -91,9 +93,27 @@ def evaluate_workforce_candidates(
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)
     ot_rate = plant.overtime_hourly_rate or 380.0
 
-    employees = db.scalars(
-        select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True))
-    ).all()
+    employee_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
+    if not plant.is_synthetic:
+        employee_filters.append(Employee.is_synthetic.is_(False))
+    employees = db.scalars(select(Employee).where(*employee_filters)).all()
+    roster_block_reason: str | None = None
+    if not plant.is_synthetic:
+        roster_import_at = db.scalar(
+            select(AuditEvent.created_at_utc)
+            .where(AuditEvent.plant_id == plant_id, AuditEvent.kind == "workforce_roster_import")
+            .order_by(AuditEvent.created_at_utc.desc())
+            .limit(1)
+        )
+        if roster_import_at is None:
+            roster_block_reason = "No audited live workforce roster import is available; candidate eligibility is unverified."
+        else:
+            roster_age_seconds = (ensure_utc(utcnow()) - ensure_utc(roster_import_at)).total_seconds()
+            if roster_age_seconds < -30 or roster_age_seconds > LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS:
+                roster_block_reason = (
+                    f"Live workforce roster is stale ({max(0, int(roster_age_seconds))}s old; "
+                    f"maximum {LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS}s); candidate eligibility is blocked."
+                )
     emp_ids = [e.id for e in employees]
     skills_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id.in_(emp_ids))).all() if emp_ids else []
     cert_rows = db.scalars(select(Certification).where(Certification.employee_id.in_(emp_ids))).all() if emp_ids else []
@@ -178,7 +198,7 @@ def evaluate_workforce_candidates(
                     eligible=True,
                     kind=kind,
                     score=score,
-                    est_ot_cost_inr=ot_cost,
+                    est_ot_cost=ot_cost,
                     reasons=reasons,
                     excluded_reasons=[],
                     requires_approval=requires_approval,
@@ -198,13 +218,29 @@ def evaluate_workforce_candidates(
                         eligible=False,
                         kind="ineligible",
                         score=0.0,
-                        est_ot_cost_inr=0.0,
+                        est_ot_cost=0.0,
                         reasons=[],
                         excluded_reasons=excl,
                         requires_approval=False,
                         restricted_action_type=None,
                     )
                 )
+
+    if roster_block_reason:
+        for candidate in eligible:
+            candidate.eligible = False
+            candidate.kind = "ineligible"
+            candidate.score = 0.0
+            candidate.est_ot_cost = 0.0
+            candidate.reasons = []
+            candidate.excluded_reasons = [roster_block_reason]
+            candidate.requires_approval = False
+            candidate.restricted_action_type = None
+            excluded.append(candidate)
+        eligible = []
+        for candidate in excluded:
+            if roster_block_reason not in candidate.excluded_reasons:
+                candidate.excluded_reasons.append(roster_block_reason)
 
     eligible.sort(key=lambda c: c.score, reverse=True)
 
@@ -223,7 +259,7 @@ def evaluate_workforce_candidates(
                     employee_role=cand.role,
                     eligible=True,
                     rank_score=cand.score,
-                    est_ot_cost_inr=cand.est_ot_cost_inr,
+                    est_ot_cost=cand.est_ot_cost,
                     reasons=cand.reasons,
                     excluded_reasons=[],
                     selected_for_action=(idx == 0),
@@ -243,7 +279,7 @@ def evaluate_workforce_candidates(
                     employee_role=cand.role,
                     eligible=False,
                     rank_score=0.0,
-                    est_ot_cost_inr=0.0,
+                    est_ot_cost=0.0,
                     reasons=[],
                     excluded_reasons=cand.excluded_reasons,
                     selected_for_action=False,
@@ -296,7 +332,7 @@ def compute_workforce_analytics(
     reference_now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Compute plant-scoped synthetic workforce analytics using PostgreSQL SQL aggregation,
+    Compute plant-scoped workforce analytics using PostgreSQL SQL aggregation,
     plant-local timezone boundaries, explicit attrition denominators, and stable pagination.
     """
     plant = get_plant(db, plant_id)
@@ -308,6 +344,8 @@ def compute_workforce_analytics(
 
     # 1. Active employee counts (SQL aggregation)
     emp_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
+    if not plant.is_synthetic:
+        emp_filters.append(Employee.is_synthetic.is_(False))
     if shift_id:
         emp_filters.append(Employee.shift_id == shift_id)
     if line_id:
@@ -373,7 +411,7 @@ def compute_workforce_analytics(
             "unknown": int(emp_counts_row.gender_unknown or 0),
             "aggregate_only": True,
             "is_synthetic": plant.is_synthetic,
-            "reason": "Aggregate demographic counts only (synthetic demo); gender is never exposed per employee or used in staffing eligibility, ranking, or recommendations.",
+            "reason": "Aggregate demographic counts only; gender is never exposed per employee or used in staffing eligibility, ranking, or recommendations.",
         }
     else:
         gender_breakdown = {
@@ -396,6 +434,8 @@ def compute_workforce_analytics(
         WorkforceAbsenceRecord.absence_date_utc >= start_utc,
         WorkforceAbsenceRecord.absence_date_utc < end_excl_utc,
     ]
+    if not plant.is_synthetic:
+        abs_filters.append(WorkforceAbsenceRecord.is_synthetic.is_(False))
     if shift_id:
         abs_filters.append(WorkforceAbsenceRecord.shift_id == shift_id)
     if line_id:
@@ -456,6 +496,8 @@ def compute_workforce_analytics(
         WorkforceAttritionRecord.separation_date_utc >= start_utc,
         WorkforceAttritionRecord.separation_date_utc < end_excl_utc,
     ]
+    if not plant.is_synthetic:
+        attr_filters.append(WorkforceAttritionRecord.is_synthetic.is_(False))
     if shift_id:
         attr_filters.append(WorkforceAttritionRecord.shift_id == shift_id)
     if line_id:
@@ -510,6 +552,8 @@ def compute_workforce_analytics(
 
     # Attrition rate denominator: average matched headcount across window start & window end
     base_dim_filters = [Employee.plant_id == plant_id]
+    if not plant.is_synthetic:
+        base_dim_filters.append(Employee.is_synthetic.is_(False))
     if shift_id:
         base_dim_filters.append(Employee.shift_id == shift_id)
     if line_id:
@@ -519,11 +563,13 @@ def compute_workforce_analytics(
     if employment_type:
         base_dim_filters.append(Employee.employment_type == employment_type)
 
+    attr_origin_filter = [] if plant.is_synthetic else [WorkforceAttritionRecord.is_synthetic.is_(False)]
     sep_after_start_subq = (
         select(WorkforceAttritionRecord.employee_id)
         .where(
             WorkforceAttritionRecord.plant_id == plant_id,
             WorkforceAttritionRecord.separation_date_utc >= start_utc,
+            *attr_origin_filter,
         )
         .subquery()
     )
@@ -532,6 +578,7 @@ def compute_workforce_analytics(
         .where(
             WorkforceAttritionRecord.plant_id == plant_id,
             WorkforceAttritionRecord.separation_date_utc >= end_excl_utc,
+            *attr_origin_filter,
         )
         .subquery()
     )
@@ -560,6 +607,8 @@ def compute_workforce_analytics(
 
     # 4. Vendor metrics (SQL aggregation)
     v_filters = [Vendor.plant_id == plant_id]
+    if not plant.is_synthetic:
+        v_filters.append(Vendor.is_synthetic.is_(False))
     if vendor_id:
         v_filters.append(Vendor.id == vendor_id)
     vendors = db.scalars(select(Vendor).where(*v_filters).order_by(Vendor.id.asc())).all()
@@ -727,7 +776,28 @@ def compute_workforce_analytics(
         .offset((safe_page - 1) * safe_size)
         .limit(safe_size)
     ).all()
-    vendor_name_map = {v.id: v.name for v in db.scalars(select(Vendor).where(Vendor.plant_id == plant_id)).all()}
+    vendor_filters = [Vendor.plant_id == plant_id]
+    if not plant.is_synthetic:
+        vendor_filters.append(Vendor.is_synthetic.is_(False))
+    vendor_name_map = {v.id: v.name for v in db.scalars(select(Vendor).where(*vendor_filters)).all()}
+
+    def origin_counts(model) -> dict[str, int]:
+        counts = {"live": 0, "synthetic": 0}
+        for is_synthetic, count in db.execute(
+            select(model.is_synthetic, func.count()).where(model.plant_id == plant_id).group_by(model.is_synthetic)
+        ).all():
+            counts["synthetic" if is_synthetic else "live"] = int(count)
+        return counts
+
+    source_event_origins = {"live": 0, "synthetic": 0}
+    for is_synthetic, count in db.execute(
+        select(SourceEvent.is_synthetic, func.count()).where(
+            SourceEvent.plant_id == plant_id,
+            SourceEvent.source_domain == "workforce",
+            SourceEvent.dedupe_status == "accepted",
+        ).group_by(SourceEvent.is_synthetic)
+    ).all():
+        source_event_origins["synthetic" if is_synthetic else "live"] = int(count)
 
     # 7. Deterministic staffing risk summary
     risk_assessment = assess_workforce_staffing_risk(
@@ -744,7 +814,14 @@ def compute_workforce_analytics(
         "timezone": plant.timezone,
         "currency_code": plant.currency_code,
         "currency_symbol": plant.currency_symbol,
-        "is_synthetic": True,
+        "is_synthetic": plant.is_synthetic,
+        "data_provenance": {
+            "employees": origin_counts(Employee),
+            "vendors": origin_counts(Vendor),
+            "absence_records": origin_counts(WorkforceAbsenceRecord),
+            "attrition_records": origin_counts(WorkforceAttritionRecord),
+            "accepted_workforce_events": source_event_origins,
+        },
         "filters": {
             "start_date": eff_start_date.isoformat(),
             "end_date": eff_end_date.isoformat(),
@@ -859,7 +936,7 @@ def compute_workforce_analytics(
                 "order_by": "id ASC",
             },
         },
-        "integration_notice": "Synthetic analytics dataset only; production deployment requires customer HRMS attendance/attrition feeds and vendor VMS sync.",
+        "integration_notice": "Roster, vendor, and workforce event records may have mixed provenance. Inspect data_provenance and per-record is_synthetic fields; customer-specific HRMS/VMS streaming and mapping still require site setup.",
     }
 
 
@@ -880,6 +957,10 @@ def assess_workforce_staffing_risk(
     """
     plant = get_plant(db, plant_id)
     tmap = get_threshold_map(db, plant_id)
+    employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
+    vendor_origin_filter = [] if plant.is_synthetic else [Vendor.is_synthetic.is_(False)]
+    absence_origin_filter = [] if plant.is_synthetic else [WorkforceAbsenceRecord.is_synthetic.is_(False)]
+    attrition_origin_filter = [] if plant.is_synthetic else [WorkforceAttritionRecord.is_synthetic.is_(False)]
     default_min_per_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
     ref_utc = ensure_utc(now_utc)
     target_shift = shift_id or current_shift_for_time(db, ref_utc, plant_id=plant_id)
@@ -949,6 +1030,7 @@ def assess_workforce_staffing_risk(
                 Employee.is_active.is_(True),
                 Employee.shift_id == target_shift,
                 Employee.line_id == ln.id,
+                *employee_origin_filter,
             )
         ).one()
         avail = int(counts.available or 0)
@@ -974,6 +1056,7 @@ def assess_workforce_staffing_risk(
         db.scalar(
             select(func.count(WorkforceAbsenceRecord.id)).where(
                 WorkforceAbsenceRecord.plant_id == plant_id,
+                *absence_origin_filter,
                 WorkforceAbsenceRecord.planned.is_(False),
                 WorkforceAbsenceRecord.absence_date_utc >= abs_30d_start,
                 WorkforceAbsenceRecord.absence_date_utc <= ref_utc,
@@ -987,6 +1070,7 @@ def assess_workforce_staffing_risk(
         db.scalar(
             select(func.count(WorkforceAttritionRecord.id)).where(
                 WorkforceAttritionRecord.plant_id == plant_id,
+                *attrition_origin_filter,
                 WorkforceAttritionRecord.separation_date_utc >= attr_90d_start,
                 WorkforceAttritionRecord.separation_date_utc <= ref_utc,
                 *( [WorkforceAttritionRecord.shift_id == target_shift] if shift_id else [] ),
@@ -998,13 +1082,13 @@ def assess_workforce_staffing_risk(
 
     # Check standby vendor headroom
     vendors = db.scalars(
-        select(Vendor).where(Vendor.plant_id == plant_id, Vendor.active.is_(True)).order_by(Vendor.sla_response_hours.asc())
+        select(Vendor).where(Vendor.plant_id == plant_id, Vendor.active.is_(True), *vendor_origin_filter).order_by(Vendor.sla_response_hours.asc())
     ).all()
     active_by_vendor = {
         row.vendor_id: int(row.cnt)
         for row in db.execute(
             select(Employee.vendor_id, func.count(Employee.id).label("cnt"))
-            .where(Employee.plant_id == plant_id, Employee.is_active.is_(True), Employee.vendor_id.is_not(None))
+            .where(Employee.plant_id == plant_id, Employee.is_active.is_(True), Employee.vendor_id.is_not(None), *employee_origin_filter)
             .group_by(Employee.vendor_id)
         ).all()
     }
@@ -1018,6 +1102,7 @@ def assess_workforce_staffing_risk(
             "available_slots": max(0, v.contract_headcount_cap - active_by_vendor.get(v.id, 0)),
             "sla_response_hours": v.sla_response_hours,
             "hourly_rate": v.hourly_rate,
+            "is_synthetic": v.is_synthetic,
         }
         for v in vendors
         if (v.contract_headcount_cap - active_by_vendor.get(v.id, 0)) > 0
@@ -1057,7 +1142,7 @@ def assess_workforce_staffing_risk(
                 "reason": "; ".join(top.reasons),
                 "evidence": [f"Employee {top.employee_id} ({top.role}) on {top.shift_id}", f"Skill match: {eff_skill}"],
                 "confidence": 0.9,
-                "expected_benefit": f"Covers gap on {target_ln or target_shift} with est. overtime cost {plant.currency_symbol}{top.est_ot_cost_inr:,.0f}",
+                "expected_benefit": f"Covers gap on {target_ln or target_shift} with est. overtime cost {plant.currency_symbol}{top.est_ot_cost:,.0f}",
                 "constraints_and_risks": (
                     "Requires OT approval and rest-hour compliance"
                     if top.kind == "call_in_ot"
@@ -1106,7 +1191,7 @@ def assess_workforce_staffing_risk(
             f"{unplanned_30d} unplanned absences recorded in trailing 30 days",
             f"{attrition_90d} separations recorded in trailing 90 days",
             f"{len(eligible_internal)} eligible internal candidates / {len(excluded_internal)} evaluated & excluded for '{eff_skill}'",
-            f"{len(vendor_headroom)} active synthetic vendors with available contract capacity",
+            f"{len(vendor_headroom)} active vendors with available contract capacity",
         ],
         "identified_gaps": identified_gaps,
         "metrics_window": {
@@ -1128,6 +1213,8 @@ def recalculate_affected_coverage(
     line_ids: list[str],
 ) -> dict[str, Any]:
     """Recalculate active crew coverage using SQL aggregation strictly for affected shifts and lines."""
+    plant = get_plant(db, plant_id)
+    employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
     tmap = get_threshold_map(db, plant_id)
     min_cov_pct = get_num_config(tmap, "min_line_coverage_pct", 100.0)
     default_min_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
@@ -1211,6 +1298,7 @@ def recalculate_affected_coverage(
                 Employee.is_active.is_(True),
                 Employee.shift_id.in_(clean_shifts),
                 Employee.line_id.in_(clean_lines),
+                *employee_origin_filter,
             )
             .group_by(Employee.line_id, Employee.shift_id)
         ).all()
@@ -1272,6 +1360,8 @@ def assess_vendor_capacity_impact(
     vendor: Vendor,
 ) -> dict[str, Any]:
     """Evaluate operational exposure from a vendor capacity/status change across only its deployed shifts & lines."""
+    plant = get_plant(db, plant_id)
+    employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
     tmap = get_threshold_map(db, plant_id)
     min_buffer = int(round(get_num_config(tmap, "vendor_buffer_min_slots", 2.0)))
 
@@ -1285,6 +1375,7 @@ def assess_vendor_capacity_impact(
             Employee.plant_id == plant_id,
             Employee.is_active.is_(True),
             Employee.vendor_id == vendor.id,
+            *employee_origin_filter,
         )
         .group_by(Employee.shift_id, Employee.line_id)
     ).all()
@@ -1345,17 +1436,26 @@ def verify_workforce_coverage_recovery(
     now_utc: datetime,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     """Deterministic Workforce verification: confirm affected shift/line coverage & vendor capacity meet thresholds."""
+    plant = get_plant(db, case.plant_id)
+    employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
     src_rows = db.scalars(
         select(SourceEvent).where(
             SourceEvent.case_id == case.id,
             SourceEvent.source_domain == "workforce",
             SourceEvent.dedupe_status == "accepted",
+            *([] if case.is_synthetic else [SourceEvent.is_synthetic.is_(False)]),
         )
     ).all()
 
     emp_ids = sorted({s.employee_id for s in src_rows if s.employee_id})
     emps = (
-        db.scalars(select(Employee).where(Employee.plant_id == case.plant_id, Employee.id.in_(emp_ids))).all()
+        db.scalars(
+            select(Employee).where(
+                Employee.plant_id == case.plant_id,
+                Employee.id.in_(emp_ids),
+                *employee_origin_filter,
+            )
+        ).all()
         if emp_ids
         else []
     )
@@ -1409,6 +1509,7 @@ def verify_workforce_coverage_recovery(
                         Employee.absent.is_(False),
                         Employee.on_leave.is_(False),
                         Employee.weekly_off.is_(False),
+                        *employee_origin_filter,
                     )
                 )
                 or 0

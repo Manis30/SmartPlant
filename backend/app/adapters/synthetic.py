@@ -85,7 +85,7 @@ class SyntheticCmmsAdapter:
                 "asset_id": r.asset_id,
                 "fault_type": r.fault_type,
                 "downtime_min": r.downtime_min,
-                "cost_inr": r.cost_inr,
+                "cost": r.cost,
                 "is_synthetic": True,
             }
             for r in rows

@@ -13,6 +13,7 @@ from app.adapters.synthetic import (
     SyntheticMesAdapter,
     SyntheticWorkforceAdapter,
 )
+from app.adapters.opcua import OpcUaHistorianAdapter
 
 __all__ = [
     "ADAPTER_CATALOG",
@@ -26,4 +27,5 @@ __all__ = [
     "SyntheticCmmsAdapter",
     "SyntheticWorkforceAdapter",
     "SyntheticEhsAdapter",
+    "OpcUaHistorianAdapter",
 ]

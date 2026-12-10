@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import logging
+import secrets
 import threading
 import time
 from typing import Any, Iterable
@@ -15,39 +18,47 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.db.session import get_db
-from app.models.system import IdentityPlantEntitlement
+from app.db.session import get_db, set_plant_scope
+from app.models.plant import Plant
+from app.models.system import AppRolePermission, IdentityPlantEntitlement, IntegrationServiceAccount
 
 logger = logging.getLogger("smartplant.auth")
 
 VALID_ROLES = {
-    "Shift Lead",
-    "Maintenance Lead",
-    "Energy Manager",
-    "Workforce Manager",
-    "EHS Officer",
-    "Department Manager",
-    "Plant Head",
-    "System Administrator",
+    "Workforce Coordinator",
+    "Production Line Supervisor",
+    "Plant Manager",
 }
 
 ROLE_LEVELS = {
-    "Shift Lead": 0,
-    "Maintenance Lead": 0,
-    "Energy Manager": 0,
-    "Workforce Manager": 0,
-    "EHS Officer": 0,
-    "Department Manager": 1,
-    "Plant Head": 2,
-    "System Administrator": -1,  # Segregation of duties: config only, cannot approve/execute
+    "Workforce Coordinator": 0,
+    "Production Line Supervisor": 1,
+    "Plant Manager": 2,
 }
 
 DOMAIN_LEAD_ROLE = {
-    "utilities": "Maintenance Lead",
-    "energy": "Energy Manager",
-    "workforce": "Workforce Manager",
-    "ehs": "EHS Officer",
+    "utilities": "Production Line Supervisor",
+    "energy": "Production Line Supervisor",
+    "production": "Production Line Supervisor",
+    "workforce": "Workforce Coordinator",
+    "ehs": "Production Line Supervisor",
 }
+
+LEGACY_ROLE_ALIASES = {
+    "Shift Lead": "Production Line Supervisor",
+    "Maintenance Lead": "Production Line Supervisor",
+    "Energy Manager": "Production Line Supervisor",
+    "EHS Officer": "Production Line Supervisor",
+    "Workforce Manager": "Workforce Coordinator",
+    "Department Manager": "Production Line Supervisor",
+    "Plant Head": "Plant Manager",
+}
+
+
+def canonical_role(role: str | None) -> str | None:
+    if role in VALID_ROLES:
+        return role
+    return LEGACY_ROLE_ALIASES.get(role or "")
 
 _FORBIDDEN_QUERY_TOKEN_KEYS = {"token", "access_token", "id_token", "jwt", "bearer"}
 _SSE_COOKIE_ALLOWED_PATHS = {
@@ -68,6 +79,7 @@ class ActorContext:
     issuer: str | None = None
     allowed_plant_ids: tuple[str, ...] = ()
     token_exp_utc: datetime | None = None
+    service_scope: str | None = None
 
 
 class JWKSCache:
@@ -309,9 +321,9 @@ def _map_token_roles(raw_roles: list[str], settings: Settings) -> list[str]:
     seen: set[str] = set()
     for raw in raw_roles:
         if raw in mapping:
-            mapped = mapping[raw]
-        elif raw in VALID_ROLES:
-            mapped = raw
+            mapped = canonical_role(mapping[raw])
+        elif canonical_role(raw):
+            mapped = canonical_role(raw)
         elif settings.oidc_allow_unmapped_groups:
             continue
         else:
@@ -464,14 +476,10 @@ def resolve_oidc_actor_from_claims(
 
     raw_roles = _extract_role_claims(claims, settings)
     token_valid_roles = _map_token_roles(raw_roles, settings)
-    db_role = db_plant_roles.get(target_plant_id)
+    stored_db_role = db_plant_roles.get(target_plant_id)
+    db_role = canonical_role(stored_db_role)
 
     if db_role is not None:
-        if db_role not in VALID_ROLES:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Stored plant entitlement role '{db_role}' is invalid.",
-            )
         if token_valid_roles and db_role not in token_valid_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -534,13 +542,22 @@ def resolve_actor(
     requested_pid = _resolve_requested_plant_selector(plant_id, x_plant_id)
 
     if settings.demo_auth_enabled:
-        role = (x_demo_role or "Shift Lead").strip()
+        role = (x_demo_role or "Production Line Supervisor").strip()
         if role not in VALID_ROLES:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Unknown role '{role}'. Allowed roles: {sorted(VALID_ROLES)}",
             )
         resolved_plant = requested_pid or "PL-01"
+        selected_plant = db.get(Plant, resolved_plant)
+        if not selected_plant:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Plant '{resolved_plant}' was not found.")
+        if not selected_plant.is_synthetic:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demo authentication is restricted to synthetic development plants.",
+            )
+        set_plant_scope(db, resolved_plant)
         return ActorContext(
             role=role,
             actor_name=(x_demo_actor or role).strip()[:120],
@@ -553,12 +570,95 @@ def resolve_actor(
     # Production / OIDC mode: demo headers are ignored/rejected, never trusted.
     token = _extract_oidc_request_token(request, authorization, settings)
     claims = verify_oidc_jwt(token, settings)
-    return resolve_oidc_actor_from_claims(
+    actor = resolve_oidc_actor_from_claims(
         claims,
         db=db,
         settings=settings,
         requested_plant_id=requested_pid,
     )
+    set_plant_scope(db, actor.plant_id)
+    return actor
+
+
+_SERVICE_SCOPE_ROLE = {
+    "production": "Production Line Supervisor",
+    "utilities": "Production Line Supervisor",
+    "workforce": "Workforce Coordinator",
+    "ehs": "Production Line Supervisor",
+}
+
+
+def resolve_ingestion_actor(
+    request: Request,
+    plant_id: str | None = Query(default=None),
+    x_plant_id: str | None = Header(default=None, alias="X-Plant-Id"),
+    x_demo_role: str | None = Header(default=None, alias="X-Demo-Role"),
+    x_demo_actor: str | None = Header(default=None, alias="X-Demo-Actor"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    service_token: str | None = Header(default=None, alias="X-SmartPlant-Service-Token"),
+    db: Session = Depends(get_db),
+) -> ActorContext:
+    """Authenticate a narrowly-scoped ingestion principal or fall back to normal OIDC/demo."""
+    if not service_token:
+        return resolve_actor(
+            request,
+            plant_id=plant_id,
+            x_plant_id=x_plant_id,
+            x_demo_role=x_demo_role,
+            x_demo_actor=x_demo_actor,
+            authorization=authorization,
+            db=db,
+        )
+
+    _check_no_query_token(request)
+    if authorization or x_demo_role or x_demo_actor:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Use one authentication method per request.")
+    try:
+        prefix, secret = service_token.split(".", 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid service credential.") from exc
+    account = db.scalar(
+        select(IntegrationServiceAccount).where(
+            IntegrationServiceAccount.token_prefix == prefix,
+            IntegrationServiceAccount.is_active.is_(True),
+        )
+    )
+    candidate_hash = hashlib.sha256(service_token.encode("utf-8")).hexdigest()
+    if not account or not hmac.compare_digest(account.token_hash, candidate_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid service credential.",
+            headers={"WWW-Authenticate": "SmartPlant-Service"},
+        )
+    requested_plant = _resolve_requested_plant_selector(plant_id, x_plant_id)
+    if requested_plant and requested_plant != account.plant_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credential is bound to another plant.")
+    plant = db.get(Plant, account.plant_id)
+    if not plant or plant.is_synthetic:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credentials are restricted to live plants.")
+    role = _SERVICE_SCOPE_ROLE.get(account.source_domain)
+    if not role:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credential has an unsupported scope.")
+    set_plant_scope(db, account.plant_id)
+    return ActorContext(
+        role=role,
+        actor_name=f"service:{account.name}"[:120],
+        plant_id=account.plant_id,
+        is_synthetic_role_switch=False,
+        auth_mode="service_account",
+        subject=account.id,
+        allowed_plant_ids=(account.plant_id,),
+        service_scope=account.source_domain,
+    )
+
+
+def resolve_ingestion_plant_id(actor: ActorContext = Depends(resolve_ingestion_actor)) -> str:
+    return actor.plant_id
+
+
+def require_ingestion_scope(actor: ActorContext, scope: str) -> None:
+    if actor.auth_mode == "service_account" and actor.service_scope != scope:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Service credential is not scoped for {scope} intake.")
 
 
 def resolve_plant_id(actor: ActorContext = Depends(resolve_actor)) -> str:
@@ -570,54 +670,75 @@ def assert_can_approve(
     case_level: int,
     required_roles: Iterable[str],
     domains_involved: Iterable[str],
+    *,
+    db: Session | None = None,
+    plant_id: str | None = None,
 ) -> None:
     """Enforce approval authority & segregation of duties."""
-    if actor_role == "System Administrator":
+    actor_role = canonical_role(actor_role) or actor_role
+    req_set = {canonical_role(role) or role for role in required_roles}
+    permission = _get_role_permission(db, plant_id, actor_role)
+    if permission is not None and (
+        not permission.can_approve or permission.approval_level < case_level
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="System Administrator cannot approve operational actions (segregation of duties).",
+            detail=f"Role '{actor_role}' is not authorized to approve level-{case_level} work at this plant.",
         )
-    req_set = set(required_roles)
-    if actor_role == "Plant Head":
-        return
-    if actor_role == "Department Manager" and case_level <= 1:
+    if actor_role == "Plant Manager":
         return
     if actor_role in req_set:
         return
-    # Allow Shift Lead at Level 0
-    if actor_role == "Shift Lead" and case_level == 0:
+    if actor_role == "Production Line Supervisor" and case_level <= 1:
         return
-    # Domain leads can decide Level 0 when their domain is involved
-    domain_role_map = {v: k for k, v in DOMAIN_LEAD_ROLE.items()}
-    if case_level == 0 and actor_role in domain_role_map:
-        if domain_role_map[actor_role] in set(domains_involved):
-            return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail=f"Role '{actor_role}' is not authorized to decide level-{case_level} approvals (requires {sorted(req_set)}).",
     )
 
 
-def assert_can_execute(actor_role: str, action_domain: str | None = None) -> None:
-    """Enforce execution authority (System Admin & Department Manager cannot execute field repairs)."""
-    if actor_role == "System Administrator":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="System Administrator cannot execute operational work actions (segregation of duties).",
-        )
-    if actor_role == "Department Manager":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Department Manager reviews/approves escalations and does not directly execute field actions.",
-        )
+def assert_can_execute(
+    actor_role: str,
+    action_domain: str | None = None,
+    *,
+    db: Session | None = None,
+    plant_id: str | None = None,
+) -> None:
+    """Enforce plant capability plus the canonical persona's separation of duties."""
+    actor_role = canonical_role(actor_role) or actor_role
     if actor_role not in VALID_ROLES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid role.")
-
-
-def assert_can_edit_config(actor_role: str) -> None:
-    """Only Plant Head or System Administrator may update plant rules/thresholds."""
-    if actor_role not in {"Plant Head", "System Administrator"}:
+    permission = _get_role_permission(db, plant_id, actor_role)
+    if permission is not None and not permission.can_execute_actions:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Plant Head or System Administrator may modify plant configuration.",
+            detail=f"Role '{actor_role}' is not authorized to execute operational actions at this plant.",
         )
+
+
+def assert_can_edit_config(
+    actor_role: str,
+    *,
+    db: Session | None = None,
+    plant_id: str | None = None,
+) -> None:
+    """Only the Plant Manager may update plant rules and thresholds."""
+    actor_role = canonical_role(actor_role) or actor_role
+    permission = _get_role_permission(db, plant_id, actor_role)
+    can_edit = permission.can_edit_config if permission is not None else actor_role == "Plant Manager"
+    if not can_edit:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This role is not authorized to modify plant configuration.",
+        )
+
+
+def _get_role_permission(db: Session | None, plant_id: str | None, actor_role: str) -> AppRolePermission | None:
+    if db is None or not plant_id:
+        return None
+    return db.scalar(
+        select(AppRolePermission).where(
+            AppRolePermission.plant_id == plant_id,
+            AppRolePermission.role == actor_role,
+        )
+    )

@@ -11,9 +11,12 @@ from sqlalchemy.orm import Session
 from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc, utcnow
 from app.models import (
+    ApprovalRecord,
     EnergyBaselineMv,
+    EnergyMvWindowEvidence,
     IncidentCase,
     MeterBoundary,
+    Plant,
     ProductionLine,
     SimulationRun,
     TagMapping,
@@ -76,7 +79,7 @@ SCENARIO_CATALOG = [
     {
         "key": "missed_ack_escalation",
         "name": "Missed Owner Acknowledgement & Escalation",
-        "description": "Owner fails to acknowledge within 300s SLA; simulator advances clock and auto-escalates case to Department Manager.",
+        "description": "Owner fails to acknowledge within 300s SLA; simulator advances clock and auto-escalates case to Plant Manager.",
         "steps": [
             "Open AC-01 incident with 300s ack SLA timer",
             "Advance simulated time +360s without ack -> SLA breached & escalated to Level 1",
@@ -112,15 +115,142 @@ SCENARIO_CATALOG = [
 ]
 
 
+def _approve_synthetic_pending_actions(
+    db: Session,
+    *,
+    case_id: str,
+    now_utc: datetime,
+    plant_id: str,
+    comment: str,
+) -> None:
+    """Simulate explicit human decisions for each pending action in a demo replay."""
+    pending = db.scalars(
+        select(ApprovalRecord)
+        .where(ApprovalRecord.case_id == case_id, ApprovalRecord.status == "Pending")
+        .order_by(ApprovalRecord.created_at_utc, ApprovalRecord.id)
+    ).all()
+    for approval in pending:
+        decide_approval(
+            db,
+            case_id=case_id,
+            approval_id=approval.id,
+            decision="approve",
+            comment=comment,
+            actor=ActorContext("Plant Manager", "Synthetic Scenario Approver", plant_id),
+            now_utc=now_utc,
+            plant_id=plant_id,
+        )
+
+
+def _assigned_actions_in_dependency_order(db: Session, case_id: str) -> list[WorkAction]:
+    actions = db.scalars(
+        select(WorkAction)
+        .where(WorkAction.case_id == case_id, WorkAction.status == "Assigned")
+        .order_by(WorkAction.created_at_utc, WorkAction.id)
+    ).all()
+    remaining = {action.id: action for action in actions}
+    completed = set(
+        db.scalars(
+            select(WorkAction.id).where(
+                WorkAction.case_id == case_id,
+                WorkAction.status == "Completed",
+            )
+        ).all()
+    )
+    ordered: list[WorkAction] = []
+    while remaining:
+        ready = [
+            action
+            for action in remaining.values()
+            if set(action.depends_on_action_ids or []).issubset(completed)
+        ]
+        if not ready:
+            raise ValueError("Synthetic replay found a cycle or unavailable prerequisite in the action plan.")
+        for action in ready:
+            ordered.append(action)
+            completed.add(action.id)
+            remaining.pop(action.id)
+    return ordered
+
+
+def _record_synthetic_matched_mv_windows(
+    db: Session,
+    *,
+    case: IncidentCase,
+    mv: EnergyBaselineMv,
+) -> datetime:
+    """Generate clearly synthetic, paired meter/MES evidence for a replay-only M&V window."""
+    action = db.scalar(
+        select(WorkAction)
+        .where(
+            WorkAction.case_id == case.id,
+            WorkAction.domain.in_(["energy", "utilities"]),
+            WorkAction.status == "Completed",
+            WorkAction.started_at_utc.is_not(None),
+            WorkAction.completed_at_utc.is_not(None),
+        )
+        .order_by(WorkAction.completed_at_utc.desc())
+    )
+    if not action or not action.started_at_utc or not action.completed_at_utc:
+        raise ValueError("Synthetic M&V replay requires a completed action with execution timestamps.")
+    baseline_start = ensure_utc(action.started_at_utc) - timedelta(hours=1)
+    baseline_end = ensure_utc(action.started_at_utc) - timedelta(minutes=1)
+    post_start = ensure_utc(action.completed_at_utc) + timedelta(minutes=1)
+    post_end = post_start + timedelta(hours=1)
+    common = {
+        "plant_id": case.plant_id,
+        "case_id": case.id,
+        "mv_id": mv.id,
+        "line_id": mv.line_id,
+        "meter_boundary_id": mv.meter_boundary_id,
+        "meter_quality_flag": "good",
+        "production_units": 1000.0,
+        "production_quality_flag": "good",
+        "product_code": "DEMO-STD-PRODUCT",
+        "shift_code": "DEMO-SHIFT-A",
+        "production_rate_band": "nominal",
+        "is_synthetic": True,
+    }
+    for window_type, start, end, kwh in (
+        ("baseline", baseline_start, baseline_end, 500.0),
+        ("post_action", post_start, post_end, 400.0),
+    ):
+        db.add(
+            EnergyMvWindowEvidence(
+                id=str(uuid.uuid4()),
+                window_type=window_type,
+                window_start_utc=start,
+                window_end_utc=end,
+                meter_kwh=kwh,
+                meter_source_reference=f"synthetic-demo:utilities:{case.case_code}:{window_type}",
+                production_source_reference=f"synthetic-demo:production:{case.case_code}:{window_type}",
+                received_at_utc=end,
+                **common,
+            )
+        )
+    return post_end
+
+
 def _get_sim(db: Session, plant_id: str = "PL-01") -> SimulationRun:
-    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        raise ValueError("Synthetic replay is available only for synthetic development plants.")
+    sim = db.get(SimulationRun, f"SIM-{plant_id}")
+    if sim is None:
+        candidate = db.get(SimulationRun, "SIM-CURRENT")
+        if candidate and candidate.plant_id == plant_id:
+            sim = candidate
     if not sim:
         raise ValueError(f"Simulation state not initialized for plant '{plant_id}'; run seeder.")
     return sim
 
 
 def _plant_compressor_sensor(plant_id: str) -> str:
-    return "S-P2-AC-01-press" if plant_id == "PL-02" else "S-AC-01-press"
+    if plant_id == "PL-02":
+        return "S-P2-AC-01-press"
+    if plant_id == "PL-03":
+        return "S-P3-AC-01-press"
+    return "S-AC-01-press"
 
 
 def _plant_panel_sensor(db: Session, plant_id: str, line_id: str | None = None) -> str:
@@ -139,6 +269,7 @@ def _plant_panel_sensor(db: Session, plant_id: str, line_id: str | None = None) 
                 TagMapping.plant_id == plant_id,
                 TagMapping.asset_id == mb.asset_id,
                 TagMapping.metric_key == "load",
+                TagMapping.connector_id.is_(None),
             )
         )
         if tag:
@@ -147,7 +278,11 @@ def _plant_panel_sensor(db: Session, plant_id: str, line_id: str | None = None) 
 
 
 def _plant_unmetered_asset(plant_id: str) -> str:
-    return "P2-AC-02" if plant_id == "PL-02" else "AC-02"
+    if plant_id == "PL-02":
+        return "P2-AC-02"
+    if plant_id == "PL-03":
+        return "P3-AC-02"
+    return "AC-02"
 
 
 def _push_readings(
@@ -162,6 +297,8 @@ def _push_readings(
     tag = db.get(TagMapping, sensor_id)
     if not tag:
         raise ValueError(f"Unknown sensor '{sensor_id}'")
+    if tag.connector_id is not None:
+        raise ValueError(f"Synthetic replay cannot overwrite live-connected sensor '{sensor_id}'.")
     mb = db.scalar(select(MeterBoundary).where(MeterBoundary.plant_id == tag.plant_id, MeterBoundary.asset_id == tag.asset_id))
     ts = ensure_utc(start_utc)
     for idx, val in enumerate(values):
@@ -203,6 +340,8 @@ def start_replay(
     valid_keys = {s["key"] for s in SCENARIO_CATALOG}
     if scenario_key not in valid_keys:
         raise ValueError(f"Unknown scenario '{scenario_key}'")
+
+    _get_sim(db, plant_id)
 
     reset_runtime_state(db, plant_id=plant_id)
     sim = _get_sim(db, plant_id)
@@ -257,6 +396,7 @@ def resume_replay(db: Session, plant_id: str = "PL-01") -> SimulationRun:
 
 
 def reset_replay(db: Session, plant_id: str = "PL-01") -> SimulationRun:
+    _get_sim(db, plant_id)
     reset_runtime_state(db, plant_id=plant_id)
     sim = _get_sim(db, plant_id)
     live_bus.emit_durable(
@@ -284,6 +424,9 @@ def set_live_stream(db: Session, *, plant_id: str = "PL-01", active: bool) -> Si
 
 
 def tick_live_stream(db: Session, *, plant_id: str = "PL-01") -> dict[str, Any]:
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        return {"ticked": False, "plant_id": plant_id, "reason": "synthetic_replay_disabled_for_live_plant"}
     sim = _get_sim(db, plant_id)
     if not sim.live_stream_active or sim.status == "paused":
         return {"ticked": False, "plant_id": plant_id, "status": sim.status}
@@ -309,8 +452,12 @@ def tick_live_stream(db: Session, *, plant_id: str = "PL-01") -> dict[str, Any]:
         phase = now.timestamp() / 15.0
         comp_val = round(7.2 + 0.08 * math.sin(phase), 3)
         panel_val = round(235.0 + 4.5 * math.cos(phase), 2)
-        _push_readings(db, comp_sensor, [comp_val], now, step_s=1)
-        _push_readings(db, panel_sensor, [panel_val], now, step_s=1)
+        readings: dict[str, float] = {}
+        for sensor, value in ((comp_sensor, comp_val), (panel_sensor, panel_val)):
+            tag = db.get(TagMapping, sensor)
+            if tag and tag.connector_id is None:
+                _push_readings(db, sensor, [value], now, step_s=1)
+                readings[sensor] = value
         escalations = check_and_escalate_slas(
             db,
             now,
@@ -333,14 +480,14 @@ def tick_live_stream(db: Session, *, plant_id: str = "PL-01") -> dict[str, Any]:
             case_id=esc_case_ids[0] if len(esc_case_ids) == 1 else None,
             decision_mode="deterministic",
             model_used=False,
-            summary=f"Live telemetry tick ({comp_sensor}={comp_val}, {panel_sensor}={panel_val}); {len(escalations)} SLA escalation(s).",
+            summary=f"Live telemetry tick ({len(readings)} synthetic tag(s)); {len(escalations)} SLA escalation(s).",
         )
         payload = {
             "ticked": True,
             "mode": "telemetry_jitter",
             "plant_id": plant_id,
             "sim_time_utc": now.isoformat(),
-            "readings": {comp_sensor: comp_val, panel_sensor: panel_val},
+            "readings": readings,
             "escalations": len(escalations),
         }
         live_bus.emit_durable(
@@ -458,24 +605,22 @@ def _step_replay_core(
             )
             step_case_id = case.id if case else None
             if case:
-                acknowledge_case(db, case.id, ActorContext("Maintenance Lead", "Divya Das"), now + timedelta(seconds=15), plant_id=plant_id)
+                acknowledge_case(db, case.id, ActorContext("Production Line Supervisor", "Divya Das"), now + timedelta(seconds=15), plant_id=plant_id)
                 if case.status == "Pending Approval":
-                    decide_approval(
+                    _approve_synthetic_pending_actions(
                         db,
                         case_id=case.id,
-                        decision="approve",
-                        comment="LOTO isolation and technician dispatch approved.",
-                        actor=ActorContext("Shift Lead", "Deepa Shetty"),
+                        comment="Synthetic replay approval: isolation and technician dispatch.",
                         now_utc=now + timedelta(seconds=30),
                         plant_id=plant_id,
                     )
-                for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
+                for act in _assigned_actions_in_dependency_order(db, case.id):
                     record_work_action(
                         db,
                         action_id=act.id,
                         operation="complete",
                         note="Replaced leaking coupling seal on compressor header under LOTO.",
-                        actor=ActorContext("Maintenance Lead", "Divya Das"),
+                        actor=ActorContext("Production Line Supervisor", "Divya Das"),
                         now_utc=now + timedelta(seconds=120),
                         evidence_desc="LOTO tag cleared + coupling pressure test passed",
                         plant_id=plant_id,
@@ -493,7 +638,7 @@ def _step_replay_core(
             now = _push_readings(db, comp_sensor, [7.15] * 6, now, step_s=5)
             for lid in (case.affected_lines or []) if case else []:
                 line = db.get(ProductionLine, lid)
-                if line:
+                if line and line.is_synthetic:
                     line.status = "running"
                     line.output_factor = 1.0
                     line.units_per_hour_actual = line.rated_uph
@@ -513,6 +658,11 @@ def _step_replay_core(
             step_case_id = case.id if case else None
             mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all() if case else []
             target_sensor = _plant_panel_sensor(db, plant_id, line_id=mvs[0].line_id if mvs else None)
+            if case and mvs:
+                now = max(
+                    now,
+                    max(_record_synthetic_matched_mv_windows(db, case=case, mv=mv) for mv in mvs),
+                )
             now = _push_readings(db, target_sensor, [228.0, 226.5, 229.0, 227.5], now, step_s=5)
             mv_statuses = []
             for mv in mvs:
@@ -550,9 +700,9 @@ def _step_replay_core(
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
             step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved for inspection", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
-                for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Repair logged", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
+                _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: inspection", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
+                for act in _assigned_actions_in_dependency_order(db, case.id):
+                    record_work_action(db, action_id=act.id, operation="complete", note="Repair logged", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Case opened & repair logged; preparing stale telemetry check.")
@@ -616,9 +766,9 @@ def _step_replay_core(
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
             step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
-                for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Tightened valve; awaiting check", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
+                _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: repair", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
+                for act in _assigned_actions_in_dependency_order(db, case.id):
+                    record_work_action(db, action_id=act.id, operation="complete", note="Tightened valve; awaiting check", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Repair completed while compressor pressure stays low (5.3 bar).")
@@ -643,9 +793,9 @@ def _step_replay_core(
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
             step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved isolation & repair", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
-                for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Air header restored", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
+                _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: isolation and repair", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
+                for act in _assigned_actions_in_dependency_order(db, case.id):
+                    record_work_action(db, action_id=act.id, operation="complete", note="Air header restored", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Compressor repair logged; lines remain stopped.")
@@ -671,9 +821,9 @@ def _step_replay_core(
             case = db.get(IncidentCase, r1["case_id"]) if r1.get("case_id") else None
             step_case_id = case.id if case else None
             if case:
-                decide_approval(db, case_id=case.id, decision="approve", comment="Approved", actor=ActorContext("Shift Lead", "Deepa Shetty"), now_utc=now + timedelta(seconds=10), plant_id=plant_id)
-                for act in db.scalars(select(WorkAction).where(WorkAction.case_id == case.id, WorkAction.status == "Assigned")).all():
-                    record_work_action(db, action_id=act.id, operation="complete", note="Fixed", actor=ActorContext("Maintenance Lead", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
+                _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
+                for act in _assigned_actions_in_dependency_order(db, case.id):
+                    record_work_action(db, action_id=act.id, operation="complete", note="Fixed", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
                 now = _push_readings(db, comp_sensor, [7.2] * 6, now + timedelta(seconds=45), step_s=5)
                 for lid in (case.affected_lines or []):
                     l = db.get(ProductionLine, lid)
@@ -705,7 +855,7 @@ def _step_replay_core(
                     asset_id=unmetered_asset,
                     measure_type="air_leak_repair",
                     est_kwh=140.0,
-                    est_inr=1106.0,
+                    est_cost=1106.0,
                     now_utc=now,
                     plant_id=plant_id,
                 )

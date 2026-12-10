@@ -147,7 +147,7 @@ def enqueue_event_job(
         max_attempts=max(1, resolved_max),
         available_at_utc=now,
         received_at_utc=now,
-        is_synthetic=True,
+        is_synthetic=bool((plant := db.get(Plant, plant_id)) and plant.is_synthetic and actor.is_synthetic_role_switch),
     )
     db.add(job)
     db.flush()
@@ -295,7 +295,14 @@ def _resolve_linked_ids(
 
 
 def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
-    actor = ActorContext(job.actor_role, job.actor_name, job.plant_id)
+    actor = ActorContext(
+        job.actor_role,
+        job.actor_name,
+        job.plant_id,
+        is_synthetic_role_switch=job.is_synthetic,
+        auth_mode="demo" if job.is_synthetic else "integration",
+        allowed_plant_ids=(job.plant_id,),
+    )
     p = job.request_payload or {}
 
     if job.source_domain == "utilities":
@@ -307,6 +314,7 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
             now_utc=ev_ts,
             actor=actor,
             plant_id=job.plant_id,
+            source_metadata=p.get("source_metadata"),
         )
 
     if job.source_domain == "energy":
@@ -320,6 +328,7 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
             actor=actor,
             now_utc=ev_ts,
             plant_id=job.plant_id,
+            source_metadata=p.get("source_metadata"),
         )
 
     if job.source_domain == "workforce":
@@ -336,6 +345,7 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
                 source_system=p.get("source_system", "api_absence_event"),
                 planned=bool(p.get("planned", False)),
                 category=p.get("category"),
+                source_metadata=p.get("source_metadata"),
             )
         req = WorkforceChangeEventRequest.model_validate(p["payload"])
         default_now = ensure_utc(datetime.fromisoformat(p["default_now_utc"]))
@@ -349,6 +359,8 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
 
     if job.source_domain == "ehs":
         ev_ts = ensure_utc(datetime.fromisoformat(p["event_ts_utc"]))
+        source_metadata = p.get("source_metadata") or {}
+        panel_id = source_metadata.get("panel_id")
         case = open_ehs_human_case(
             db,
             zone_id=p["zone_id"],
@@ -359,6 +371,10 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
             now_utc=ev_ts,
             plant_id=job.plant_id,
             idempotency_key=job.idempotency_key,
+            source_metadata=source_metadata,
+            human_reported=not bool(panel_id),
+            reporter_role="Fire Panel Integration" if panel_id else None,
+            reporter_name=f"Panel {panel_id}" if panel_id else None,
         )
         return {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
 
@@ -739,5 +755,5 @@ def list_ingest_jobs(
             "total": total,
             "total_pages": max(1, math.ceil(total / safe_size)) if total > 0 else 1,
         },
-        "is_synthetic": True,
+        "is_synthetic": plant.is_synthetic,
     }

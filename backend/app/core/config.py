@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     app_env: str = Field(default="development", alias="APP_ENV")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     plant_timezone: str = Field(default="Asia/Kolkata", alias="PLANT_TIMEZONE")
+    opcua_allowed_hosts: str = Field(default="", alias="OPCUA_ALLOWED_HOSTS")
+    enable_external_notifications: bool = Field(default=False, alias="ENABLE_EXTERNAL_NOTIFICATIONS")
+    notification_allowed_hosts: str = Field(default="", alias="NOTIFICATION_ALLOWED_HOSTS")
+    enable_external_cmms: bool = Field(default=False, alias="ENABLE_EXTERNAL_CMMS")
+    cmms_allowed_hosts: str = Field(default="", alias="CMMS_ALLOWED_HOSTS")
 
     # Domo AI Service Layer (optional — deterministic fallback when unset/unavailable)
     domo_instance_url: str = Field(default="", alias="DOMO_INSTANCE_URL")
@@ -171,6 +176,18 @@ class Settings(BaseSettings):
     @property
     def oidc_algorithms_list(self) -> List[str]:
         return [a.strip() for a in self.oidc_algorithms.split(",") if a.strip()]
+
+    @property
+    def opcua_allowed_hosts_list(self) -> list[str]:
+        return [host.strip().lower() for host in self.opcua_allowed_hosts.split(",") if host.strip()]
+
+    @property
+    def notification_allowed_hosts_list(self) -> list[str]:
+        return [host.strip().lower() for host in self.notification_allowed_hosts.split(",") if host.strip()]
+
+    @property
+    def cmms_allowed_hosts_list(self) -> list[str]:
+        return [host.strip().lower() for host in self.cmms_allowed_hosts.split(",") if host.strip()]
 
     @property
     def oidc_role_mapping(self) -> dict[str, str]:

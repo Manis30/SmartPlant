@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,6 +30,64 @@ class Plant(Base):
     )
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlantActionPolicy(Base):
+    __tablename__ = "plant_action_policies"
+    __table_args__ = (
+        Index("uq_plant_action_policy_version", "plant_id", "action_kind", "version", unique=True),
+        Index(
+            "uq_plant_action_policy_current",
+            "plant_id",
+            "action_kind",
+            unique=True,
+            postgresql_where=text("is_current = true"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    action_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    tier: Mapped[int] = mapped_column(Integer, nullable=False)
+    approver_roles: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    undo_window_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    changed_by_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    changed_by_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    change_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlantConnector(Base):
+    """Read-only external source connector configuration and sanitized health state."""
+
+    __tablename__ = "plant_connectors"
+    __table_args__ = (Index("uq_plant_connector_name", "plant_id", "name", unique=True),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    connector_type: Mapped[str] = mapped_column(String(32), nullable=False, default="opcua")
+    endpoint_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    poll_interval_seconds: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    security_policy: Mapped[str] = mapped_column(String(64), default="Basic256Sha256", nullable=False)
+    security_mode: Mapped[str] = mapped_column(String(24), default="SignAndEncrypt", nullable=False)
+    username_env_var: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    password_env_var: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    client_certificate_env_var: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    private_key_env_var: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    server_certificate_env_var: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    next_poll_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    last_attempt_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    health_status: Mapped[str] = mapped_column(String(24), default="disabled", nullable=False)
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_by_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_by_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class Zone(Base):
@@ -63,6 +121,8 @@ class ProductionLine(Base):
     current_kw: Mapped[float] = mapped_column(Float, default=0.0)
     units_per_hour_actual: Mapped[float] = mapped_column(Float, default=0.0)
     status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_updated_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class UtilityAsset(Base):
@@ -74,7 +134,7 @@ class UtilityAsset(Base):
     zone_id: Mapped[str] = mapped_column(ForeignKey("zones.id"), nullable=False)
     asset_type: Mapped[str] = mapped_column(String(48), nullable=False)
     rated_kw: Mapped[float] = mapped_column(Float, default=0.0)
-    owner_role: Mapped[str] = mapped_column(String(64), default="Maintenance Lead")
+    owner_role: Mapped[str] = mapped_column(String(64), default="Production Line Supervisor")
     state: Mapped[str] = mapped_column(String(32), default="normal")  # normal, warning, critical, action, offline
     config_version: Mapped[int] = mapped_column(Integer, default=1)
 
@@ -102,6 +162,7 @@ class TagMapping(Base):
     metric_key: Mapped[str] = mapped_column(String(32), nullable=False)
     source_protocol: Mapped[str] = mapped_column(String(32), default="OPC_UA_SIM")
     source_address: Mapped[str] = mapped_column(String(128), nullable=False)
+    connector_id: Mapped[str | None] = mapped_column(ForeignKey("plant_connectors.id"), nullable=True, index=True)
     unit: Mapped[str] = mapped_column(String(32), nullable=False)
     scale_factor: Mapped[float] = mapped_column(Float, default=1.0)
     nominal_value: Mapped[float] = mapped_column(Float, nullable=False)
@@ -130,7 +191,9 @@ class ProductionOrder(Base):
     due_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     urgency_tier: Mapped[str] = mapped_column(String(32), default="High")  # Critical, High, Standard
     urgency_weight: Mapped[float] = mapped_column(Float, default=1.5)
-    revenue_per_hour_inr: Mapped[float] = mapped_column(Float, default=28000.0)
+    revenue_per_hour: Mapped[float] = mapped_column(Float, default=28000.0)
+    contribution_margin_per_hour: Mapped[float | None] = mapped_column(Float, nullable=True)
+    margin_basis_reference: Mapped[str | None] = mapped_column(String(240), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="In Progress")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 

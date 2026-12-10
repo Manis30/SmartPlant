@@ -22,6 +22,10 @@ from app.services.event_ingest_queue import (
     release_worker_leases,
     upsert_worker_heartbeat,
 )
+from app.services.followthrough import run_followthrough_sweep
+from app.services.notification_delivery import deliver_notification_batch
+from app.services.cmms_delivery import deliver_cmms_work_request_batch
+from app.services.opcua_collector import poll_one_due_opcua_connector
 
 logger = logging.getLogger("smartplant.worker")
 
@@ -72,6 +76,7 @@ def run_worker(*, once: bool = False) -> int:
       waits up to worker_shutdown_grace_seconds for active jobs, releases remaining leases cleanly,
       updates WorkerHeartbeat, and disposes pooled DB connections.
     - Intentionally does NOT run FastAPI HTTP server or the synthetic live-stream ticker.
+    - Claims configured read-only OPC UA connector polls independently from the event queue.
     """
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -139,7 +144,14 @@ def run_worker(*, once: bool = False) -> int:
     in_flight: dict[Future[dict], str] = {}
     last_hb_monotonic = 0.0
     last_prune_monotonic = time.monotonic()
+    last_followthrough_monotonic = 0.0
     last_error_cat: str | None = None
+    opcua_future: Future[bool] | None = None
+    last_opcua_scan_monotonic = 0.0
+    notification_future: Future[int] | None = None
+    last_notification_scan_monotonic = 0.0
+    cmms_future: Future[int] | None = None
+    last_cmms_scan_monotonic = 0.0
 
     try:
         upsert_worker_heartbeat(
@@ -153,7 +165,7 @@ def run_worker(*, once: bool = False) -> int:
         )
         last_hb_monotonic = time.monotonic()
 
-        with ThreadPoolExecutor(max_workers=settings.worker_concurrency, thread_name_prefix="ingest-exec") as executor:
+        with ThreadPoolExecutor(max_workers=settings.worker_concurrency, thread_name_prefix="ingest-exec") as executor, ThreadPoolExecutor(max_workers=1, thread_name_prefix="opcua-read") as opcua_executor, ThreadPoolExecutor(max_workers=1, thread_name_prefix="notification-send") as notification_executor, ThreadPoolExecutor(max_workers=1, thread_name_prefix="cmms-send") as cmms_executor:
             while not stop_event.is_set():
                 done_processed = 0
                 done_failed = 0
@@ -172,6 +184,37 @@ def run_worker(*, once: bool = False) -> int:
 
                 claimed_any = False
                 capacity = settings.worker_concurrency - len(in_flight)
+
+                if opcua_future is not None and opcua_future.done():
+                    try:
+                        opcua_future.result()
+                    except Exception as exc:
+                        last_error_cat = type(exc).__name__
+                        logger.warning("OPC UA collector task failed (error_type=%s)", type(exc).__name__)
+                    opcua_future = None
+                now_mono = time.monotonic()
+                if opcua_future is None and (now_mono - last_opcua_scan_monotonic) >= max(1.0, settings.worker_poll_interval_seconds):
+                    opcua_future = opcua_executor.submit(poll_one_due_opcua_connector)
+                    last_opcua_scan_monotonic = now_mono
+                if notification_future is not None and notification_future.done():
+                    try:
+                        notification_future.result()
+                    except Exception as exc:
+                        logger.warning("Notification delivery worker failed (error_type=%s)", type(exc).__name__)
+                    notification_future = None
+                if notification_future is None and (now_mono - last_notification_scan_monotonic) >= max(1.0, settings.worker_poll_interval_seconds):
+                    notification_future = notification_executor.submit(deliver_notification_batch)
+                    last_notification_scan_monotonic = now_mono
+                if cmms_future is not None and cmms_future.done():
+                    try:
+                        cmms_future.result()
+                    except Exception as exc:
+                        logger.warning("CMMS delivery worker failed (error_type=%s)", type(exc).__name__)
+                    cmms_future = None
+                if cmms_future is None and (now_mono - last_cmms_scan_monotonic) >= max(1.0, settings.worker_poll_interval_seconds):
+                    cmms_future = cmms_executor.submit(deliver_cmms_work_request_batch)
+                    last_cmms_scan_monotonic = now_mono
+
                 for _ in range(max(0, capacity)):
                     if stop_event.is_set():
                         break
@@ -198,6 +241,15 @@ def run_worker(*, once: bool = False) -> int:
                         break
 
                 now_mono = time.monotonic()
+                if (now_mono - last_followthrough_monotonic) >= 15:
+                    try:
+                        swept_plants = run_followthrough_sweep()
+                        if swept_plants:
+                            logger.info("Follow-through sweep completed (plants=%d).", swept_plants)
+                        last_followthrough_monotonic = now_mono
+                    except Exception as exc:
+                        last_error_cat = type(exc).__name__
+                        logger.warning("Follow-through sweep failed (error_type=%s)", type(exc).__name__)
                 if done_processed > 0 or (now_mono - last_hb_monotonic) >= settings.worker_heartbeat_interval_seconds:
                     try:
                         upsert_worker_heartbeat(

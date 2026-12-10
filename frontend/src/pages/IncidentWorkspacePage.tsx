@@ -265,7 +265,7 @@ export default function IncidentWorkspacePage() {
                     </div>
                     <div className="text-right">
                       <Badge variant={o.urgency_tier === "Critical" ? "bad" : "warn"}>{o.urgency_tier}</Badge>
-                      <div className="text-[11px] text-muted-foreground mt-0.5">{sym}{o.revenue_per_hour_inr.toLocaleString()}/h</div>
+                      <div className="text-[11px] text-muted-foreground mt-0.5">{sym}{o.revenue_per_hour.toLocaleString()}/h</div>
                     </div>
                   </div>
                 ))}
@@ -303,7 +303,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "approve", comment || "Approved under LOTO", role, plantId),
+                                () => api.approveCase(detail.id, "approve", comment || "Approved under LOTO", role, plantId, ap.id),
                                 "Restricted action approved"
                               )
                             }
@@ -316,7 +316,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "revise", comment || "Clarify isolation boundary", role, plantId),
+                                () => api.approveCase(detail.id, "revise", comment || "Clarify isolation boundary", role, plantId, ap.id),
                                 "Revision requested"
                               )
                             }
@@ -329,7 +329,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "reject", comment || "Rejected", role, plantId),
+                                () => api.approveCase(detail.id, "reject", comment || "Rejected", role, plantId, ap.id),
                                 "Plan rejected"
                               )
                             }
@@ -341,7 +341,7 @@ export default function IncidentWorkspacePage() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.approveCase(detail.id, "escalate", comment || "Escalate to next level", role, plantId),
+                                () => api.approveCase(detail.id, "escalate", comment || "Escalate to next level", role, plantId, ap.id),
                                 "Escalated approval"
                               )
                             }

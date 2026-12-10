@@ -15,5 +15,45 @@ services:
       timeout: 3s
       retries: 10
 
+  # Opt-in application containers: docker compose --profile app up --build
+  api:
+    profiles: ["app"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${SMARTPLANT_DOCKER_DATABASE_URL:-postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-smartplant_dev}@db:5432/smartplant}
+      PROCESS_ROLE: web
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${SMARTPLANT_DOCKER_DATABASE_URL:-postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-smartplant_dev}@db:5432/smartplant}
+      PROCESS_ROLE: worker
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
 volumes:
   smartplant_postgres:

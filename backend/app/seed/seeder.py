@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.time_utils import utcnow
 from app.models import (
+    ActionCommitment,
     Alarm,
     AgentExecutionRun,
     AgentFinding,
@@ -18,9 +19,9 @@ from app.models import (
     AppUser,
     ApprovalRecord,
     AssetDependency,
-    AuditEvent,
     CaseEvent,
     CaseImpactEntry,
+    CmmsWorkRequestDraft,
     Certification,
     CopilotMessage,
     CopilotSession,
@@ -29,6 +30,7 @@ from app.models import (
     Employee,
     EmployeeSkill,
     EnergyBaselineMv,
+    EnergyMvWindowEvidence,
     EventIngestJob,
     EvidenceRef,
     IncidentCase,
@@ -39,9 +41,13 @@ from app.models import (
     MeterBoundary,
     Notification,
     Plant,
+    PlantActionPolicy,
+    PayrollSettlement,
+    PermitToWorkStatus,
     ProductionLine,
     ProductionOrder,
     RuleThreshold,
+    ScheduledJob,
     SafetyHistorySeed,
     Shift,
     ShiftHandover,
@@ -70,6 +76,44 @@ DEFAULT_RANKING_WEIGHTS = {
     "cost": 0.10,
     "confidence": 0.08,
 }
+
+DEFAULT_ACTION_POLICIES = [
+    ("notify_owner", 0, [], 0),
+    ("open_or_correlate_case", 0, [], 0),
+    ("record_evidence", 0, [], 0),
+    ("create_pending_mv_record", 0, [], 0),
+    ("schedule_recheck", 0, [], 0),
+    ("tag_data_quality", 0, [], 0),
+    ("reassign_followup", 1, [], 300),
+    ("equipment_isolation", 3, ["Plant Manager", "Production Line Supervisor"], 0),
+    ("overtime", 3, ["Plant Manager", "Workforce Coordinator"], 0),
+    ("reassignment", 2, ["Production Line Supervisor", "Workforce Coordinator"], 0),
+    ("schedule_change", 3, ["Plant Manager", "Production Line Supervisor"], 0),
+    ("vendor_dispatch", 3, ["Plant Manager", "Workforce Coordinator"], 0),
+    ("repair_downtime", 3, ["Plant Manager", "Production Line Supervisor"], 0),
+    ("repair_execution", 3, ["Plant Manager", "Production Line Supervisor"], 0),
+    ("ehs_clearance", 4, ["Production Line Supervisor"], 0),
+    ("ehs_hazard_clearance", 4, ["Production Line Supervisor"], 0),
+    ("plc_write", 4, [], 0),
+    ("scada_control", 4, [], 0),
+    ("interlock_override", 4, [], 0),
+]
+
+
+def _seed_action_policies(db: Session, plant_id: str) -> None:
+    existing = set(db.scalars(select(PlantActionPolicy.action_kind).where(
+        PlantActionPolicy.plant_id == plant_id,
+        PlantActionPolicy.is_current.is_(True),
+    )).all())
+    for action_kind, tier, approver_roles, undo_window in DEFAULT_ACTION_POLICIES:
+        if action_kind in existing:
+            continue
+        db.add(PlantActionPolicy(
+            id=str(uuid.uuid4()), plant_id=plant_id, action_kind=action_kind,
+            tier=tier, approver_roles=approver_roles, undo_window_seconds=undo_window,
+            version=1, is_current=True, changed_by_role="System", changed_by_name="Synthetic plant seed",
+            change_reason="Initial synthetic development policy using canonical personas.",
+        ))
 
 SIM_BASE_UTC = datetime(2026, 12, 9, 4, 15, 0, tzinfo=timezone.utc)  # 09:45 IST
 
@@ -108,14 +152,9 @@ def _as_bool(v: Any) -> bool:
 
 def _seed_role_permissions(db: Session, plant_id: str) -> None:
     role_perms = [
-        ("Shift Lead", "Supervisor", 0, True, True, False, ["operations", "incident", "actions", "recovery", "energy", "workforce", "ehs", "handover"]),
-        ("Maintenance Lead", "Supervisor", 0, True, True, False, ["operations", "incident", "actions", "recovery", "handover"]),
-        ("Energy Manager", "Supervisor", 0, True, True, False, ["operations", "incident", "energy", "recovery", "handover"]),
-        ("Workforce Manager", "Supervisor", 0, True, True, False, ["operations", "incident", "workforce", "actions", "handover"]),
-        ("EHS Officer", "Supervisor", 0, True, True, False, ["operations", "incident", "ehs", "actions", "handover"]),
-        ("Department Manager", "HR", 1, True, False, False, ["operations", "incident", "workforce", "actions", "handover"]),
-        ("Plant Head", "Admin", 2, True, True, True, ["operations", "incident", "actions", "recovery", "energy", "workforce", "ehs", "handover"]),
-        ("System Administrator", "Admin", -1, False, False, True, ["operations", "incident", "handover"]),
+        ("Workforce Coordinator", "Workforce", 0, True, True, False, ["operations", "incident", "workforce", "actions", "handover"]),
+        ("Production Line Supervisor", "Supervisor", 1, True, True, False, ["operations", "incident", "actions", "recovery", "energy", "workforce", "ehs", "handover"]),
+        ("Plant Manager", "Manager", 2, True, True, True, ["operations", "incident", "actions", "recovery", "energy", "workforce", "ehs", "handover", "admin"]),
     ]
     for r, grp, lvl, cappr, cexec, ccfg, scr in role_perms:
         db.add(
@@ -137,7 +176,7 @@ def _seed_second_plant(db: Session) -> None:
     if db.get(Plant, "PL-02"):
         # Ensure newer synthetic PL-02 records exist when upgrading an already-seeded DB
         if not db.get(UtilityAsset, "P2-AC-02"):
-            db.add(UtilityAsset(id="P2-AC-02", plant_id="PL-02", name="Standby Air Header P2-AC-02 (Unmetered)", zone_id="P2-Z03", asset_type="compressor", owner_role="Maintenance Lead", state="normal"))
+            db.add(UtilityAsset(id="P2-AC-02", plant_id="PL-02", name="Standby Air Header P2-AC-02 (Unmetered)", zone_id="P2-Z03", asset_type="compressor", owner_role="Production Line Supervisor", state="normal"))
             db.flush()
         if not db.get(MeterBoundary, "MTR-P2-AC-02"):
             db.add(MeterBoundary(id="MTR-P2-AC-02", plant_id="PL-02", meter_code="EM-P2-AC-02", asset_id="P2-AC-02", boundary_type="asset_submeter", supports_idle_calc=False, supports_mv=False, notes="Unmetered branch estimate only — does not support verified M&V"))
@@ -222,10 +261,10 @@ def _seed_second_plant(db: Session) -> None:
     db.flush()
 
     assets = [
-        UtilityAsset(id="P2-AC-01", plant_id="PL-02", name="Centrifugal Compressor P2-AC-01", zone_id="P2-Z03", asset_type="compressor", owner_role="Maintenance Lead", state="normal"),
-        UtilityAsset(id="P2-AC-02", plant_id="PL-02", name="Standby Air Header P2-AC-02 (Unmetered)", zone_id="P2-Z03", asset_type="compressor", owner_role="Maintenance Lead", state="normal"),
-        UtilityAsset(id="P2-LP1-PNL", plant_id="PL-02", name="Press Line 1 Feeder Panel", zone_id="P2-Z01", asset_type="panel", owner_role="Maintenance Lead", state="normal"),
-        UtilityAsset(id="P2-LP2-PNL", plant_id="PL-02", name="Weld Line 2 Feeder Panel", zone_id="P2-Z02", asset_type="panel", owner_role="Maintenance Lead", state="normal"),
+        UtilityAsset(id="P2-AC-01", plant_id="PL-02", name="Centrifugal Compressor P2-AC-01", zone_id="P2-Z03", asset_type="compressor", owner_role="Production Line Supervisor", state="normal"),
+        UtilityAsset(id="P2-AC-02", plant_id="PL-02", name="Standby Air Header P2-AC-02 (Unmetered)", zone_id="P2-Z03", asset_type="compressor", owner_role="Production Line Supervisor", state="normal"),
+        UtilityAsset(id="P2-LP1-PNL", plant_id="PL-02", name="Press Line 1 Feeder Panel", zone_id="P2-Z01", asset_type="panel", owner_role="Production Line Supervisor", state="normal"),
+        UtilityAsset(id="P2-LP2-PNL", plant_id="PL-02", name="Weld Line 2 Feeder Panel", zone_id="P2-Z02", asset_type="panel", owner_role="Production Line Supervisor", state="normal"),
     ]
     db.add_all(assets)
     db.flush()
@@ -244,8 +283,8 @@ def _seed_second_plant(db: Session) -> None:
     ])
 
     db.add_all([
-        ProductionOrder(id="P2-ORD-101", plant_id="PL-02", line_id="P2-LN-1", order_code="US-OEM-901", customer_name="Midwest Auto OEM (Synthetic)", product_name="Front Fender Panel Set", target_qty=500, completed_qty=210, due_utc=SIM_BASE_UTC + timedelta(hours=5), urgency_tier="Critical", urgency_weight=1.8, revenue_per_hour_inr=1850.0, status="In Progress"),
-        ProductionOrder(id="P2-ORD-102", plant_id="PL-02", line_id="P2-LN-2", order_code="US-OEM-902", customer_name="Heartland EV Frames (Synthetic)", product_name="Subframe Weldment", target_qty=300, completed_qty=130, due_utc=SIM_BASE_UTC + timedelta(hours=8), urgency_tier="High", urgency_weight=1.4, revenue_per_hour_inr=1400.0, status="In Progress"),
+        ProductionOrder(id="P2-ORD-101", plant_id="PL-02", line_id="P2-LN-1", order_code="US-OEM-901", customer_name="Midwest Auto OEM (Synthetic)", product_name="Front Fender Panel Set", target_qty=500, completed_qty=210, due_utc=SIM_BASE_UTC + timedelta(hours=5), urgency_tier="Critical", urgency_weight=1.8, revenue_per_hour=1850.0, contribution_margin_per_hour=555.0, margin_basis_reference="Synthetic demo assumption; not a customer financial basis", status="In Progress"),
+        ProductionOrder(id="P2-ORD-102", plant_id="PL-02", line_id="P2-LN-2", order_code="US-OEM-902", customer_name="Heartland EV Frames (Synthetic)", product_name="Subframe Weldment", target_qty=300, completed_qty=130, due_utc=SIM_BASE_UTC + timedelta(hours=8), urgency_tier="High", urgency_weight=1.4, revenue_per_hour=1400.0, contribution_margin_per_hour=420.0, margin_basis_reference="Synthetic demo assumption; not a customer financial basis", status="In Progress"),
     ])
 
     db.add_all([
@@ -255,14 +294,14 @@ def _seed_second_plant(db: Session) -> None:
     ])
 
     db.add_all([
-        TariffSchedule(id="P2-T-OFF", plant_id="PL-02", name="Off-peak", from_hour=22, to_hour=6, rate_inr_kwh=0.08),
-        TariffSchedule(id="P2-T-STD", plant_id="PL-02", name="Normal", from_hour=6, to_hour=17, rate_inr_kwh=0.12),
-        TariffSchedule(id="P2-T-PK", plant_id="PL-02", name="Peak", from_hour=17, to_hour=22, rate_inr_kwh=0.19),
+        TariffSchedule(id="P2-T-OFF", plant_id="PL-02", name="Off-peak", from_hour=22, to_hour=6, rate_per_kwh=0.08),
+        TariffSchedule(id="P2-T-STD", plant_id="PL-02", name="Normal", from_hour=6, to_hour=17, rate_per_kwh=0.12),
+        TariffSchedule(id="P2-T-PK", plant_id="PL-02", name="Peak", from_hour=17, to_hour=22, rate_per_kwh=0.19),
     ])
 
     db.add_all([
-        LineBaselineSec(plant_id="PL-02", line_id="P2-LN-1", baseline_sec=3.75, target_sec=3.70, history_30d=[]),
-        LineBaselineSec(plant_id="PL-02", line_id="P2-LN-2", baseline_sec=3.95, target_sec=3.90, history_30d=[]),
+        LineBaselineSec(plant_id="PL-02", line_id="P2-LN-1", baseline_sec=3.75, target_sec=3.70, history_30d=[], agreement_status="synthetic_demo", baseline_source="synthetic_seed"),
+        LineBaselineSec(plant_id="PL-02", line_id="P2-LN-2", baseline_sec=3.95, target_sec=3.90, history_30d=[], agreement_status="synthetic_demo", baseline_source="synthetic_seed"),
     ])
 
     thresholds = [
@@ -296,7 +335,7 @@ def _seed_second_plant(db: Session) -> None:
 
     db.add_all([
         Employee(id="P2-E001", plant_id="PL-02", name="Jordan Miller", role="Compressor Technician", department="Utilities", shift_id="P2-SH-A", ot_week_hours=4.0, hours_since_last_shift=13.0),
-        Employee(id="P2-E002", plant_id="PL-02", name="Elena Alvarez", role="Maintenance Lead", department="Maintenance", shift_id="P2-SH-A", ot_week_hours=6.0, hours_since_last_shift=14.0),
+        Employee(id="P2-E002", plant_id="PL-02", name="Elena Alvarez", role="Production Line Supervisor", department="Maintenance", shift_id="P2-SH-A", ot_week_hours=6.0, hours_since_last_shift=14.0),
         Employee(id="P2-E003", plant_id="PL-02", name="Chris Taylor", role="Press Operator", department="Production", line_id="P2-LN-1", shift_id="P2-SH-A", ot_week_hours=2.0, hours_since_last_shift=12.0),
         Employee(id="P2-E004", plant_id="PL-02", name="Taylor Morgan", role="Press Operator", department="Production", line_id="P2-LN-2", shift_id="P2-SH-A", ot_week_hours=6.0, hours_since_last_shift=14.0, weekly_off=True),
         Employee(id="P2-E005", plant_id="PL-02", name="Samira Patel", role="Utility Operator", department="Utilities", shift_id="P2-SH-A", ot_week_hours=15.0, hours_since_last_shift=8.0),
@@ -319,14 +358,9 @@ def _seed_second_plant(db: Session) -> None:
     ])
 
     db.add_all([
-        AppUser(id="P2-U-SL", plant_id="PL-02", role="Shift Lead", name="Jordan Miller"),
-        AppUser(id="P2-U-ML", plant_id="PL-02", role="Maintenance Lead", name="Elena Alvarez"),
-        AppUser(id="P2-U-EM", plant_id="PL-02", role="Energy Manager", name="Marcus Vance"),
-        AppUser(id="P2-U-WM", plant_id="PL-02", role="Workforce Manager", name="Hannah Brooks"),
-        AppUser(id="P2-U-EHS", plant_id="PL-02", role="EHS Officer", name="Devon Reed"),
-        AppUser(id="P2-U-DM", plant_id="PL-02", role="Department Manager", name="Patricia Cole"),
-        AppUser(id="P2-U-PH", plant_id="PL-02", role="Plant Head", name="Robert Chen"),
-        AppUser(id="P2-U-SA", plant_id="PL-02", role="System Administrator", name="P2 Admin"),
+        AppUser(id="P2-U-SUP", plant_id="PL-02", role="Production Line Supervisor", name="Jordan Miller"),
+        AppUser(id="P2-U-WC", plant_id="PL-02", role="Workforce Coordinator", name="Hannah Brooks"),
+        AppUser(id="P2-U-PM", plant_id="PL-02", role="Plant Manager", name="Robert Chen"),
     ])
     _seed_role_permissions(db, "PL-02")
     _seed_baseline_readings(db, "PL-02", SIM_BASE_UTC)
@@ -345,6 +379,128 @@ def _seed_second_plant(db: Session) -> None:
     )
     db.flush()
     _seed_vendors_absences_attrition(db, "PL-02")
+
+
+def _seed_europe_plant(db: Session) -> None:
+    """Seed a synthetic EUR / Europe-Berlin plant profile for localization and multi-domain demos."""
+    if db.get(Plant, "PL-03"):
+        return
+
+    plant = Plant(
+        id="PL-03",
+        name="Rheinwerk Precision Components — Plant 03 (Synthetic)",
+        short_name="Plant 03",
+        manufacturing_type="Precision Components and Assembly (Synthetic Demo)",
+        timezone="Europe/Berlin",
+        currency_code="EUR",
+        currency_symbol="€",
+        unit_system="metric",
+        overtime_hourly_rate=35.0,
+        config_version=1,
+        priority_weights=DEFAULT_RANKING_WEIGHTS,
+        is_synthetic=True,
+    )
+    db.add(plant)
+    db.flush()
+
+    db.add_all([
+        Zone(id="P3-Z01", plant_id="PL-03", name="Precision Assembly Line", kind="line", gx=0, gy=0, line_id="P3-LN-1"),
+        Zone(id="P3-Z02", plant_id="PL-03", name="Compressed Air Plant Room", kind="utility", gx=1, gy=0),
+        Zone(id="P3-Z03", plant_id="PL-03", name="Electrical Distribution", kind="utility", gx=2, gy=0),
+        Zone(id="P3-Z04", plant_id="PL-03", name="EHS Controlled Work Area", kind="safety", gx=3, gy=0),
+    ])
+    db.flush()
+
+    db.add(ProductionLine(
+        id="P3-LN-1", plant_id="PL-03", short_code="A1", name="Precision Assembly Line A",
+        zone_id="P3-Z01", required_crew=5, rated_uph=72.0, base_kw=185.0,
+        standby_frac=0.24, uses_compressed_air=True, unit_name="assemblies",
+        status="running", output_factor=1.0, current_kw=136.9, units_per_hour_actual=72.0,
+    ))
+    db.flush()
+
+    db.add_all([
+        UtilityAsset(id="P3-AC-01", plant_id="PL-03", name="Plant Compressor P3-AC-01", zone_id="P3-Z02", asset_type="compressor", owner_role="Production Line Supervisor", state="normal"),
+        UtilityAsset(id="P3-AC-02", plant_id="PL-03", name="Auxiliary Air Branch P3-AC-02 (Unmetered)", zone_id="P3-Z02", asset_type="compressor", owner_role="Production Line Supervisor", state="normal"),
+        UtilityAsset(id="P3-LN1-PNL", plant_id="PL-03", name="Assembly Line A Feeder Panel", zone_id="P3-Z03", asset_type="panel", owner_role="Production Line Supervisor", state="normal"),
+    ])
+    db.flush()
+
+    db.add(AssetDependency(
+        plant_id="PL-03", upstream_asset_id="P3-AC-01", downstream_line_id="P3-LN-1",
+        dependency_type="compressed_air_supply", criticality="critical",
+    ))
+    db.add_all([
+        TagMapping(id="S-P3-AC-01-press", plant_id="PL-03", asset_id="P3-AC-01", zone_id="P3-Z02", metric_key="press", source_protocol="OPC_UA_SIM", source_address="ns=3;s=P3.AC01.press", unit="bar", nominal_value=7.2, noise_sigma=0.04, lo_limit=6.0, hi_limit=8.6, warn_lo=6.4, warn_hi=8.2, hysteresis=0.15, rule_code="R1", stale_after_s=15),
+        TagMapping(id="S-P3-AC-01-load", plant_id="PL-03", asset_id="P3-AC-01", zone_id="P3-Z02", metric_key="load", source_protocol="OPC_UA_SIM", source_address="ns=3;s=P3.AC01.load", unit="kW", nominal_value=92.0, noise_sigma=2.0, stale_after_s=15),
+        TagMapping(id="S-P3-LN1-PNL-load", plant_id="PL-03", asset_id="P3-LN1-PNL", zone_id="P3-Z01", metric_key="load", source_protocol="MODBUS_SIM", source_address="40101", unit="kW", nominal_value=136.0, noise_sigma=3.0, stale_after_s=15),
+        TagMapping(id="S-P3-LN1-PNL-pf", plant_id="PL-03", asset_id="P3-LN1-PNL", zone_id="P3-Z01", metric_key="pf", source_protocol="MODBUS_SIM", source_address="40105", unit="pf", nominal_value=0.96, noise_sigma=0.005, stale_after_s=15),
+    ])
+    db.add_all([
+        ProductionOrder(id="P3-ORD-301", plant_id="PL-03", line_id="P3-LN-1", order_code="EU-OEM-301", customer_name="Rhein Mobility Systems (Synthetic)", product_name="Actuator Housing Assembly", target_qty=420, completed_qty=188, due_utc=SIM_BASE_UTC + timedelta(hours=6), urgency_tier="High", urgency_weight=1.5, revenue_per_hour=1450.0, contribution_margin_per_hour=435.0, margin_basis_reference="Synthetic demo assumption; not a customer financial basis", status="In Progress"),
+        MeterBoundary(id="MTR-P3-LN1", plant_id="PL-03", meter_code="EM-P3-LN1", asset_id="P3-LN1-PNL", line_id="P3-LN-1", boundary_type="line_feeder", supports_idle_calc=True, supports_mv=True, notes="Assembly Line A feeder meter (synthetic)"),
+        MeterBoundary(id="MTR-P3-AC01", plant_id="PL-03", meter_code="EM-P3-AC01", asset_id="P3-AC-01", boundary_type="asset_submeter", supports_idle_calc=True, supports_mv=True, notes="Compressor submeter (synthetic)"),
+        MeterBoundary(id="MTR-P3-AC02", plant_id="PL-03", meter_code="EM-P3-AC02", asset_id="P3-AC-02", boundary_type="asset_submeter", supports_idle_calc=False, supports_mv=False, notes="Unmetered branch estimate only"),
+        TariffSchedule(id="P3-T-OFF", plant_id="PL-03", name="Off-peak", from_hour=22, to_hour=6, rate_per_kwh=0.08),
+        TariffSchedule(id="P3-T-STD", plant_id="PL-03", name="Standard", from_hour=6, to_hour=17, rate_per_kwh=0.12),
+        TariffSchedule(id="P3-T-PK", plant_id="PL-03", name="Peak", from_hour=17, to_hour=22, rate_per_kwh=0.19),
+        LineBaselineSec(plant_id="PL-03", line_id="P3-LN-1", baseline_sec=5.0, target_sec=4.9, history_30d=[], agreement_status="synthetic_demo", baseline_source="synthetic_seed"),
+    ])
+
+    threshold_specs = [
+        ("correlation_window", "rule", 1800.0, "s"), ("dedupe_window", "rule", 300.0, "s"),
+        ("alarm_persistence", "rule", 3.0, "s"), ("max_plan_revisions", "rule", 2.0, "count"),
+        ("max_verification_retries", "rule", 2.0, "count"), ("max_overtime_per_week", "workforce", 16.0, "h"),
+        ("overtime_shift_length", "workforce", 8.0, "h"), ("workforce_rest_hours", "workforce", 11.0, "h"),
+        ("min_line_coverage_pct", "workforce", 100.0, "%"), ("vendor_buffer_min_slots", "workforce", 2.0, "slots"),
+        ("workforce_max_future_skew_s", "workforce", 300.0, "s"), ("power_factor_limit", "energy", 0.92, "ratio"),
+        ("sec_drift_alert", "energy", 3.0, "%"), ("sla_ownership_ack", "sla", 300.0, "s"),
+        ("sla_supervisor_approval", "sla", 600.0, "s"), ("sla_manager_approval", "sla", 1800.0, "s"),
+        ("sla_execution", "sla", 3600.0, "s"), ("utilities_stable_period", "sla", 20.0, "s"),
+        ("critical_air_pressure", "rule", 5.2, "bar"), ("min_mv_samples", "energy", 3.0, "count"),
+    ]
+    db.add_all([
+        RuleThreshold(plant_id="PL-03", key=key, category=category, value_num=value, unit=unit, description=key.replace("_", " "))
+        for key, category, value, unit in threshold_specs
+    ])
+    db.add_all([
+        Shift(id="P3-SH-A", plant_id="PL-03", name="Early Shift", start_hour=6, end_hour=14, label="06:00-14:00"),
+        Shift(id="P3-SH-B", plant_id="PL-03", name="Late Shift", start_hour=14, end_hour=22, label="14:00-22:00"),
+        Shift(id="P3-SH-C", plant_id="PL-03", name="Night Shift", start_hour=22, end_hour=6, label="22:00-06:00"),
+        Vendor(id="PL03-VND-01", plant_id="PL-03", vendor_code="VND-PL03-01", name="Rheinwerk Technical Services (Synthetic)", specialty="Compressed Air and Electrical Maintenance", contract_headcount_cap=6, hourly_rate=46.0, sla_response_hours=2.0, active=True, is_synthetic=True),
+    ])
+    db.flush()
+
+    db.add_all([
+        Employee(id="P3-E001", plant_id="PL-03", name="Marta Fischer", role="Compressor Technician", department="Utilities", shift_id="P3-SH-A", ot_week_hours=3.0, hours_since_last_shift=13.0, employment_type="direct", is_synthetic=True),
+        Employee(id="P3-E002", plant_id="PL-03", name="Jonas Weber", role="Assembly Operator", department="Production", line_id="P3-LN-1", shift_id="P3-SH-A", ot_week_hours=2.0, hours_since_last_shift=12.0, employment_type="direct", is_synthetic=True),
+        Employee(id="P3-E003", plant_id="PL-03", name="Leonie Bauer", role="Maintenance Technician", department="Maintenance", shift_id="P3-SH-A", ot_week_hours=4.0, hours_since_last_shift=14.0, employment_type="contractor", vendor_id="PL03-VND-01", is_synthetic=True),
+        Employee(id="P3-E004", plant_id="PL-03", name="Noah Klein", role="Assembly Operator", department="Production", line_id="P3-LN-1", shift_id="P3-SH-B", ot_week_hours=1.0, hours_since_last_shift=12.0, employment_type="direct", is_synthetic=True),
+    ])
+    db.flush()
+    db.add_all([
+        EmployeeSkill(employee_id="P3-E001", skill_name="Compressor Maintenance", level=4),
+        EmployeeSkill(employee_id="P3-E001", skill_name="LOTO", level=3),
+        EmployeeSkill(employee_id="P3-E002", skill_name="Assembly Operation", level=4),
+        EmployeeSkill(employee_id="P3-E003", skill_name="Electrical Diagnostics", level=4),
+        EmployeeSkill(employee_id="P3-E003", skill_name="LOTO", level=4),
+        EmployeeSkill(employee_id="P3-E004", skill_name="Assembly Operation", level=3),
+        Certification(employee_id="P3-E001", cert_name="LOTO Authorised", skill_name="LOTO", expires_on="2027-12-31", expired=False),
+        Certification(employee_id="P3-E003", cert_name="Electrical Safety and LOTO", skill_name="LOTO", expires_on="2027-11-30", expired=False),
+    ])
+    db.add_all([
+        AppUser(id="P3-U-SUP", plant_id="PL-03", role="Production Line Supervisor", name="Jonas Weber"),
+        AppUser(id="P3-U-WC", plant_id="PL-03", role="Workforce Coordinator", name="Lukas Hoffmann"),
+        AppUser(id="P3-U-PM", plant_id="PL-03", role="Plant Manager", name="Eva Schmidt"),
+    ])
+    _seed_role_permissions(db, "PL-03")
+    _seed_baseline_readings(db, "PL-03", SIM_BASE_UTC)
+    db.add(SimulationRun(
+        id="SIM-PL-03", plant_id="PL-03", scenario_key="normal_operation", status="idle",
+        sim_time_utc=SIM_BASE_UTC, step_index=0, live_stream_active=False, tick_interval_s=2.0,
+        log_entries=[{"ts_utc": SIM_BASE_UTC.isoformat(), "message": "Synthetic Plant 03 baseline initialized (EUR, Europe/Berlin)."}],
+    ))
+    db.flush()
 
 
 def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
@@ -632,8 +788,11 @@ def seed_plant_data(db: Session) -> dict[str, int]:
     """Idempotently seed Plant 01 (and Plant 02 multi-manufacturer profile) synthetic master data."""
     if db.scalar(select(Plant.id).where(Plant.id == "PL-01")):
         # Ensure SIM-PL-01 and PL-02 exist if upgrading from 0001
-        if not db.get(SimulationRun, "SIM-PL-01"):
+        plant_01 = db.get(Plant, "PL-01")
+        if plant_01 and plant_01.is_synthetic and not db.get(SimulationRun, "SIM-PL-01"):
             old_sim = db.get(SimulationRun, "SIM-CURRENT")
+            if old_sim and old_sim.plant_id != "PL-01":
+                old_sim = None
             db.add(
                 SimulationRun(
                     id="SIM-PL-01",
@@ -646,7 +805,11 @@ def seed_plant_data(db: Session) -> dict[str, int]:
                 )
             )
         _seed_vendors_absences_attrition(db, "PL-01")
+        _seed_action_policies(db, "PL-01")
         _seed_second_plant(db)
+        _seed_europe_plant(db)
+        _seed_action_policies(db, "PL-02")
+        _seed_action_policies(db, "PL-03")
         db.commit()
         return {"already_seeded": 1}
 
@@ -724,7 +887,7 @@ def seed_plant_data(db: Session) -> dict[str, int]:
                 zone_id=a["zone"],
                 asset_type=a["type"],
                 rated_kw=_as_float(a.get("ratedKw"), 0.0) or 0.0,
-                owner_role="Maintenance Lead",
+                owner_role="Production Line Supervisor",
                 state="normal",
                 config_version=1,
             )
@@ -796,7 +959,9 @@ def seed_plant_data(db: Session) -> dict[str, int]:
             due_utc=SIM_BASE_UTC + timedelta(hours=6),
             urgency_tier="Critical",
             urgency_weight=1.8,
-            revenue_per_hour_inr=42000.0,
+            revenue_per_hour=42000.0,
+            contribution_margin_per_hour=12600.0,
+            margin_basis_reference="Synthetic demo assumption; not a customer financial basis",
             status="In Progress",
         ),
         ProductionOrder(
@@ -811,7 +976,9 @@ def seed_plant_data(db: Session) -> dict[str, int]:
             due_utc=SIM_BASE_UTC + timedelta(hours=8),
             urgency_tier="High",
             urgency_weight=1.4,
-            revenue_per_hour_inr=31000.0,
+            revenue_per_hour=31000.0,
+            contribution_margin_per_hour=9300.0,
+            margin_basis_reference="Synthetic demo assumption; not a customer financial basis",
             status="In Progress",
         ),
         ProductionOrder(
@@ -826,7 +993,9 @@ def seed_plant_data(db: Session) -> dict[str, int]:
             due_utc=SIM_BASE_UTC + timedelta(hours=12),
             urgency_tier="Standard",
             urgency_weight=1.1,
-            revenue_per_hour_inr=22000.0,
+            revenue_per_hour=22000.0,
+            contribution_margin_per_hour=6600.0,
+            margin_basis_reference="Synthetic demo assumption; not a customer financial basis",
             status="In Progress",
         ),
         ProductionOrder(
@@ -841,7 +1010,9 @@ def seed_plant_data(db: Session) -> dict[str, int]:
             due_utc=SIM_BASE_UTC + timedelta(hours=10),
             urgency_tier="Standard",
             urgency_weight=1.0,
-            revenue_per_hour_inr=12000.0,
+            revenue_per_hour=12000.0,
+            contribution_margin_per_hour=3600.0,
+            margin_basis_reference="Synthetic demo assumption; not a customer financial basis",
             status="In Progress",
         ),
     ]
@@ -882,7 +1053,7 @@ def seed_plant_data(db: Session) -> dict[str, int]:
         db.add(RuleThreshold(plant_id=plant.id, key=k, category=cat, value_num=vn, value_text=vt, unit=u, description=desc))
 
     for t in _parse_sheet(raw["Tariffs"]):
-        db.add(TariffSchedule(id=t["id"], plant_id=plant.id, name=t["name"], from_hour=_as_int(t["from"]), to_hour=_as_int(t["to"]), rate_inr_kwh=float(t["rate"])))
+        db.add(TariffSchedule(id=t["id"], plant_id=plant.id, name=t["name"], from_hour=_as_int(t["from"]), to_hour=_as_int(t["to"]), rate_per_kwh=float(t["rate"])))
 
     hist_by_line: dict[str, list[dict[str, Any]]] = {}
     for h in _parse_sheet(raw["Line_History_30d"]):
@@ -894,15 +1065,15 @@ def seed_plant_data(db: Session) -> dict[str, int]:
                 "kwh": float(h["kwh"]),
                 "down_min": _as_int(h["downMin"]),
                 "run_h": float(h["runH"]),
-                "cost_inr": float(h["cost"]),
+                "cost": float(h["cost"]),
                 "sec": float(h["sec"]),
             }
         )
     for b in _parse_sheet(raw["Baseline_SEC"]):
-        db.add(LineBaselineSec(plant_id=plant.id, line_id=b["line"], baseline_sec=float(b["baseline_sec"]), target_sec=float(b["target_sec"]), history_30d=hist_by_line.get(b["line"], [])))
+        db.add(LineBaselineSec(plant_id=plant.id, line_id=b["line"], baseline_sec=float(b["baseline_sec"]), target_sec=float(b["target_sec"]), history_30d=hist_by_line.get(b["line"], []), agreement_status="synthetic_demo", baseline_source="synthetic_seed"))
 
     for m in _parse_sheet(raw["Maintenance_History"]):
-        db.add(MaintenanceHistorySeed(id=m["id"], plant_id=plant.id, asset_id=m["asset"], days_ago=_as_int(m["daysAgo"]), fault_type=m["type"], downtime_min=_as_int(m["downMin"]), cost_inr=float(m["cost"]), status=m.get("status") or "Closed"))
+        db.add(MaintenanceHistorySeed(id=m["id"], plant_id=plant.id, asset_id=m["asset"], days_ago=_as_int(m["daysAgo"]), fault_type=m["type"], downtime_min=_as_int(m["downMin"]), cost=float(m["cost"]), status=m.get("status") or "Closed"))
 
     for s in _parse_sheet(raw["Safety_History"]):
         db.add(SafetyHistorySeed(id=s["id"], plant_id=plant.id, zone_id=s["zone"], days_ago=_as_int(s["daysAgo"]), incident_type=s["type"], severity=s["severity"], status=s.get("status") or "Closed", capa_note=s.get("capa") or "CAPA closed"))
@@ -940,19 +1111,23 @@ def seed_plant_data(db: Session) -> dict[str, int]:
             log_entries=[{"ts_utc": SIM_BASE_UTC.isoformat(), "message": "Synthetic Plant 01 baseline initialized (Advisory Mode)."}],
         )
     )
-    db.add(
-        AuditEvent(
-            plant_id=plant.id,
-            actor_role="System",
-            actor_name="Seed Initializer",
-            kind="seed",
-            message="Seeded synthetic Plant 01 master data, 106 tag mappings, 150 employees, 4 production orders, and baseline telemetry.",
-            created_at_utc=SIM_BASE_UTC,
-        )
+    from app.services.recovery_coordinator import log_audit
+
+    log_audit(
+        db,
+        plant_id=plant.id,
+        actor_role="System",
+        actor_name="Seed Initializer",
+        kind="seed",
+        message="Seeded synthetic Plant 01 master data, 106 tag mappings, 150 employees, 4 production orders, and baseline telemetry.",
+        at_utc=SIM_BASE_UTC,
     )
 
     _seed_vendors_absences_attrition(db, "PL-01")
     _seed_second_plant(db)
+    _seed_europe_plant(db)
+    for seeded_plant_id in ("PL-01", "PL-02", "PL-03"):
+        _seed_action_policies(db, seeded_plant_id)
     db.commit()
     return {"zones": len(zones_rows), "lines": len(lines_rows), "assets": len(asset_rows), "sensors": len(sensor_rows), "employees": 150}
 
@@ -999,7 +1174,6 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
     db.execute(delete(CopilotSession).where(CopilotSession.plant_id == plant_id))
     db.execute(delete(ShiftHandover).where(ShiftHandover.plant_id == plant_id))
     db.execute(delete(Notification).where(Notification.plant_id == plant_id))
-    db.execute(delete(AuditEvent).where(AuditEvent.plant_id == plant_id))
     db.execute(delete(WorkforceCandidateEval).where(WorkforceCandidateEval.case_id.in_(case_ids_stmt)))
     db.execute(
         delete(WorkforceAbsenceRecord).where(
@@ -1014,8 +1188,13 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
         )
     )
     db.execute(delete(EhsIncident).where(EhsIncident.plant_id == plant_id))
+    db.execute(delete(PayrollSettlement).where(PayrollSettlement.case_id.in_(case_ids_stmt)))
+    db.execute(delete(PermitToWorkStatus).where(PermitToWorkStatus.case_id.in_(case_ids_stmt)))
+    db.execute(delete(EnergyMvWindowEvidence).where(EnergyMvWindowEvidence.case_id.in_(case_ids_stmt)))
     db.execute(delete(EnergyBaselineMv).where(EnergyBaselineMv.case_id.in_(case_ids_stmt)))
     db.execute(delete(CaseImpactEntry).where(CaseImpactEntry.case_id.in_(case_ids_stmt)))
+    db.execute(delete(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.case_id.in_(case_ids_stmt)))
+    db.execute(delete(ActionCommitment).where(ActionCommitment.case_id.in_(case_ids_stmt)))
     db.execute(delete(AgentExecutionRun).where(AgentExecutionRun.plant_id == plant_id))
     db.execute(delete(EventIngestJob).where(EventIngestJob.plant_id == plant_id))
     max_cleared_outbox = db.scalar(
@@ -1040,8 +1219,9 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
             wm.updated_at_utc = now_wm
     db.execute(delete(LiveStreamOutbox).where(LiveStreamOutbox.plant_id == plant_id))
     db.execute(delete(VerificationRecord).where(VerificationRecord.case_id.in_(case_ids_stmt)))
-    db.execute(delete(WorkAction).where(WorkAction.case_id.in_(case_ids_stmt)))
     db.execute(delete(ApprovalRecord).where(ApprovalRecord.case_id.in_(case_ids_stmt)))
+    db.execute(delete(ScheduledJob).where(ScheduledJob.plant_id == plant_id))
+    db.execute(delete(WorkAction).where(WorkAction.case_id.in_(case_ids_stmt)))
     db.execute(delete(AgentFinding).where(AgentFinding.case_id.in_(case_ids_stmt)))
     db.execute(delete(CaseEvent).where(CaseEvent.case_id.in_(case_ids_stmt)))
     db.execute(delete(EvidenceRef).where(EvidenceRef.case_id.in_(case_ids_stmt)))

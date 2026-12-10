@@ -114,7 +114,7 @@ export default function OperationsBoardPage() {
           <CardHeader><CardTitle>Verified Savings</CardTitle></CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-emerald-400">{kpis.verified_savings_kwh ?? 0} kWh</div>
-            <div className="text-[11px] text-muted-foreground">{currencySymbol}{(kpis.verified_savings_inr ?? 0).toLocaleString()} M&V verified</div>
+            <div className="text-[11px] text-muted-foreground">{currencySymbol}{(kpis.verified_savings ?? 0).toLocaleString()} M&V verified</div>
           </CardContent>
         </Card>
         <Card>
@@ -227,7 +227,7 @@ export default function OperationsBoardPage() {
                       <span>Domains: {(c.domains_involved || []).join(", ")}</span>
                       <span>Lines: {(c.affected_lines || []).join(", ") || "—"}</span>
                       <span>Output loss: {c.business_impact?.output_loss_uph ?? 0} u/h</span>
-                      <span>Exposure: {c.currency_symbol || currencySymbol}{(c.business_impact?.estimated_total_exposure_inr ?? 0).toLocaleString()}</span>
+                      <span>Exposure: {c.currency_symbol || currencySymbol}{(c.business_impact?.estimated_total_exposure ?? 0).toLocaleString()}</span>
                     </div>
                   </div>
                 ))}
@@ -254,7 +254,7 @@ export default function OperationsBoardPage() {
                   {ord && (
                     <div className="text-[11px] mt-1 flex items-center justify-between text-sky-300">
                       <span>{ord.order_code} ({ord.urgency_tier})</span>
-                      <span>{currencySymbol}{ord.revenue_per_hour_inr.toLocaleString()}/h</span>
+                      <span>{currencySymbol}{ord.revenue_per_hour.toLocaleString()}/h</span>
                     </div>
                   )}
                   {l.status_reason && (

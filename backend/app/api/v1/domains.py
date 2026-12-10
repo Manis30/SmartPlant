@@ -1,34 +1,60 @@
 from __future__ import annotations
 
+import csv
+import io
+import os
+import uuid
 from datetime import date, timedelta
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from app.core.security import ActorContext, assert_can_execute, resolve_actor, resolve_plant_id
+from app.core.config import get_settings
+from app.core.security import (
+    ActorContext,
+    assert_can_execute,
+    require_ingestion_scope,
+    resolve_actor,
+    resolve_ingestion_actor,
+    resolve_ingestion_plant_id,
+    resolve_plant_id,
+)
 from app.core.time_utils import ensure_utc, to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import (
+    ApprovalRecord,
+    CmmsWorkRequestDraft,
     EhsIncident,
+    PermitToWorkStatus,
+    EhsPanelHeartbeat,
     Employee,
     EventIngestJob,
     IncidentCase,
+    PlantCmmsRoute,
+    ProductionOrder,
     ProductionLine,
     Shift,
     ShiftHandover,
-    SimulationRun,
+    ScheduledJob,
+    SourceEvent,
     TagMapping,
     TelemetryReading,
     UtilityAsset,
     WorkforceCandidateEval,
+    WorkAction,
     Zone,
 )
 from app.schemas.api import (
     EhsReportRequest,
     EnergyTriggerRequest,
+    CmmsResubmissionRequest,
+    EhsPanelEventRequest,
+    EhsPanelHeartbeatRequest,
+    ProductionContextEventRequest,
     UtilityInjectRequest,
     WorkforceAbsenceRequest,
     WorkforceChangeEventRequest,
@@ -36,6 +62,7 @@ from app.schemas.api import (
 from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
 from app.services.event_ingest_queue import enqueue_event_job, list_ingest_jobs, serialize_ingest_job
 from app.services.impact_ledger import recalculate_case_impact_ledger
+from app.services.production_ingest import ingest_production_context_event
 from app.services.agents.workforce_agent import (
     assess_workforce_staffing_risk,
     compute_workforce_analytics,
@@ -45,21 +72,25 @@ from app.services.agents.workforce_agent import (
 from app.services.config_service import get_plant
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
+    append_case_event,
     generate_shift_handover,
     open_ehs_human_case,
     process_energy_event,
     process_utility_sensor_event,
     process_workforce_absence_event,
     process_workforce_change_event,
+    _action_plan_snapshot_hash,
+    _acquire_xact_lock,
+    log_audit,
 )
 from app.services.serializers import serialize_case_detail
+from app.services.plant_clock import plant_now_utc
 
 router = APIRouter()
 
 
 def _sim_now(db: Session, plant_id: str = "PL-01"):
-    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
-    return sim.sim_time_utc if sim else utcnow()
+    return plant_now_utc(db, plant_id)
 
 
 def _accepted_job_response(job: EventIngestJob, tz: str, *, created: bool) -> JSONResponse:
@@ -88,6 +119,24 @@ def _conflict_job_response(job: EventIngestJob, tz: str) -> JSONResponse:
             **serialize_ingest_job(job, tz),
         },
     )
+
+
+def _source_metadata(body: Any, *, fallback_source: str, source_ts_utc, is_synthetic: bool) -> dict[str, Any]:
+    return {
+        "source_id": body.source_id or fallback_source,
+        "source_sequence": body.source_sequence,
+        "schema_version": body.schema_version,
+        "source_ts_utc": ensure_utc(source_ts_utc).isoformat(),
+        "is_synthetic": is_synthetic,
+    }
+
+
+def _reject_live_feed_to_synthetic_plant(plant, actor: ActorContext) -> None:
+    if actor.auth_mode != "demo" and plant.is_synthetic:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated live-source feeds must target a non-synthetic plant.",
+        )
 
 
 @router.get("/events/jobs")
@@ -124,19 +173,667 @@ def get_event_ingest_job(
     return serialize_ingest_job(job, plant.timezone)
 
 
+@router.get("/events/scheduled-jobs")
+def list_scheduled_jobs(
+    status: Literal["queued", "processing", "completed", "failed_terminal", "cancelled"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    filters = [ScheduledJob.plant_id == plant_id]
+    if status:
+        filters.append(ScheduledJob.status == status)
+    total = db.scalar(select(func.count(ScheduledJob.id)).where(*filters)) or 0
+    jobs = db.scalars(
+        select(ScheduledJob)
+        .where(*filters)
+        .order_by(desc(ScheduledJob.run_at_utc), desc(ScheduledJob.created_at_utc))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    timezone = get_plant(db, plant_id).timezone
+    return {
+        "plant_id": plant_id,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "jobs": [
+            {
+                "id": job.id,
+                "case_id": job.case_id,
+                "work_action_id": job.work_action_id,
+                "job_type": job.job_type,
+                "status": job.status,
+                "run_at_local": to_plant_local_iso(job.run_at_utc, timezone),
+                "attempts": job.attempts,
+                "max_attempts": job.max_attempts,
+                "last_error_category": job.last_error_category,
+                "created_at_local": to_plant_local_iso(job.created_at_utc, timezone),
+                "completed_at_local": to_plant_local_iso(job.completed_at_utc, timezone),
+            }
+            for job in jobs
+        ],
+    }
+
+
+@router.get("/events/sources")
+def list_source_events(
+    source_domain: Literal["utilities", "energy", "workforce", "ehs", "production"] | None = Query(default=None),
+    status: Literal["accepted", "suppressed_duplicate", "sequence_conflict", "stale_sequence", "conflict_rejected", "stale_rejected", "blocked_loop"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    filters = [SourceEvent.plant_id == plant_id]
+    if source_domain:
+        filters.append(SourceEvent.source_domain == source_domain)
+    if status:
+        filters.append(SourceEvent.dedupe_status == status)
+    total = db.scalar(select(func.count(SourceEvent.id)).where(*filters)) or 0
+    events = db.scalars(
+        select(SourceEvent)
+        .where(*filters)
+        .order_by(desc(SourceEvent.received_at_utc), desc(SourceEvent.id))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    tz = get_plant(db, plant_id).timezone
+    return {
+        "plant_id": plant_id,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "events": [
+            {
+                "id": event.id,
+                "source_domain": event.source_domain,
+                "event_type": event.event_type,
+                "source_id": event.source_id,
+                "source_sequence": event.source_sequence,
+                "schema_version": event.schema_version,
+                "quality_status": event.quality_status,
+                "dedupe_status": event.dedupe_status,
+                "dedupe_of_event_id": event.dedupe_of_event_id,
+                "idempotency_key": event.idempotency_key,
+                "payload_hash": event.payload_hash,
+                "received_at_local": to_plant_local_iso(event.received_at_utc, tz),
+                "occurred_at_local": to_plant_local_iso(event.occurred_at_utc, tz),
+                "case_id": event.case_id,
+                "rejection_reason": (event.payload or {}).get("rejection_reason") or (event.payload or {}).get("reason"),
+                "is_synthetic": event.is_synthetic,
+            }
+            for event in events
+        ],
+    }
+
+
+@router.post("/events/production")
+def ingest_production_event(
+    body: ProductionContextEventRequest,
+    plant_id: str = Depends(resolve_ingestion_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
+) -> dict[str, Any]:
+    """Accept timestamped MES line/order state and re-run verification for affected open cases."""
+    require_ingestion_scope(actor, "production")
+    _reject_live_feed_to_synthetic_plant(get_plant(db, plant_id), actor)
+    try:
+        result = ingest_production_context_event(db, plant_id=plant_id, body=body, actor=actor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**result, "advisory_only": True, "physical_control_writes": False}
+
+
+@router.post("/integrations/imports/production-csv")
+def import_production_csv(
+    csv_text: str = Body(..., media_type="text/csv"),
+    plant_id: str = Depends(resolve_ingestion_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
+) -> dict[str, Any]:
+    """Validate and import a bounded MES CSV through the same source-event path as live webhooks."""
+    require_ingestion_scope(actor, "production")
+    _reject_live_feed_to_synthetic_plant(get_plant(db, plant_id), actor)
+    if len(csv_text.encode("utf-8")) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Production CSV must be 2 MB or smaller.")
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    allowed_columns = {
+        "source_id", "source_sequence", "schema_version", "source_ts_utc", "idempotency_key", "line_id",
+        "status", "units_per_hour_actual", "output_factor", "status_reason", "order_code", "completed_qty",
+        "order_urgency_tier",
+    }
+    headers = reader.fieldnames or []
+    required = {"source_id", "source_ts_utc", "idempotency_key", "line_id"}
+    if len(headers) != len(set(headers)) or not required.issubset(headers):
+        raise HTTPException(
+            status_code=422,
+            detail="CSV requires unique headers including source_id, source_ts_utc, idempotency_key, and line_id.",
+        )
+    extra_headers = sorted(set(headers) - allowed_columns)
+    if extra_headers:
+        raise HTTPException(status_code=422, detail=f"Unsupported CSV column(s): {', '.join(extra_headers)}.")
+
+    parsed_rows: list[ProductionContextEventRequest] = []
+    errors: list[str] = []
+    event_rows = 0
+    for row_number, raw in enumerate(reader, start=2):
+        if not raw or all(not str(value or "").strip() for value in raw.values()):
+            continue
+        event_rows += 1
+        if event_rows > 100:
+            raise HTTPException(status_code=413, detail="Production CSV supports at most 100 events per import.")
+        if None in raw or any(raw.get(header) is None for header in headers):
+            errors.append(f"row {row_number}: column_count_mismatch")
+            continue
+        row = {key: (value.strip() if isinstance(value, str) and value.strip() else None) for key, value in raw.items()}
+        if row.get("source_sequence") is None:
+            row.pop("source_sequence", None)
+        if row.get("schema_version") is None:
+            row.pop("schema_version", None)
+        try:
+            parsed_rows.append(ProductionContextEventRequest.model_validate(row))
+        except Exception as exc:
+            errors.append(f"row {row_number}: {type(exc).__name__}")
+    if errors:
+        raise HTTPException(status_code=422, detail={"invalid_rows": errors[:20], "error_count": len(errors)})
+    if not parsed_rows:
+        raise HTTPException(status_code=422, detail="CSV contains no production events.")
+
+    current_time = utcnow()
+    if any(
+        ensure_utc(row.source_ts_utc) > current_time + timedelta(seconds=30)
+        or ensure_utc(row.source_ts_utc) < current_time - timedelta(hours=24)
+        for row in parsed_rows
+    ):
+        raise HTTPException(status_code=422, detail="All source timestamps must be within the accepted 24-hour lateness window.")
+    lines = {
+        line.id: line
+        for line in db.scalars(
+            select(ProductionLine).where(
+                ProductionLine.plant_id == plant_id,
+                ProductionLine.id.in_({row.line_id for row in parsed_rows}),
+            )
+        ).all()
+    }
+    if any(row.line_id not in lines for row in parsed_rows):
+        raise HTTPException(status_code=422, detail="CSV contains a line that is not configured for the selected plant.")
+    order_codes = {row.order_code for row in parsed_rows if row.order_code}
+    if order_codes:
+        valid_orders = {
+            (order.line_id, order.order_code)
+            for order in db.scalars(
+                select(ProductionOrder).where(
+                    ProductionOrder.plant_id == plant_id,
+                    ProductionOrder.order_code.in_(order_codes),
+                )
+            ).all()
+        }
+        if any(row.order_code and (row.line_id, row.order_code) not in valid_orders for row in parsed_rows):
+            raise HTTPException(status_code=422, detail="CSV contains an order code that is not configured for its line.")
+
+    results = []
+    for row in parsed_rows:
+        try:
+            result = ingest_production_context_event(db, plant_id=plant_id, body=row, actor=actor)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        results.append({"line_id": row.line_id, "idempotency_key": row.idempotency_key, **result})
+    return {
+        "plant_id": plant_id,
+        "received": len(parsed_rows),
+        "accepted": sum(result.get("status") == "accepted" for result in results),
+        "rejected_or_duplicate": sum(result.get("status") != "accepted" for result in results),
+        "results": results,
+        "advisory_only": True,
+        "physical_control_writes": False,
+    }
+
+
+@router.post("/integrations/cmms/work-requests/{action_id}/draft")
+def prepare_cmms_work_request_draft(
+    action_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Prepare an idempotent CMMS draft from an approved SmartPlant action; no external write is performed."""
+    action = db.get(WorkAction, action_id)
+    case = db.get(IncidentCase, action.case_id) if action else None
+    if not action or not case or case.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    if action.status != "Assigned":
+        raise HTTPException(status_code=409, detail="Only approved and assigned actions can be prepared for CMMS.")
+    approval = db.scalar(
+        select(ApprovalRecord)
+        .where(ApprovalRecord.action_id == action.id, ApprovalRecord.status == "Approved")
+        .order_by(desc(ApprovalRecord.decided_at_utc))
+    )
+    if (
+        action.requires_approval
+        and (not approval or not approval.plan_snapshot_hash or approval.plan_snapshot_hash != _action_plan_snapshot_hash(action))
+    ):
+        raise HTTPException(status_code=409, detail="Current action plan has no matching action-bound approval.")
+
+    _acquire_xact_lock(db, "cmms_work_request", action.id)
+    existing = db.scalar(select(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.work_action_id == action.id))
+    if existing:
+        return {
+            "draft_id": existing.id,
+            "status": existing.status,
+            "work_action_id": action.id,
+            "payload": existing.payload,
+            "idempotent_replay": True,
+            "external_submission": False,
+        }
+
+    payload = {
+        "plant_id": plant_id,
+        "case_code": case.case_code,
+        "work_request_code": action.action_code,
+        "title": action.title,
+        "description": action.description,
+        "asset_id": action.asset_id,
+        "line_id": action.line_id,
+        "priority": case.priority_rank_label,
+        "owner_role": action.owner_role,
+        "owner_name": action.owner_name,
+        "due_utc": action.due_utc.isoformat() if action.due_utc else None,
+        "evidence_ids": list(action.evidence_ids or []),
+        "requires_approval": action.requires_approval,
+        "restricted_action_type": action.restricted_action_type,
+        "approval_id": approval.id if approval else None,
+        "approval_policy_version": approval.policy_version if approval else None,
+    }
+    draft = CmmsWorkRequestDraft(
+        id=str(uuid.uuid4()),
+        plant_id=plant_id,
+        case_id=case.id,
+        work_action_id=action.id,
+        status="prepared",
+        payload=payload,
+        prepared_by_role=actor.role,
+        prepared_by_name=actor.actor_name,
+        created_at_utc=utcnow(),
+    )
+    db.add(draft)
+    db.commit()
+    return {
+        "draft_id": draft.id,
+        "status": draft.status,
+        "work_action_id": action.id,
+        "payload": payload,
+        "idempotent_replay": False,
+        "external_submission": False,
+    }
+
+
+@router.post("/integrations/cmms/work-requests/{action_id}/submit")
+def request_cmms_work_request_submission(
+    action_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Explicitly enqueue one approved work request for the configured CMMS route."""
+    action = db.get(WorkAction, action_id)
+    case = db.get(IncidentCase, action.case_id) if action else None
+    if not action or not case or case.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    draft = db.scalar(select(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.work_action_id == action.id))
+    if not draft:
+        raise HTTPException(status_code=404, detail="Prepare the approved CMMS draft before requesting submission.")
+    if draft.status != "prepared":
+        return {
+            "draft_id": draft.id,
+            "status": draft.status,
+            "response_code": draft.response_code,
+            "error_category": draft.error_category,
+            "idempotent_replay": True,
+            "automatic_retries": False,
+        }
+    if action.status != "Assigned":
+        raise HTTPException(status_code=409, detail="Only approved and assigned actions can be submitted to CMMS.")
+    if case.is_synthetic or action.is_synthetic:
+        raise HTTPException(status_code=409, detail="Synthetic development actions cannot be submitted to an external CMMS.")
+    approval = db.scalar(
+        select(ApprovalRecord)
+        .where(ApprovalRecord.action_id == action.id, ApprovalRecord.status == "Approved")
+        .order_by(desc(ApprovalRecord.decided_at_utc))
+    )
+    if action.requires_approval and (
+        not approval
+        or not approval.plan_snapshot_hash
+        or approval.plan_snapshot_hash != _action_plan_snapshot_hash(action)
+    ):
+        raise HTTPException(status_code=409, detail="Current action plan has no matching action-bound approval.")
+
+    route = db.get(PlantCmmsRoute, plant_id)
+    settings = get_settings()
+    if not settings.enable_external_cmms or not route or not route.enabled:
+        raise HTTPException(status_code=503, detail="External CMMS submission is not enabled for the selected plant.")
+    secret = os.environ.get(route.bearer_token_env_var, "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="CMMS bearer token is unavailable in the API environment.")
+
+    _acquire_xact_lock(db, "cmms_work_request", action.id)
+    draft = db.scalar(
+        select(CmmsWorkRequestDraft)
+        .where(CmmsWorkRequestDraft.work_action_id == action.id)
+        .with_for_update()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail="CMMS draft no longer exists.")
+    if draft.status != "prepared":
+        return {"draft_id": draft.id, "status": draft.status, "idempotent_replay": True, "automatic_retries": False}
+    draft.status = "queued"
+    draft.submitted_by_role = actor.role
+    draft.submitted_by_name = actor.actor_name
+    draft.submission_requested_at_utc = utcnow()
+    log_audit(
+        db,
+        plant_id=plant_id,
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        case_id=case.id,
+        kind="cmms_submission_requested",
+        message=f"Explicit CMMS submission requested for approved action {action.action_code}.",
+        details={"draft_id": draft.id, "action_id": action.id, "route_host": urlparse(route.endpoint_url).hostname},
+    )
+    append_case_event(
+        db,
+        case,
+        event_kind="cmms_submission_queued",
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        summary=f"CMMS draft {draft.id} was explicitly queued for external submission.",
+        details={"draft_id": draft.id, "action_id": action.id},
+        at_utc=draft.submission_requested_at_utc,
+    )
+    live_bus.emit_durable(
+        db,
+        event_type="cmms_submission_queued",
+        plant_id=plant_id,
+        case_id=case.id,
+        data={"draft_id": draft.id, "action_id": action.id},
+    )
+    db.commit()
+    return {
+        "draft_id": draft.id,
+        "status": draft.status,
+        "submission_requested_at_utc": draft.submission_requested_at_utc.isoformat(),
+        "idempotent_replay": False,
+        "automatic_retries": False,
+    }
+
+
+@router.post("/integrations/cmms/work-requests/{action_id}/retry")
+def retry_known_failed_cmms_submission(
+    action_id: str,
+    body: CmmsResubmissionRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Explicitly retry only a known-unsent CMMS failure; ambiguous and rejected outcomes remain terminal."""
+    action = db.get(WorkAction, action_id)
+    case = db.get(IncidentCase, action.case_id) if action else None
+    if not action or not case or case.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    if case.is_synthetic or action.is_synthetic:
+        raise HTTPException(status_code=409, detail="Synthetic development actions cannot be submitted to an external CMMS.")
+    draft = db.scalar(select(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.work_action_id == action.id))
+    if not draft:
+        raise HTTPException(status_code=404, detail="CMMS draft not found for action.")
+    retryable_categories = {
+        "bearer_token_unavailable",
+        "invalid_endpoint_url",
+        "endpoint_host_allowlist_not_configured",
+        "endpoint_host_not_allowed",
+        "connection_failed",
+        "route_missing",
+    }
+    if draft.status != "failed" or draft.error_category not in retryable_categories:
+        raise HTTPException(status_code=409, detail="Only known-unsent failures can be manually retried; unknown and rejected receipts are terminal.")
+    if action.status != "Assigned":
+        raise HTTPException(status_code=409, detail="Only currently assigned actions can be resubmitted to CMMS.")
+    approval = db.scalar(
+        select(ApprovalRecord)
+        .where(ApprovalRecord.action_id == action.id, ApprovalRecord.status == "Approved")
+        .order_by(desc(ApprovalRecord.decided_at_utc))
+    )
+    if action.requires_approval and (
+        not approval
+        or not approval.plan_snapshot_hash
+        or approval.plan_snapshot_hash != _action_plan_snapshot_hash(action)
+    ):
+        raise HTTPException(status_code=409, detail="Current action plan has no matching action-bound approval.")
+    settings = get_settings()
+    route = db.get(PlantCmmsRoute, plant_id)
+    if not settings.enable_external_cmms or not route or not route.enabled:
+        raise HTTPException(status_code=503, detail="External CMMS submission is not enabled for the selected plant.")
+    endpoint = urlparse(route.endpoint_url)
+    if endpoint.scheme != "https" or not endpoint.hostname or endpoint.hostname.lower() not in settings.cmms_allowed_hosts_list:
+        raise HTTPException(status_code=503, detail="Configured CMMS endpoint is not valid under the current host allow-list.")
+    if not os.environ.get(route.bearer_token_env_var, "").strip():
+        raise HTTPException(status_code=503, detail="CMMS bearer token is unavailable in the API environment.")
+
+    _acquire_xact_lock(db, "cmms_work_request", action.id)
+    draft = db.scalar(
+        select(CmmsWorkRequestDraft)
+        .where(CmmsWorkRequestDraft.work_action_id == action.id)
+        .with_for_update()
+    )
+    if not draft or draft.status != "failed" or draft.error_category not in retryable_categories:
+        raise HTTPException(status_code=409, detail="CMMS receipt changed and is no longer retryable.")
+    prior_error = draft.error_category
+    draft.status = "queued"
+    draft.error_category = None
+    draft.response_code = None
+    draft.submitted_by_role = actor.role
+    draft.submitted_by_name = actor.actor_name
+    draft.submission_requested_at_utc = utcnow()
+    log_audit(
+        db,
+        plant_id=plant_id,
+        case_id=case.id,
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        kind="cmms_submission_retry_requested",
+        message=f"Manual CMMS resubmission requested for action {action.action_code}: {body.reason}",
+        details={"draft_id": draft.id, "prior_error_category": prior_error},
+    )
+    append_case_event(
+        db,
+        case,
+        event_kind="cmms_submission_retry_queued",
+        actor_role=actor.role,
+        actor_name=actor.actor_name,
+        summary=f"CMMS draft {draft.id} was manually requeued after a known-unsent failure.",
+        details={"draft_id": draft.id, "prior_error_category": prior_error, "reason": body.reason},
+        at_utc=draft.submission_requested_at_utc,
+    )
+    live_bus.emit_durable(
+        db,
+        event_type="cmms_submission_retry_queued",
+        plant_id=plant_id,
+        case_id=case.id,
+        data={"draft_id": draft.id, "action_id": action.id},
+    )
+    db.commit()
+    return {"draft_id": draft.id, "status": draft.status, "prior_error_category": prior_error, "automatic_retries": False}
+
+
+@router.post("/integrations/imports/telemetry-csv")
+def import_telemetry_csv(
+    csv_text: str = Body(..., media_type="text/csv"),
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Import bounded historian samples through the durable utilities event queue."""
+    _reject_live_feed_to_synthetic_plant(get_plant(db, plant_id), actor)
+    if len(csv_text.encode("utf-8")) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Telemetry CSV must be 2 MB or smaller.")
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    headers = reader.fieldnames or []
+    required = {"source_id", "source_ts_utc", "idempotency_key", "sensor_id", "value", "quality_flag"}
+    allowed = required | {"source_sequence", "schema_version"}
+    if len(headers) != len(set(headers)) or not required.issubset(headers):
+        raise HTTPException(
+            status_code=422,
+            detail="Telemetry CSV requires unique headers for source_id, source_ts_utc, idempotency_key, sensor_id, value, and quality_flag.",
+        )
+    extra_headers = sorted(set(headers) - allowed)
+    if extra_headers:
+        raise HTTPException(status_code=422, detail=f"Unsupported CSV column(s): {', '.join(extra_headers)}.")
+
+    parsed: list[UtilityInjectRequest] = []
+    errors: list[str] = []
+    idem_keys: set[str] = set()
+    event_rows = 0
+    for row_number, raw in enumerate(reader, start=2):
+        if not raw or all(not str(value or "").strip() for value in raw.values()):
+            continue
+        event_rows += 1
+        if event_rows > 100:
+            raise HTTPException(status_code=413, detail="Telemetry CSV supports at most 100 samples per import.")
+        if None in raw or any(raw.get(header) is None for header in headers):
+            errors.append(f"row {row_number}: column_count_mismatch")
+            continue
+        row = {key: value.strip() if isinstance(value, str) else value for key, value in raw.items()}
+        try:
+            item = UtilityInjectRequest.model_validate(
+                {
+                    **row,
+                    "values": [float(row["value"])],
+                    "source_ts_utc": row["source_ts_utc"],
+                    "source_id": row["source_id"],
+                    "idempotency_key": row["idempotency_key"],
+                }
+            )
+            if not item.source_id or not item.idempotency_key:
+                raise ValueError("source_id and idempotency_key are required")
+            if item.idempotency_key in idem_keys:
+                raise ValueError("duplicate idempotency key in file")
+            idem_keys.add(item.idempotency_key)
+            parsed.append(item)
+        except Exception as exc:
+            errors.append(f"row {row_number}: {type(exc).__name__}")
+    if errors:
+        raise HTTPException(status_code=422, detail={"invalid_rows": errors[:20], "error_count": len(errors)})
+    if not parsed:
+        raise HTTPException(status_code=422, detail="CSV contains no telemetry samples.")
+
+    current_time = utcnow()
+    if any(
+        row.source_ts_utc is None
+        or ensure_utc(row.source_ts_utc) > current_time + timedelta(seconds=30)
+        or ensure_utc(row.source_ts_utc) < current_time - timedelta(hours=24)
+        for row in parsed
+    ):
+        raise HTTPException(status_code=422, detail="All source timestamps must be within the accepted 24-hour lateness window.")
+    sensor_ids = {row.sensor_id for row in parsed}
+    tags = {
+        tag.id: tag
+        for tag in db.scalars(
+            select(TagMapping).where(TagMapping.plant_id == plant_id, TagMapping.id.in_(sensor_ids))
+        ).all()
+    }
+    if set(tags) != sensor_ids:
+        raise HTTPException(status_code=422, detail="CSV contains a sensor not configured for the selected plant.")
+    if any(tags[row.sensor_id].connector_id for row in parsed):
+        raise HTTPException(status_code=409, detail="CSV cannot write a sensor already owned by a live OPC UA connector.")
+
+    plant = get_plant(db, plant_id)
+    results = []
+    for row in parsed:
+        tag = tags[row.sensor_id]
+        ts = ensure_utc(row.source_ts_utc)
+        synthetic = plant.is_synthetic and actor.is_synthetic_role_switch
+        payload = {
+            "sensor_id": row.sensor_id,
+            "values": row.values,
+            "quality_flag": row.quality_flag,
+            "age_offset_s": 0,
+            "event_ts_utc": ts.isoformat(),
+            "source_metadata": _source_metadata(
+                row,
+                fallback_source=f"{tag.source_protocol}:{tag.id}",
+                source_ts_utc=ts,
+                is_synthetic=synthetic,
+            ),
+        }
+        job, created, is_conflict = enqueue_event_job(
+            db,
+            plant_id=plant_id,
+            source_domain="utilities",
+            event_type="UTILITY_SIGNAL_CHECK",
+            idempotency_key=row.idempotency_key or "",
+            request_payload=payload,
+            actor=actor,
+            now_utc=current_time,
+        )
+        if created:
+            value = row.values[0] if row.values else None
+            db.add(
+                TelemetryReading(
+                    plant_id=plant_id,
+                    sensor_id=tag.id,
+                    asset_id=tag.asset_id,
+                    ts_utc=ts,
+                    value=value,
+                    unit=tag.unit,
+                    quality_flag=row.quality_flag,
+                    source_system=row.source_id or tag.source_protocol,
+                    config_version=tag.config_version,
+                    is_synthetic=synthetic,
+                )
+            )
+        results.append({"sensor_id": row.sensor_id, "idempotency_key": row.idempotency_key, "job_id": job.id, "created": created, "conflict": is_conflict})
+    db.commit()
+    return {
+        "plant_id": plant_id,
+        "received": len(parsed),
+        "queued": sum(bool(item["created"]) for item in results),
+        "duplicates": sum(not item["created"] and not item["conflict"] for item in results),
+        "conflicts": sum(bool(item["conflict"]) for item in results),
+        "results": results,
+        "processing": "durable utilities event queue",
+        "physical_control_writes": False,
+    }
+
+
 @router.post("/events/utility")
 def inject_utility_event(
     body: UtilityInjectRequest,
     async_mode: bool = Query(default=False),
-    plant_id: str = Depends(resolve_plant_id),
+    plant_id: str = Depends(resolve_ingestion_plant_id),
     db: Session = Depends(get_db),
-    actor: ActorContext = Depends(resolve_actor),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
 ) -> Any:
+    require_ingestion_scope(actor, "utilities")
     tag = db.get(TagMapping, body.sensor_id)
+    # Keep the documented demo alias usable across synthetic plants whose tag IDs
+    # are plant-prefixed. Explicit unknown sensor IDs still fail closed.
+    if not tag and body.sensor_id == "S-AC-01-press":
+        tag = db.scalar(
+            select(TagMapping).where(
+                TagMapping.plant_id == plant_id,
+                TagMapping.metric_key == "press",
+                TagMapping.connector_id.is_(None),
+            )
+        )
     if not tag or tag.plant_id != plant_id:
         raise HTTPException(status_code=404, detail=f"Sensor '{body.sensor_id}' not found for plant {plant_id}")
     plant = get_plant(db, plant_id)
-    now = ensure_utc(_sim_now(db, plant_id))
+    now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
     ev_ts = now + timedelta(seconds=max(0, len(body.values) - 1))
     idem = body.idempotency_key or f"manual-{plant_id}-{body.sensor_id}-{int(ev_ts.timestamp())}"
 
@@ -148,11 +845,12 @@ def inject_utility_event(
             event_type="UTILITY_SIGNAL_CHECK",
             idempotency_key=idem,
             request_payload={
-                "sensor_id": body.sensor_id,
+                "sensor_id": tag.id,
                 "values": body.values,
                 "quality_flag": body.quality_flag,
                 "age_offset_s": body.age_offset_s,
                 "event_ts_utc": ev_ts.isoformat(),
+                "source_metadata": _source_metadata(body, fallback_source=f"{tag.source_protocol}:{tag.id}", source_ts_utc=ev_ts, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch),
             },
             actor=actor,
             now_utc=utcnow(),
@@ -173,7 +871,7 @@ def inject_utility_event(
                         quality_flag=body.quality_flag,
                         source_system=tag.source_protocol,
                         config_version=tag.config_version,
-                        is_synthetic=True,
+                        is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
                     )
                 )
             db.commit()
@@ -192,18 +890,19 @@ def inject_utility_event(
                 quality_flag=body.quality_flag,
                 source_system=tag.source_protocol,
                 config_version=tag.config_version,
-                is_synthetic=True,
+                is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
             )
         )
     db.flush()
     try:
         res = process_utility_sensor_event(
             db,
-            sensor_id=body.sensor_id,
+            sensor_id=tag.id,
             idempotency_key=idem,
             now_utc=ev_ts,
             actor=actor,
             plant_id=plant_id,
+            source_metadata=_source_metadata(body, fallback_source=f"{tag.source_protocol}:{tag.id}", source_ts_utc=ev_ts, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -236,13 +935,13 @@ def energy_overview(
                 "asset_id": m.asset_id,
                 "measure_type": m.measure_type,
                 "est_kwh": m.est_kwh,
-                "est_inr": m.est_inr,
+                "est_cost": m.est_cost,
                 "baseline_kwh": m.baseline_kwh,
                 "baseline_sec": m.baseline_sec,
                 "post_action_kwh": m.post_action_kwh,
                 "post_action_units": m.post_action_units,
                 "measured_savings_kwh": m.measured_savings_kwh,
-                "measured_savings_inr": m.measured_savings_inr,
+                "measured_savings": m.measured_savings,
                 "quality_passed": m.quality_passed,
                 "boundary_supported": m.boundary_supported,
                 "status": m.status,
@@ -306,7 +1005,8 @@ def trigger_energy_case(
 ) -> Any:
     """Unified, idempotent Energy domain entry point (ToU shift / air leak / PF / standby)."""
     plant = get_plant(db, plant_id)
-    now = ensure_utc(_sim_now(db, plant_id))
+    now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
+    source_metadata = _source_metadata(body, fallback_source="energy_api", source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
     idem = body.idempotency_key or f"energy-{plant_id}-{body.measure_type}-{body.line_id or body.asset_id}-{int(now.timestamp())}"
     if async_mode:
         if body.line_id:
@@ -328,6 +1028,7 @@ def trigger_energy_case(
                 "line_id": body.line_id,
                 "asset_id": body.asset_id,
                 "event_ts_utc": now.isoformat(),
+                "source_metadata": source_metadata,
             },
             actor=actor,
             now_utc=utcnow(),
@@ -348,6 +1049,7 @@ def trigger_energy_case(
             actor=actor,
             now_utc=now,
             plant_id=plant_id,
+            source_metadata=source_metadata,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -370,9 +1072,10 @@ def workforce_overview(
     now = _sim_now(db, plant_id)
     target_shift = shift_id or current_shift_for_time(db, now, plant_id=plant_id)
     lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id).order_by(ProductionLine.id)).all()
-    employees = db.scalars(
+    all_active_employees = db.scalars(
         select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True)).order_by(Employee.id)
     ).all()
+    employees = [employee for employee in all_active_employees if employee.is_synthetic == plant.is_synthetic]
     shifts = db.scalars(select(Shift).where(Shift.plant_id == plant_id)).all()
 
     staffing = []
@@ -393,7 +1096,11 @@ def workforce_overview(
             }
         )
 
-    plant_case_ids = {c.id for c in db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()}
+    plant_case_ids = {
+        c.id
+        for c in db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+        if c.is_synthetic == plant.is_synthetic
+    }
     recent_evals = (
         db.scalars(
             select(WorkforceCandidateEval)
@@ -410,6 +1117,11 @@ def workforce_overview(
         "currency_code": plant.currency_code,
         "currency_symbol": plant.currency_symbol,
         "target_shift": target_shift,
+        "roster_provenance": {
+            "active_total": len(all_active_employees),
+            "live_source_rows": sum(not employee.is_synthetic for employee in all_active_employees),
+            "synthetic_rows": sum(employee.is_synthetic for employee in all_active_employees),
+        },
         "shifts": [{"id": s.id, "name": s.name, "label": s.label} for s in shifts],
         "staffing": staffing,
         "candidate_evals": [
@@ -421,7 +1133,7 @@ def workforce_overview(
                 "required_skill": w.required_skill,
                 "eligible": w.eligible,
                 "rank_score": w.rank_score,
-                "est_ot_cost_inr": w.est_ot_cost_inr,
+                "est_ot_cost": w.est_ot_cost,
                 "reasons": w.reasons,
                 "excluded_reasons": w.excluded_reasons,
                 "selected_for_action": w.selected_for_action,
@@ -443,6 +1155,7 @@ def workforce_overview(
                 "weekly_off": e.weekly_off,
                 "on_leave": e.on_leave,
                 "absent": e.absent,
+                "is_synthetic": e.is_synthetic,
             }
             for e in employees[:60]
         ],
@@ -470,9 +1183,9 @@ def workforce_analytics(
     db: Session = Depends(get_db),
     _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    """Plant-scoped synthetic workforce analytics: headcount, vendor distribution, absences, attrition, coverage & risk."""
+    """Plant-scoped workforce analytics over the available roster and event records."""
     now = _sim_now(db, plant_id)
-    return compute_workforce_analytics(
+    result = compute_workforce_analytics(
         db,
         plant_id=plant_id,
         start_date=start_date,
@@ -486,6 +1199,15 @@ def workforce_analytics(
         page_size=page_size,
         reference_now_utc=now,
     )
+    active_employees = db.scalars(
+        select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True))
+    ).all()
+    result["roster_provenance"] = {
+        "active_total": len(active_employees),
+        "live_source_rows": sum(not employee.is_synthetic for employee in active_employees),
+        "synthetic_rows": sum(employee.is_synthetic for employee in active_employees),
+    }
+    return result
 
 
 @router.get("/workforce/candidates")
@@ -528,7 +1250,8 @@ def report_workforce_absence(
 ) -> Any:
     """Unified, idempotent Workforce domain entry point: report an operator absent and open a cover case."""
     plant = get_plant(db, plant_id)
-    now = ensure_utc(body.event_ts_utc) if body.event_ts_utc else ensure_utc(_sim_now(db, plant_id))
+    now = ensure_utc(body.event_ts_utc or body.source_ts_utc or _sim_now(db, plant_id))
+    source_metadata = _source_metadata(body, fallback_source=body.source_system, source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
     idem = body.idempotency_key or f"wf-absence-{plant_id}-{body.employee_id}-{int(now.timestamp())}"
     if async_mode:
         emp = db.get(Employee, body.employee_id)
@@ -547,6 +1270,7 @@ def report_workforce_absence(
                 "planned": body.planned,
                 "category": body.category,
                 "event_ts_utc": now.isoformat(),
+                "source_metadata": source_metadata,
             },
             actor=actor,
             now_utc=utcnow(),
@@ -569,6 +1293,7 @@ def report_workforce_absence(
             source_system=body.source_system,
             planned=body.planned,
             category=body.category,
+            source_metadata=source_metadata,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404 if "not found" in str(exc).lower() else 400, detail=str(exc)) from exc
@@ -584,9 +1309,9 @@ def report_workforce_absence(
 def ingest_workforce_change_event(
     body: WorkforceChangeEventRequest,
     async_mode: bool = Query(default=False),
-    plant_id: str = Depends(resolve_plant_id),
+    plant_id: str = Depends(resolve_ingestion_plant_id),
     db: Session = Depends(get_db),
-    actor: ActorContext = Depends(resolve_actor),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
 ) -> Any:
     """
     Plant-scoped, idempotent workforce change and recovery event endpoint for:
@@ -598,6 +1323,8 @@ def ingest_workforce_change_event(
     Recalculates affected shift/line coverage and opens or reassesses cases when thresholds change.
     """
     plant = get_plant(db, plant_id)
+    require_ingestion_scope(actor, "workforce")
+    _reject_live_feed_to_synthetic_plant(plant, actor)
     default_now = ensure_utc(_sim_now(db, plant_id))
     if async_mode:
         job, created, is_conflict = enqueue_event_job(
@@ -652,7 +1379,7 @@ def list_ehs_incidents(
     ).all()
     return {
         "plant_id": plant_id,
-        "monitoring_mode": "Human-reported incidents & synthetic case evidence (no live CCTV monitoring in initial demo)",
+        "monitoring_mode": "Human-reported incidents; no live CCTV monitoring is used",
         "incidents": [
             {
                 "id": r.id,
@@ -672,8 +1399,47 @@ def list_ehs_incidents(
                 "evidence_ids": r.evidence_ids,
                 "reported_at_local": to_plant_local_iso(r.reported_at_utc, tz),
                 "cleared_at_local": to_plant_local_iso(r.cleared_at_utc, tz),
+                "is_synthetic": r.is_synthetic,
             }
             for r in rows
+        ],
+    }
+
+
+@router.get("/ehs/permits")
+def list_permit_statuses(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Show the read-only site permit mirror with freshness; never return an AI clearance."""
+    plant = get_plant(db, plant_id)
+    rows = db.scalars(
+        select(PermitToWorkStatus)
+        .where(PermitToWorkStatus.plant_id == plant_id)
+        .order_by(desc(PermitToWorkStatus.source_updated_at_utc))
+    ).all()
+    now = ensure_utc(utcnow())
+    return {
+        "plant_id": plant_id,
+        "integration_mode": "read_only_site_permit_status",
+        "safety_clearance_asserted": False,
+        "hazard_clearance_performed": False,
+        "permits": [
+            {
+                "permit_id": row.permit_id,
+                "case_id": row.case_id,
+                "zone_id": row.zone_id,
+                "line_id": row.line_id,
+                "permit_type": row.permit_type,
+                "status": row.status,
+                "source_reference": row.source_reference,
+                "source_updated_local": to_plant_local_iso(row.source_updated_at_utc, plant.timezone),
+                "received_local": to_plant_local_iso(row.received_at_utc, plant.timezone),
+                "fresh": -30 <= (now - ensure_utc(row.source_updated_at_utc)).total_seconds() <= 300,
+                "is_synthetic": row.is_synthetic,
+            }
+            for row in rows
         ],
     }
 
@@ -691,7 +1457,8 @@ def report_ehs_incident(
         zone = db.get(Zone, body.zone_id)
         if not zone or zone.plant_id != plant_id:
             raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'")
-        now = ensure_utc(_sim_now(db, plant_id))
+        now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
+        source_metadata = _source_metadata(body, fallback_source="ehs_portal", source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
         idem = body.idempotency_key or f"ehs-{plant_id}-{body.zone_id}-{body.incident_type}-{int(now.timestamp())}"
         job, created, is_conflict = enqueue_event_job(
             db,
@@ -705,6 +1472,7 @@ def report_ehs_incident(
                 "severity": body.severity,
                 "description": body.description,
                 "event_ts_utc": now.isoformat(),
+                "source_metadata": source_metadata,
             },
             actor=actor,
             now_utc=utcnow(),
@@ -723,9 +1491,15 @@ def report_ehs_incident(
             severity=body.severity,
             description=body.description,
             actor=actor,
-            now_utc=_sim_now(db, plant_id),
+            now_utc=ensure_utc(body.source_ts_utc or _sim_now(db, plant_id)),
             plant_id=plant_id,
             idempotency_key=body.idempotency_key,
+            source_metadata=_source_metadata(
+                body,
+                fallback_source="ehs_portal",
+                source_ts_utc=body.source_ts_utc or _sim_now(db, plant_id),
+                is_synthetic=get_plant(db, plant_id).is_synthetic and actor.is_synthetic_role_switch,
+            ),
         )
         plant = get_plant(db, plant_id)
         return serialize_case_detail(db, case, plant.timezone)
@@ -733,15 +1507,161 @@ def report_ehs_incident(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/ehs/panel/events")
+def ingest_read_only_ehs_panel_event(
+    body: EhsPanelEventRequest,
+    plant_id: str = Depends(resolve_ingestion_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
+) -> JSONResponse:
+    """Queue read-only fire-panel alarm/fault signals; normal signals never clear an EHS hazard."""
+    plant = get_plant(db, plant_id)
+    require_ingestion_scope(actor, "ehs")
+    if actor.auth_mode not in {"oidc", "service_account"} or plant.is_synthetic:
+        raise HTTPException(status_code=403, detail="Panel event intake requires an authenticated live-plant identity.")
+    if actor.role not in {"Production Line Supervisor", "Plant Manager"}:
+        raise HTTPException(status_code=403, detail="Production Line Supervisor or Plant Manager role required for panel event intake.")
+    zone = db.get(Zone, body.zone_id)
+    if not zone or zone.plant_id != plant_id:
+        raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'.")
+
+    severity = {"alarm": "Critical", "fault": "High", "supervisory": "Medium"}[body.signal_kind]
+    incident_type = {
+        "alarm": "Fire panel alarm",
+        "fault": "Fire panel fault",
+        "supervisory": "Fire panel supervisory signal",
+    }[body.signal_kind]
+    source_metadata = _source_metadata(
+        body,
+        fallback_source=f"fire_panel:{body.panel_id}",
+        source_ts_utc=body.source_ts_utc,
+        is_synthetic=False,
+    )
+    job, created, is_conflict = enqueue_event_job(
+        db,
+        plant_id=plant_id,
+        source_domain="ehs",
+        event_type="SAFETY_EMERGENCY" if severity == "Critical" else "SAFETY_HAZARD",
+        idempotency_key=body.idempotency_key,
+        request_payload={
+            "zone_id": body.zone_id,
+            "incident_type": incident_type,
+            "severity": severity,
+            "description": f"Panel {body.panel_id} reported {body.signal_kind}: {body.message}",
+            "event_ts_utc": ensure_utc(body.source_ts_utc).isoformat(),
+            "source_metadata": {**source_metadata, "panel_id": body.panel_id, "signal_kind": body.signal_kind},
+        },
+        actor=actor,
+        now_utc=utcnow(),
+    )
+    if is_conflict:
+        return _conflict_job_response(job, plant.timezone)
+    if created:
+        db.commit()
+    return _accepted_job_response(job, plant.timezone, created=created)
+
+
+@router.post("/ehs/panel/heartbeat")
+def ingest_read_only_ehs_panel_heartbeat(
+    body: EhsPanelHeartbeatRequest,
+    plant_id: str = Depends(resolve_ingestion_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_ingestion_actor),
+) -> dict[str, Any]:
+    """Record fire-panel connectivity only; this pulse is never a normal/clear signal."""
+    plant = get_plant(db, plant_id)
+    require_ingestion_scope(actor, "ehs")
+    if actor.auth_mode not in {"oidc", "service_account"} or plant.is_synthetic:
+        raise HTTPException(status_code=403, detail="Panel heartbeat intake requires an authenticated live-plant identity.")
+    if actor.role not in {"Production Line Supervisor", "Plant Manager"}:
+        raise HTTPException(status_code=403, detail="Production Line Supervisor or Plant Manager role required for panel heartbeat intake.")
+    zone = db.get(Zone, body.zone_id)
+    if not zone or zone.plant_id != plant_id:
+        raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'.")
+    received_at = utcnow()
+    source_ts = ensure_utc(body.source_ts_utc)
+    if source_ts > received_at + timedelta(seconds=30):
+        raise HTTPException(status_code=422, detail="Panel heartbeat timestamp is too far in the future.")
+    if source_ts < received_at - timedelta(minutes=5):
+        raise HTTPException(status_code=422, detail="Panel heartbeat is older than the five-minute delivery window.")
+    _acquire_xact_lock(db, "ehs_panel_heartbeat", f"{plant_id}:{body.panel_id}")
+    current = db.scalar(
+        select(EhsPanelHeartbeat).where(
+            EhsPanelHeartbeat.plant_id == plant_id,
+            EhsPanelHeartbeat.panel_id == body.panel_id,
+        )
+    )
+    if current and current.idempotency_key == body.idempotency_key:
+        same_payload = (
+            current.zone_id == body.zone_id
+            and current.reported_state == body.reported_state
+            and current.source_id == body.source_id
+            and current.source_sequence == body.source_sequence
+            and ensure_utc(current.source_ts_utc) == source_ts
+        )
+        if not same_payload:
+            raise HTTPException(status_code=409, detail="Panel heartbeat idempotency key was reused with a different payload.")
+        return {"status": "duplicate", "panel_id": current.panel_id, "last_seen_at_utc": ensure_utc(current.last_seen_at_utc).isoformat(), "safety_clearance_asserted": False}
+    if current and current.zone_id != body.zone_id:
+        raise HTTPException(status_code=409, detail="Panel zone assignment changed; update the configured panel mapping before sending heartbeat.")
+    if current and current.source_id == body.source_id and current.source_sequence is not None and body.source_sequence is not None and body.source_sequence <= current.source_sequence:
+        raise HTTPException(status_code=409, detail="Panel heartbeat sequence is not newer than the last accepted sequence.")
+    if current and source_ts <= ensure_utc(current.source_ts_utc):
+        raise HTTPException(status_code=409, detail="Out-of-order panel heartbeat rejected.")
+
+    state_changed = current is None or current.reported_state != body.reported_state
+    if current is None:
+        current = EhsPanelHeartbeat(
+            id=str(uuid.uuid4()), plant_id=plant_id, panel_id=body.panel_id, zone_id=body.zone_id,
+            reported_state=body.reported_state, source_id=body.source_id, source_sequence=body.source_sequence,
+            idempotency_key=body.idempotency_key, source_ts_utc=source_ts, last_seen_at_utc=received_at,
+        )
+        db.add(current)
+    else:
+        current.reported_state = body.reported_state
+        current.source_id = body.source_id
+        current.source_sequence = body.source_sequence
+        current.idempotency_key = body.idempotency_key
+        current.source_ts_utc = source_ts
+        current.last_seen_at_utc = received_at
+    if state_changed:
+        log_audit(
+            db,
+            plant_id=plant_id,
+            actor_role=actor.role,
+            actor_name=actor.actor_name,
+            kind="ehs_panel_connectivity_change",
+            message=f"Read-only panel {body.panel_id} connectivity state is {body.reported_state}.",
+            details={"panel_id": body.panel_id, "zone_id": body.zone_id, "reported_state": body.reported_state, "source_id": body.source_id},
+            at_utc=received_at,
+        )
+        live_bus.emit_durable(
+            db,
+            event_type="ehs_panel_connectivity_changed",
+            data={"plant_id": plant_id, "panel_id": body.panel_id, "zone_id": body.zone_id, "reported_state": body.reported_state},
+            plant_id=plant_id,
+        )
+    db.commit()
+    return {
+        "status": "recorded",
+        "panel_id": body.panel_id,
+        "zone_id": body.zone_id,
+        "reported_state": body.reported_state,
+        "last_seen_at_utc": received_at.isoformat(),
+        "safety_clearance_asserted": False,
+        "hazard_clearance_performed": False,
+    }
+
+
 @router.post("/ehs/incidents/{ehs_id}/clear")
 def clear_ehs_incident(
     ehs_id: str,
-    capa_notes: str = "Hazard cleared and CAPA verified by EHS Officer.",
+    capa_notes: str = "Hazard clearance and CAPA completion attested by an authorized person.",
     plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    assert_can_execute(actor.role, "ehs")
+    assert_can_execute(actor.role, "ehs", db=db, plant_id=plant_id)
     inc = db.get(EhsIncident, ehs_id)
     if not inc or inc.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="EHS incident not found for plant")

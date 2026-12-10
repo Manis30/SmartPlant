@@ -82,7 +82,7 @@ export default function EnergyFollowupPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card>
           <CardHeader>
-            <CardTitle>SEC by Line vs Baseline (Active Tariff: {data?.current_tariff?.name} {sym}{data?.current_tariff?.rate_inr_kwh}/kWh)</CardTitle>
+            <CardTitle>SEC by Line vs Baseline (Active Tariff: {data?.current_tariff?.name} {sym}{data?.current_tariff?.rate_per_kwh}/kWh)</CardTitle>
           </CardHeader>
           <CardContent>
             <table className="w-full text-xs">
@@ -170,10 +170,10 @@ export default function EnergyFollowupPage() {
                     </div>
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px]">
-                    <div>Est. Saving: <b>{m.est_kwh} kWh / {sym}{m.est_inr}</b></div>
+                    <div>Est. Saving: <b>{m.est_kwh} kWh / {sym}{m.est_cost}</b></div>
                     <div>Baseline kWh: <b>{m.baseline_kwh ?? "Pending"}</b></div>
                     <div>Post-Action kWh: <b>{m.post_action_kwh ?? "Pending"}</b></div>
-                    <div>Measured Saving: <b className="text-emerald-300">{m.measured_savings_kwh != null ? `${m.measured_savings_kwh} kWh / ${sym}${m.measured_savings_inr}` : "Not verified"}</b></div>
+                    <div>Measured Saving: <b className="text-emerald-300">{m.measured_savings_kwh != null ? `${m.measured_savings_kwh} kWh / ${sym}${m.measured_savings}` : "Not verified"}</b></div>
                     <div>Boundary / Quality: <b>{m.boundary_supported ? "Boundary OK" : "Unsupported"} · {m.quality_passed ? "Quality OK" : "Unverified"}</b></div>
                   </div>
                   <div className="text-[11px] text-muted-foreground">

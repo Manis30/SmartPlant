@@ -309,6 +309,7 @@ def build_resync_payload(
     plant_id: str,
     requested_cursor: int,
     bounds: dict[str, Any],
+    is_synthetic: bool = True,
 ) -> dict[str, Any]:
     return {
         "type": "resync_required",
@@ -325,7 +326,7 @@ def build_resync_payload(
             "Reload snapshot state from /api/v1/operations/board and resume from latest_available_cursor."
         ),
         "ts_utc": utcnow().isoformat(),
-        "synthetic": True,
+        "synthetic": is_synthetic,
     }
 
 

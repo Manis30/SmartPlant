@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.time_utils import ensure_utc, to_plant_local_iso, utcnow
+from app.core.time_utils import ensure_utc, to_plant_local_iso
 from app.models import (
     AgentFinding,
     ApprovalRecord,
@@ -20,7 +20,7 @@ from app.models import (
     LineBaselineSec,
     ProductionLine,
     ProductionOrder,
-    SimulationRun,
+    PayrollSettlement,
     SourceEvent,
     TariffSchedule,
     VerificationRecord,
@@ -30,6 +30,7 @@ from app.models import (
 from app.services.agents.energy_agent import assess_idle_load_with_boundary
 from app.services.agents.workforce_agent import verify_workforce_coverage_recovery
 from app.services.config_service import get_plant
+from app.services.plant_clock import plant_now_utc
 
 
 def _acquire_impact_lock(db: Session, plant_id: str, case_id: str) -> None:
@@ -72,8 +73,7 @@ def recalculate_case_impact_ledger(
     """
     _acquire_impact_lock(db, case.plant_id, case.id)
     plant = get_plant(db, case.plant_id)
-    sim = db.get(SimulationRun, f"SIM-{case.plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
-    ref_utc = ensure_utc(now_utc or (sim.sim_time_utc if sim else utcnow()))
+    ref_utc = ensure_utc(now_utc or plant_now_utc(db, case.plant_id))
     opened_utc = ensure_utc(case.opened_at_utc)
     closed_utc = ensure_utc(case.closed_at_utc) if case.closed_at_utc else None
 
@@ -86,19 +86,34 @@ def recalculate_case_impact_ledger(
     approvals = db.scalars(select(ApprovalRecord).where(ApprovalRecord.case_id == case.id)).all()
     mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
     wf_evals = db.scalars(select(WorkforceCandidateEval).where(WorkforceCandidateEval.case_id == case.id)).all()
+    payroll_settlements = db.scalars(
+        select(PayrollSettlement).where(
+            PayrollSettlement.case_id == case.id,
+            PayrollSettlement.plant_id == case.plant_id,
+            PayrollSettlement.is_synthetic.is_(False),
+        )
+    ).all()
     ehs_incs = db.scalars(select(EhsIncident).where(EhsIncident.case_id == case.id)).all()
 
     affected_line_ids = list(case.affected_lines or [])
     lines = (
         db.scalars(
-            select(ProductionLine).where(ProductionLine.plant_id == case.plant_id, ProductionLine.id.in_(affected_line_ids))
+            select(ProductionLine).where(
+                ProductionLine.plant_id == case.plant_id,
+                ProductionLine.id.in_(affected_line_ids),
+                *([] if plant.is_synthetic else [ProductionLine.is_synthetic.is_(False)]),
+            )
         ).all()
         if affected_line_ids
         else []
     )
     orders = (
         db.scalars(
-            select(ProductionOrder).where(ProductionOrder.plant_id == case.plant_id, ProductionOrder.line_id.in_(affected_line_ids))
+            select(ProductionOrder).where(
+                ProductionOrder.plant_id == case.plant_id,
+                ProductionOrder.line_id.in_(affected_line_ids),
+                *([] if plant.is_synthetic else [ProductionOrder.is_synthetic.is_(False)]),
+            )
         ).all()
         if affected_line_ids
         else []
@@ -209,7 +224,7 @@ def recalculate_case_impact_ledger(
                 "window_end_utc": resume_ts,
                 "source_timestamps": dt_timestamps,
                 "source_record_ids": dt_sources + ([passed_prod_verif.id] if passed_prod_verif else []),
-                "unavailable_reason": "Monetary cost exposure is tracked separately on affected_production_units with ProductionOrder cost basis.",
+                "unavailable_reason": "Contribution margin loss is tracked separately; revenue is not a loss proxy.",
             }
         elif est_downtime_min > 0:
             effective_downtime_min = est_downtime_min
@@ -257,7 +272,7 @@ def recalculate_case_impact_ledger(
     #    - 'measured' ONLY with actual interval production counters
     #    - 'verified' ONLY with defensible baseline + interval counter + recovery measurement
     if lines:
-        order_by_line = {o.line_id: o for o in orders if o.revenue_per_hour_inr and o.revenue_per_hour_inr > 0}
+        order_by_line = {o.line_id: o for o in orders}
         live_loss_uph = round(sum(max(0.0, l.rated_uph - l.units_per_hour_actual) for l in lines), 2)
         bi_loss_uph = float(bi.get("output_loss_uph") or 0.0)
         line_ids_used = [l.id for l in lines]
@@ -325,37 +340,7 @@ def recalculate_case_impact_ledger(
             prod_win_end = None
             prod_method = "Estimated from line rated_uph/hourly capacity x estimated outage duration (no interval production counters)"
 
-        fin_val: float | None = None
-        curr: str | None = None
-        cost_basis: str | None = None
-        prod_unavail_reason: str | None = None
-        cost_order_ids: list[str] = []
-
-        if units_lost is not None and dur_h > 0:
-            rev_per_hr = 0.0
-            for l in lines:
-                ord_rec = order_by_line.get(l.id)
-                if not ord_rec:
-                    continue
-                if l.status == "stopped":
-                    fac = 1.0
-                elif l.output_factor < 1.0:
-                    fac = max(0.0, 1.0 - l.output_factor)
-                elif bi_loss_uph > 0 and l.rated_uph > 0:
-                    fac = min(1.0, max(0.0, bi_loss_uph / max(1.0, sum(ln.rated_uph for ln in lines))))
-                else:
-                    fac = 0.0
-                if fac > 0:
-                    rev_per_hr += ord_rec.revenue_per_hour_inr * fac
-                    cost_order_ids.append(ord_rec.order_code)
-            if cost_order_ids and rev_per_hr > 0:
-                fin_val = round(rev_per_hr * dur_h, 2)
-                curr = plant.currency_code
-                cost_basis = f"ProductionOrder.revenue_per_hour_inr on {', '.join(cost_order_ids)} x loss factor x {dur_h:.2f}h ({prod_stage})"
-            else:
-                prod_unavail_reason = "No active ProductionOrder with revenue_per_hour rate linked to affected lines; financial loss omitted."
-        else:
-            prod_unavail_reason = "Production lines at rated throughput with no interval counter deficit or elapsed outage capacity loss."
+        prod_unavail_reason = None if units_lost is not None else "Production loss is unavailable without an evidenced counter deficit or defensible capacity estimate."
 
         desired["affected_production_units"] = {
             "domain": "production",
@@ -364,15 +349,60 @@ def recalculate_case_impact_ledger(
             "status": prod_stage,
             "value_num": units_lost,
             "unit": "units",
-            "financial_value": fin_val,
-            "currency_code": curr,
-            "cost_basis": cost_basis,
+            "financial_value": None,
+            "currency_code": None,
+            "cost_basis": None,
             "calculation_method": prod_method,
             "window_start_utc": prod_win_start,
             "window_end_utc": prod_win_end,
             "source_timestamps": prod_timestamps,
-            "source_record_ids": sorted(set(line_ids_used + cost_order_ids + counter_src_ids + [s.id for s in src_events[:3]])),
+            "source_record_ids": sorted(set(line_ids_used + [o.order_code for o in orders] + counter_src_ids + [s.id for s in src_events[:3]])),
             "unavailable_reason": prod_unavail_reason,
+        }
+
+        # Revenue per hour is sales throughput, not contribution margin. Only
+        # customer-provided margin with an explicit basis can support a loss value.
+        margin_per_hr = 0.0
+        margin_order_refs: list[str] = []
+        margin_order_codes: list[str] = []
+        for line in lines:
+            order = order_by_line.get(line.id)
+            if not order or order.contribution_margin_per_hour is None or not order.margin_basis_reference:
+                continue
+            if line.status == "stopped":
+                factor = 1.0
+            elif line.output_factor < 1.0:
+                factor = max(0.0, 1.0 - line.output_factor)
+            elif bi_loss_uph > 0 and line.rated_uph > 0:
+                factor = min(1.0, max(0.0, bi_loss_uph / max(1.0, sum(x.rated_uph for x in lines))))
+            else:
+                factor = 0.0
+            if factor > 0:
+                margin_per_hr += order.contribution_margin_per_hour * factor
+                margin_order_refs.append(f"{order.order_code} ({order.margin_basis_reference})")
+                margin_order_codes.append(order.order_code)
+        margin_amount = round(margin_per_hr * dur_h, 2) if margin_order_refs and units_lost is not None and dur_h > 0 else None
+        margin_stage = prod_stage if margin_amount is not None else "unavailable"
+        desired["contribution_margin_loss"] = {
+            "domain": "production",
+            "label": "Estimated Contribution Margin Loss" if margin_amount is not None else "Contribution Margin Loss",
+            "value_stage": margin_stage,
+            "status": margin_stage,
+            "value_num": margin_amount,
+            "unit": plant.currency_code,
+            "financial_value": margin_amount,
+            "currency_code": plant.currency_code if margin_amount is not None else None,
+            "cost_basis": f"Customer-provided contribution margin rates on {', '.join(margin_order_refs)} x loss factor x {dur_h:.2f}h"
+                if margin_amount is not None else None,
+            "calculation_method": "Contribution margin per hour x evidenced line loss factor x production loss duration; stage follows production loss evidence",
+            "window_start_utc": prod_win_start,
+            "window_end_utc": prod_win_end,
+            "source_timestamps": prod_timestamps,
+            "source_record_ids": sorted(set(line_ids_used + margin_order_codes + counter_src_ids)),
+            "unavailable_reason": None if margin_amount is not None else (
+                "No customer-provided contribution margin rate with a basis reference is linked to the affected orders; revenue is not used as a loss proxy."
+                if units_lost is not None else "Production loss duration or quantity is unavailable, so margin loss cannot be calculated."
+            ),
         }
 
     # 3. Workforce staffing coverage & mitigation cost
@@ -388,7 +418,13 @@ def recalculate_case_impact_ledger(
         wf_verif = next((v for v in verifs if v.domain == "workforce" and v.check_category == "workforce_coverage"), None)
         emp_ids = sorted({s.employee_id for s in src_events if s.employee_id})
         emps = (
-            db.scalars(select(Employee).where(Employee.plant_id == case.plant_id, Employee.id.in_(emp_ids))).all()
+            db.scalars(
+                select(Employee).where(
+                    Employee.plant_id == case.plant_id,
+                    Employee.id.in_(emp_ids),
+                    *([] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]),
+                )
+            ).all()
             if emp_ids
             else []
         )
@@ -433,7 +469,8 @@ def recalculate_case_impact_ledger(
         sel_eval = next((w for w in wf_evals if w.selected_for_action), None)
         approved_rec = next((ap for ap in approvals if ap.status == "Approved"), None)
 
-        # Look for actual completed hours + payroll/vendor settlement evidence on WORK_LOG evidence
+        # Human work logs can support measured amounts, but only the authenticated
+        # payroll settlement integration is allowed to advance the amount to verified.
         actual_wf_cost: float | None = None
         actual_wf_hours: float | None = None
         payroll_verified = False
@@ -446,8 +483,19 @@ def recalculate_case_impact_ledger(
                 if hrs is not None and amt is not None and float(hrs) >= 0 and float(amt) >= 0:
                     actual_wf_hours = float(hrs)
                     actual_wf_cost = float(amt)
-                    payroll_verified = bool(p.get("payroll_verified"))
                     actual_cost_ev_ids.append(ev.evidence_code)
+
+        approved_action_ids = {ap.action_id for ap in approvals if ap.status == "Approved" and ap.action_id}
+        completed_approved_codes = {
+            a.action_code for a in actions
+            if a.domain == "workforce" and a.status == "Completed" and a.id in approved_action_ids
+        }
+        settled_rows = [s for s in payroll_settlements if s.action_code in completed_approved_codes]
+        if settled_rows:
+            actual_wf_hours = sum(s.settled_hours for s in settled_rows)
+            actual_wf_cost = sum(s.settled_cost for s in settled_rows)
+            payroll_verified = True
+            actual_cost_ev_ids.extend(s.settlement_id for s in settled_rows)
 
         if wf_actions or sel_eval:
             all_superseded = bool(wf_actions) and all(a.status == "Superseded" for a in wf_actions)
@@ -470,8 +518,8 @@ def recalculate_case_impact_ledger(
                     "unit": plant.currency_code,
                     "financial_value": round(actual_wf_cost, 2),
                     "currency_code": plant.currency_code,
-                    "cost_basis": f"Actual payroll/vendor settlement over {actual_wf_hours:.2f} completed hours",
-                    "calculation_method": "Recorded completed hours x settled payroll/vendor cost evidence",
+                    "cost_basis": f"Authenticated payroll settlement over {actual_wf_hours:.2f} completed hours",
+                    "calculation_method": "Payroll connector settlement amount and hours, linked to completed approved workforce action",
                     "window_start_utc": opened_utc,
                     "window_end_utc": next((ensure_utc(a.completed_at_utc) for a in wf_actions if a.completed_at_utc), ref_utc),
                     "source_timestamps": wf_act_timestamps,
@@ -497,7 +545,7 @@ def recalculate_case_impact_ledger(
                     "unavailable_reason": "Unused draft workforce action was superseded; no actual payroll/vendor hours or financial spend/saving data exists.",
                 }
             elif sel_eval and ot_rate > 0:
-                est_ot = float(sel_eval.est_ot_cost_inr or 0.0)
+                est_ot = float(sel_eval.est_ot_cost or 0.0)
                 desired["staffing_mitigation_cost"] = {
                     "domain": "workforce",
                     "label": "Estimated Workforce Cover Cost",
@@ -553,7 +601,7 @@ def recalculate_case_impact_ledger(
                 "status": "estimated",
                 "value_num": idle.est_kwh,
                 "unit": "kWh",
-                "financial_value": idle.est_inr if has_cost else None,
+                "financial_value": idle.est_cost if has_cost else None,
                 "currency_code": plant.currency_code if has_cost else None,
                 "cost_basis": (
                     f"TariffSchedule '{idle.tariff_name}' @ {idle.tariff_rate} {plant.currency_code}/kWh on {', '.join(idle.meter_boundaries_used)}"
@@ -599,7 +647,7 @@ def recalculate_case_impact_ledger(
             "evaluated_at_utc": ensure_utc(mv.evaluated_at_utc).isoformat() if mv.evaluated_at_utc else None,
         }
         if mv.status == "Verified" and mv.quality_passed and mv.boundary_supported and mv.measured_savings_kwh is not None:
-            has_cost = has_tariff and mv.measured_savings_inr is not None
+            has_cost = has_tariff and mv.measured_savings is not None
             desired[m_key] = {
                 "domain": "energy",
                 "label": f"Verified Energy M&V Savings ({mv.mv_code})",
@@ -607,7 +655,7 @@ def recalculate_case_impact_ledger(
                 "status": "verified",
                 "value_num": float(mv.measured_savings_kwh),
                 "unit": "kWh",
-                "financial_value": float(mv.measured_savings_inr) if has_cost else None,
+                "financial_value": float(mv.measured_savings) if has_cost else None,
                 "currency_code": plant.currency_code if has_cost else None,
                 "cost_basis": "TariffSchedule active rate x verified post-action kWh savings" if has_cost else None,
                 "calculation_method": mv.methodology,
@@ -636,7 +684,7 @@ def recalculate_case_impact_ledger(
                 "unavailable_reason": mv.rejection_reason or "M&V quality or meter boundary check failed.",
             }
         else:
-            has_cost = has_tariff and mv.est_inr is not None and mv.est_inr > 0
+            has_cost = has_tariff and mv.est_cost is not None and mv.est_cost > 0
             desired[m_key] = {
                 "domain": "energy",
                 "label": f"Estimated Pending M&V Savings ({mv.mv_code})",
@@ -644,7 +692,7 @@ def recalculate_case_impact_ledger(
                 "status": "pending",
                 "value_num": float(mv.est_kwh),
                 "unit": "kWh",
-                "financial_value": float(mv.est_inr) if has_cost else None,
+                "financial_value": float(mv.est_cost) if has_cost else None,
                 "currency_code": plant.currency_code if has_cost else None,
                 "cost_basis": "Preliminary tariff-based estimate; excluded from verified savings until M&V passes" if has_cost else None,
                 "calculation_method": mv.methodology,
@@ -741,7 +789,7 @@ def recalculate_case_impact_ledger(
                 source_record_ids=spec["source_record_ids"],
                 unavailable_reason=spec["unavailable_reason"],
                 recalculated_at_utc=ref_utc,
-                is_synthetic=True,
+                is_synthetic=case.is_synthetic,
             )
             db.add(row)
         else:
@@ -761,6 +809,7 @@ def recalculate_case_impact_ledger(
             row.source_record_ids = spec["source_record_ids"]
             row.unavailable_reason = spec["unavailable_reason"]
             row.recalculated_at_utc = ref_utc
+            row.is_synthetic = case.is_synthetic
         result_rows.append(row)
 
     db.flush()
@@ -798,7 +847,7 @@ def serialize_case_impact_ledger(entries: list[CaseImpactEntry], tz: str, curren
         stage: [item for item in items if item["value_stage"] == stage]
         for stage in ("estimated", "measured", "verified", "unavailable")
     }
-    exposure_keys = {"affected_production_units", "staffing_mitigation_cost", "energy_idle_waste"}
+    exposure_keys = {"contribution_margin_loss", "staffing_mitigation_cost", "energy_idle_waste"}
     financial_exposure = {
         stage: round(
             sum(

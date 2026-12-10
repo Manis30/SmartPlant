@@ -20,7 +20,7 @@ interface PlantContextValue {
 const PlantContext = createContext<PlantContextValue | undefined>(undefined);
 
 export function PlantProvider({ children }: { children: React.ReactNode }) {
-  const [role, setRole] = useState<DemoRole>("Shift Lead");
+  const [role, setRole] = useState<DemoRole>("Production Line Supervisor");
   const [plantId, setPlantId] = useState<string>("PL-01");
   const [plants, setPlants] = useState<any[]>([]);
   const [board, setBoard] = useState<any | null>(null);

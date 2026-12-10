@@ -17,7 +17,7 @@ from app.models import (
     TelemetryReading,
     UtilityAsset,
 )
-from app.services.config_service import get_downstream_impact_map, get_num_config, get_threshold_map
+from app.services.config_service import get_downstream_impact_map, get_num_config, get_plant, get_threshold_map
 
 RULE_NAMES = {
     "R1": "Low compressed air pressure",
@@ -153,12 +153,17 @@ def evaluate_sensor_event(
     if not sensor:
         raise ValueError(f"Unknown sensor '{sensor_id}'")
     asset = db.get(UtilityAsset, sensor.asset_id)
+    plant = get_plant(db, plant_id)
     tmap = get_threshold_map(db, plant_id)
     persist_s = int(get_num_config(tmap, "alarm_persistence", 3.0))
 
     recent = db.scalars(
         select(TelemetryReading)
-        .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == sensor_id)
+        .where(
+            TelemetryReading.plant_id == plant_id,
+            TelemetryReading.sensor_id == sensor_id,
+            *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+        )
         .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         .limit(max(persist_s, 5))
     ).all()
@@ -167,19 +172,23 @@ def evaluate_sensor_event(
     q_ok, q_flag, q_detail = check_reading_quality(db, sensor, latest, now_utc, plant_id)
 
     impact = get_downstream_impact_map(db, sensor.asset_id, plant_id)
-    hist_rows = db.scalars(
-        select(MaintenanceHistorySeed)
-        .where(MaintenanceHistorySeed.asset_id == sensor.asset_id)
-        .order_by(MaintenanceHistorySeed.days_ago)
-        .limit(3)
-    ).all()
+    hist_rows = (
+        db.scalars(
+            select(MaintenanceHistorySeed)
+            .where(MaintenanceHistorySeed.asset_id == sensor.asset_id)
+            .order_by(MaintenanceHistorySeed.days_ago)
+            .limit(3)
+        ).all()
+        if plant.is_synthetic
+        else []
+    )
     hist_matches = [
         {
             "id": h.id,
             "days_ago": h.days_ago,
             "fault_type": h.fault_type,
             "downtime_min": h.downtime_min,
-            "cost_inr": h.cost_inr,
+            "cost": h.cost,
         }
         for h in hist_rows
     ]
@@ -202,7 +211,7 @@ def evaluate_sensor_event(
             downstream_assets=impact["assets"],
             probable_cause="Sensor quality invalid — rule evaluation suspended",
             history_matches=hist_matches,
-            owner_role=asset.owner_role if asset else "Maintenance Lead",
+            owner_role=asset.owner_role if asset else "Production Line Supervisor",
         )
 
     good_recent = [r for r in recent if r.quality_flag == "good" and r.value is not None]
@@ -247,7 +256,7 @@ def evaluate_sensor_event(
         downstream_assets=impact["assets"],
         probable_cause=probable_cause,
         history_matches=hist_matches,
-        owner_role=asset.owner_role if asset else "Maintenance Lead",
+        owner_role=asset.owner_role if asset else "Production Line Supervisor",
     )
 
 
@@ -262,6 +271,7 @@ def verify_equipment_recovery(
 
     Returns (passed, blocked_by_stale, checks, explanation).
     """
+    plant = get_plant(db, plant_id)
     tmap = get_threshold_map(db, plant_id)
     stable_s = int(get_num_config(tmap, "utilities_stable_period", 20.0))
     checks: list[dict[str, Any]] = []
@@ -291,12 +301,28 @@ def verify_equipment_recovery(
     for s in target_sensors:
         readings = db.scalars(
             select(TelemetryReading)
-            .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == s.id)
+            .where(
+                TelemetryReading.plant_id == plant_id,
+                TelemetryReading.sensor_id == s.id,
+                *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+            )
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
             .limit(30)
         ).all()
         latest = readings[0] if readings else None
         q_ok, q_flag, q_detail = check_reading_quality(db, s, latest, now_utc, plant_id)
+        active_quality_event = db.scalar(
+            select(DataQualityEvent.id).where(
+                DataQualityEvent.plant_id == plant_id,
+                DataQualityEvent.sensor_id == s.id,
+                DataQualityEvent.blocks_recovery_claim.is_(True),
+                DataQualityEvent.resolved_at_utc.is_(None),
+            ).limit(1)
+        )
+        if active_quality_event:
+            q_ok = False
+            q_flag = "source_quality_alert"
+            q_detail = f"An unresolved data-quality alert blocks recovery verification for {s.id}."
         if not q_ok or latest is None or latest.value is None:
             blocked_stale = True
             all_ok = False

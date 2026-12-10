@@ -91,7 +91,7 @@ export default function ReplayConfigPage() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight">Deterministic Replay Controls & Plant Config ({plantId})</h1>
           <p className="text-xs text-muted-foreground">
-            Replay deterministic disruption variations or adjust plant thresholds, ranking weights, and meter boundaries (Plant Head / System Administrator only).
+            Replay deterministic disruption variations or adjust plant thresholds, ranking weights, and meter boundaries (Plant Manager only).
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.models import AssetDependency, MeterBoundary, Plant, RuleThreshold, TariffSchedule
+from app.models import AssetDependency, MeterBoundary, Plant, PlantActionPolicy, RuleThreshold, TariffSchedule
 
 
 def get_plant(db: Session, plant_id: str = "PL-01") -> Plant:
@@ -13,6 +13,16 @@ def get_plant(db: Session, plant_id: str = "PL-01") -> Plant:
     if not plant:
         raise ValueError(f"Plant '{plant_id}' not found")
     return plant
+
+
+def get_action_policy(db: Session, plant_id: str, action_kind: str) -> PlantActionPolicy | None:
+    return db.scalar(
+        select(PlantActionPolicy).where(
+            PlantActionPolicy.plant_id == plant_id,
+            PlantActionPolicy.action_kind == action_kind,
+            PlantActionPolicy.is_current.is_(True),
+        )
+    )
 
 
 def get_threshold_map(db: Session, plant_id: str = "PL-01") -> dict[str, RuleThreshold]:
@@ -63,10 +73,10 @@ def current_tariff_rate(db: Session, hour_local: int, plant_id: str = "PL-01") -
     for t in tariffs:
         if t.from_hour > t.to_hour:
             if hour_local >= t.from_hour or hour_local < t.to_hour:
-                return t.name, float(t.rate_inr_kwh)
+                return t.name, float(t.rate_per_kwh)
         else:
             if t.from_hour <= hour_local < t.to_hour:
-                return t.name, float(t.rate_inr_kwh)
+                return t.name, float(t.rate_per_kwh)
     return "Normal", 7.9
 
 
@@ -97,7 +107,15 @@ def get_meter_boundary(
 
 def next_prefixed_code(db: Session, column: Any, prefix: str, start: int) -> str:
     """Return a monotonically increasing unique code '<prefix><max+1>' safe across per-plant resets."""
-    codes = db.scalars(select(column)).all()
+    # Identifiers such as case_code are globally unique. Request sessions are
+    # plant-scoped, so this narrow internal scan must see all allocated codes.
+    # A transaction lock prevents simultaneous plants selecting the same ID.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:code_lock, 0))"),
+            {"code_lock": f"smartplant:global_code:{prefix}"},
+        )
+    codes = db.scalars(select(column).execution_options(allow_global_code_scan=True)).all()
     max_num = start - 1
     plen = len(prefix)
     for code in codes:

@@ -11,9 +11,9 @@ from sqlalchemy.orm import Session
 
 from app.adapters.contracts import ADAPTER_CATALOG
 from app.core.config import get_settings
-from app.core.security import ActorContext, resolve_actor, resolve_plant_id
-from app.core.time_utils import to_plant_local_iso
-from app.db.session import SessionLocal, get_db
+from app.core.security import ActorContext, canonical_role, resolve_actor, resolve_plant_id
+from app.core.time_utils import to_plant_local_iso, utcnow
+from app.db.session import SessionLocal, get_db, set_plant_scope
 from app.models import (
     Alarm,
     AppRolePermission,
@@ -23,6 +23,7 @@ from app.models import (
     EnergyBaselineMv,
     IncidentCase,
     Notification,
+    NotificationDelivery,
     Plant,
     ProductionLine,
     ProductionOrder,
@@ -44,11 +45,61 @@ from app.services.event_bus import (
     live_bus,
     serialize_outbox_item,
 )
+from app.services.plant_clock import plant_now_utc
+from app.services.audit_chain import GENESIS_HASH, calculate_event_hash
 from app.services.event_ingest_queue import get_worker_health_summary
+from app.services.data_readiness import assess_plant_data_readiness
 from app.services.recovery_coordinator import compute_plant_value_summary
 from app.services.serializers import serialize_case_summary
 
 router = APIRouter()
+
+
+@router.get("/data-readiness")
+def data_readiness(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Report domain evidence freshness and configuration gaps for the selected plant."""
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
+    return assess_plant_data_readiness(db, plant=plant, now_utc=utcnow())
+
+
+@router.get("/audit/integrity")
+def verify_audit_integrity(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Verify the selected plant's full persisted audit-event hash chain."""
+    events = db.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.plant_id == plant_id)
+        .order_by(AuditEvent.id)
+    ).all()
+    expected_previous = GENESIS_HASH
+    first_invalid_event_id = None
+    checked = 0
+    for event in events:
+        if event.previous_hash != expected_previous or not event.event_hash:
+            first_invalid_event_id = event.id
+            break
+        if calculate_event_hash(event) != event.event_hash:
+            first_invalid_event_id = event.id
+            break
+        expected_previous = event.event_hash
+        checked += 1
+    return {
+        "plant_id": plant_id,
+        "valid": first_invalid_event_id is None,
+        "checked_events": checked,
+        "total_events": len(events),
+        "first_invalid_event_id": first_invalid_event_id,
+        "latest_verified_hash": expected_previous if checked else None,
+    }
 
 
 @router.get("/health")
@@ -59,6 +110,7 @@ def health(
     settings = get_settings()
     requested_pid = (plant_id or "PL-01").strip()[:32]
     plant = db.get(Plant, requested_pid) or db.get(Plant, "PL-01")
+    set_plant_scope(db, plant.id if plant else requested_pid)
     sensor_count = db.scalar(select(func.count(TagMapping.id)).where(TagMapping.plant_id == (plant.id if plant else requested_pid))) or 0
     worker_summary = get_worker_health_summary(db)
     return {
@@ -129,8 +181,21 @@ def list_ingest_workers(
 
 
 @router.get("/plants")
-def list_plants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    plants = db.scalars(select(Plant).order_by(Plant.id)).all()
+def list_plants(
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> list[dict[str, Any]]:
+    # OIDC identities may only discover plants they are entitled to access.
+    # Demo mode retains the plant picker, but exposes only synthetic fixtures.
+    query = select(Plant).order_by(Plant.id)
+    if actor.auth_mode == "oidc":
+        if not actor.allowed_plant_ids:
+            return []
+        query = query.where(Plant.id.in_(actor.allowed_plant_ids))
+    else:
+        query = query.where(Plant.is_synthetic.is_(True))
+        query = query.execution_options(allow_global_code_scan=True)
+    plants = db.scalars(query).all()
     return [
         {
             "id": p.id,
@@ -142,21 +207,31 @@ def list_plants(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "currency_symbol": p.currency_symbol,
             "unit_system": p.unit_system,
             "config_version": p.config_version,
-            "is_synthetic": True,
+            "is_synthetic": p.is_synthetic,
         }
         for p in plants
     ]
 
 
 @router.get("/adapters/contracts")
-def get_adapter_contracts(_actor: ActorContext = Depends(resolve_actor)) -> dict[str, Any]:
+def get_adapter_contracts(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = db.get(Plant, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
     return {
         "advisory_only": True,
-        "synthetic_adapters_active": True,
+        "plant_id": plant_id,
+        "plant_is_synthetic": plant.is_synthetic,
+        "synthetic_development_default": True,
+        "synthetic_adapters_active": plant.is_synthetic,
         "customer_integration_note": (
-            "All connectors currently run against in-memory/PostgreSQL synthetic adapters. "
-            "Production deployment requires read-only OPC-UA/Historian credentials, MES/CMMS/HRMS APIs, "
-            "and customer OIDC SSO configuration."
+            "Synthetic adapters remain the development default. Optional read-only OPC UA, authenticated MES events, "
+            "human EHS reports, workforce event intake, and explicitly requested generic CMMS submission are implemented; "
+            "vendor-specific mappings, HRMS snapshots, and customer OIDC provisioning still require site configuration."
         ),
         "adapters": ADAPTER_CATALOG,
     }
@@ -177,9 +252,15 @@ def _fetch_live_batch_sync(
     limit: int = 100,
 ) -> tuple[list[tuple[int, str]], dict[str, Any] | None]:
     with SessionLocal() as stream_db:
+        plant = stream_db.get(Plant, plant_id)
         bounds = get_outbox_cursor_bounds(stream_db, plant_id=plant_id)
         if is_cursor_expired(bounds, requested_cursor=after_id):
-            return [], build_resync_payload(plant_id=plant_id, requested_cursor=after_id, bounds=bounds)
+            return [], build_resync_payload(
+                plant_id=plant_id,
+                requested_cursor=after_id,
+                bounds=bounds,
+                is_synthetic=plant.is_synthetic if plant else True,
+            )
         rows = fetch_outbox_events(stream_db, plant_id=plant_id, after_id=after_id, limit=limit)
         return [(r.id, format_sse_frame(r)) for r in rows], None
 
@@ -201,7 +282,12 @@ def list_live_events(
         raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
     bounds = get_outbox_cursor_bounds(db, plant_id=plant_id)
     if is_cursor_expired(bounds, requested_cursor=after_id):
-        resync = build_resync_payload(plant_id=plant_id, requested_cursor=after_id, bounds=bounds)
+        resync = build_resync_payload(
+            plant_id=plant_id,
+            requested_cursor=after_id,
+            bounds=bounds,
+            is_synthetic=plant.is_synthetic,
+        )
         return {
             **resync,
             "after_id": after_id,
@@ -229,7 +315,7 @@ def list_live_events(
         "retained_count": bounds["retained_count"],
         "has_more": has_more,
         "items": items,
-        "is_synthetic": True,
+        "is_synthetic": plant.is_synthetic,
     }
 
 
@@ -269,7 +355,12 @@ async def live_stream(
                 return (
                     True,
                     parsed_cursor,
-                    build_resync_payload(plant_id=plant_id, requested_cursor=parsed_cursor, bounds=bounds),
+                    build_resync_payload(
+                        plant_id=plant_id,
+                        requested_cursor=parsed_cursor,
+                        bounds=bounds,
+                        is_synthetic=plant.is_synthetic,
+                    ),
                     bounds,
                 )
             cur = parsed_cursor if parsed_cursor is not None else bounds["latest_available_cursor"]
@@ -366,8 +457,8 @@ def operations_board(
     if not plant:
         raise HTTPException(status_code=404, detail=f"Plant '{plant_id}' not found")
     tz = plant.timezone
-    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
-    sim_utc = sim.sim_time_utc if sim else None
+    sim = db.get(SimulationRun, f"SIM-{plant_id}") if plant.is_synthetic else None
+    sim_utc = plant_now_utc(db, plant_id)
 
     zones = db.scalars(select(Zone).where(Zone.plant_id == plant_id)).all()
     lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id).order_by(ProductionLine.id)).all()
@@ -388,10 +479,25 @@ def operations_board(
     notifications = db.scalars(
         select(Notification).where(Notification.plant_id == plant_id).order_by(desc(Notification.created_at_utc)).limit(20)
     ).all()
+    delivery_by_notification = {
+        row.notification_id: row
+        for row in db.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.plant_id == plant_id,
+                NotificationDelivery.notification_id.in_([item.id for item in notifications] or ["__none__"]),
+            )
+        ).all()
+    }
     dedupe_count = db.scalar(
         select(func.count(SourceEvent.id)).where(
             SourceEvent.plant_id == plant_id,
             SourceEvent.dedupe_status == "suppressed_duplicate",
+        )
+    ) or 0
+    source_sequence_rejections = db.scalar(
+        select(func.count(SourceEvent.id)).where(
+            SourceEvent.plant_id == plant_id,
+            SourceEvent.dedupe_status.in_(["sequence_conflict", "stale_sequence"]),
         )
     ) or 0
     mv_all = db.scalars(
@@ -400,7 +506,7 @@ def operations_board(
         .where(IncidentCase.plant_id == plant_id)
     ).all()
     verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mv_all if m.status == "Verified")
-    verified_inr = sum(m.measured_savings_inr or 0.0 for m in mv_all if m.status == "Verified")
+    verified_value = sum(m.measured_savings or 0.0 for m in mv_all if m.status == "Verified")
     pending_kwh = sum(m.est_kwh for m in mv_all if m.status == "Pending")
 
     # Latest readings for key sensors
@@ -461,17 +567,18 @@ def operations_board(
             "unit_system": plant.unit_system,
             "config_version": plant.config_version,
             "safety_boundary_note": plant.safety_boundary_note,
-            "is_synthetic": True,
+            "is_synthetic": plant.is_synthetic,
         },
-        "actor": {"role": actor.role, "actor_name": actor.actor_name, "is_synthetic_role_switch": True},
+        "actor": {"role": actor.role, "actor_name": actor.actor_name, "is_synthetic_role_switch": actor.is_synthetic_role_switch},
         "simulation": {
-            "scenario_key": sim.scenario_key if sim else "normal_operation",
-            "status": sim.status if sim else "idle",
+            "scenario_key": sim.scenario_key if sim else ("normal_operation" if plant.is_synthetic else "live_data"),
+            "status": sim.status if sim else ("idle" if plant.is_synthetic else "live"),
             "step_index": sim.step_index if sim else 0,
             "live_stream_active": sim.live_stream_active if sim else False,
             "tick_interval_s": sim.tick_interval_s if sim else 5,
             "sim_time_utc": sim_utc.isoformat() if sim_utc else None,
             "sim_time_local": to_plant_local_iso(sim_utc, tz),
+            "clock_mode": "synthetic_replay" if plant.is_synthetic else "wall_clock",
         },
         "value_summary": value_summary,
         "kpis": {
@@ -481,8 +588,9 @@ def operations_board(
             "output_loss_uph": round(total_output_loss, 1),
             "stale_or_bad_signals": stale_count + len(quality_events),
             "duplicates_suppressed": dedupe_count,
+            "source_sequence_rejections": source_sequence_rejections,
             "verified_savings_kwh": round(verified_kwh, 1),
-            "verified_savings_inr": round(verified_inr, 0),
+            "verified_savings": round(verified_value, 0),
             "pending_estimated_kwh": round(pending_kwh, 1),
         },
         "zones": [{"id": z.id, "name": z.name, "kind": z.kind, "gx": z.gx, "gy": z.gy, "line_id": z.line_id} for z in zones],
@@ -503,7 +611,7 @@ def operations_board(
             for l in lines
         ],
         "assets": [
-            {"id": a.id, "name": a.name, "zone_id": a.zone_id, "asset_type": a.asset_type, "state": a.state, "owner_role": a.owner_role}
+            {"id": a.id, "name": a.name, "zone_id": a.zone_id, "asset_type": a.asset_type, "state": a.state, "owner_role": canonical_role(a.owner_role) or a.owner_role}
             for a in assets
         ],
         "orders": [
@@ -514,7 +622,9 @@ def operations_board(
                 "customer_name": o.customer_name,
                 "product_name": o.product_name,
                 "urgency_tier": o.urgency_tier,
-                "revenue_per_hour_inr": o.revenue_per_hour_inr,
+                "revenue_per_hour": o.revenue_per_hour,
+                "contribution_margin_per_hour": o.contribution_margin_per_hour,
+                "margin_basis_reference": o.margin_basis_reference,
                 "due_local": to_plant_local_iso(o.due_utc, tz),
             }
             for o in orders
@@ -561,6 +671,9 @@ def operations_board(
                 "subject": n.subject,
                 "body": n.body,
                 "channel": n.channel,
+                "delivery_status": delivery_by_notification[n.id].status if n.id in delivery_by_notification else "in_app_only",
+                "delivery_error_category": delivery_by_notification[n.id].error_category if n.id in delivery_by_notification else None,
+                "delivered_at_local": to_plant_local_iso(delivery_by_notification[n.id].delivered_at_utc, tz) if n.id in delivery_by_notification else None,
                 "read": n.read,
                 "created_at_local": to_plant_local_iso(n.created_at_utc, tz),
             }

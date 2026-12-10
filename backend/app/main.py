@@ -14,7 +14,7 @@ from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.db.session import SessionLocal, engine
-from app.models import SimulationRun
+from app.models import Plant, SimulationRun
 from app.seed.seeder import seed_plant_data
 from app.services.event_bus import live_bus, prune_live_stream_outbox
 from app.services.event_ingest_queue import (
@@ -22,6 +22,10 @@ from app.services.event_ingest_queue import (
     release_worker_leases,
     upsert_worker_heartbeat,
 )
+from app.services.followthrough import run_followthrough_sweep
+from app.services.notification_delivery import deliver_notification_batch
+from app.services.cmms_delivery import deliver_cmms_work_request_batch
+from app.services.opcua_collector import poll_one_due_opcua_connector
 from app.services.replay_service import tick_live_stream
 
 settings = get_settings()
@@ -37,7 +41,9 @@ def _run_live_tick_sync() -> None:
         if not got_lock:
             return
         active_sims = db.scalars(
-            select(SimulationRun).where(SimulationRun.live_stream_active.is_(True))
+            select(SimulationRun)
+            .join(Plant, Plant.id == SimulationRun.plant_id)
+            .where(SimulationRun.live_stream_active.is_(True), Plant.is_synthetic.is_(True))
         ).all()
         for sim in active_sims:
             tick_live_stream(db, plant_id=sim.plant_id)
@@ -63,6 +69,23 @@ async def _live_stream_loop() -> None:
             )
 
 
+async def _opcua_collector_loop() -> None:
+    """Poll explicitly configured OPC UA connectors without blocking the FastAPI event loop."""
+    consecutive_failures = 0
+    while True:
+        try:
+            await asyncio.to_thread(poll_one_due_opcua_connector)
+            consecutive_failures = 0
+        except Exception as exc:
+            consecutive_failures += 1
+            logger.warning(
+                "OPC UA collector iteration failed (count=%d, error_type=%s)",
+                consecutive_failures,
+                type(exc).__name__,
+            )
+        await asyncio.sleep(min(5.0, max(1.0, float(consecutive_failures))))
+
+
 def _prune_outbox_sync() -> int:
     with SessionLocal() as db:
         res = prune_live_stream_outbox(db)
@@ -78,6 +101,9 @@ async def _event_ingest_worker_loop() -> None:
     worker_id = settings.resolved_worker_id("inproc")
     consecutive_failures = 0
     last_prune_mono = time.monotonic()
+    last_followthrough_mono = 0.0
+    last_notification_mono = 0.0
+    last_cmms_mono = 0.0
     try:
         await asyncio.to_thread(
             upsert_worker_heartbeat,
@@ -110,6 +136,15 @@ async def _event_ingest_worker_loop() -> None:
                     jobs_failed_delta=failed,
                 )
                 now_mono = time.monotonic()
+                if (now_mono - last_followthrough_mono) >= 15:
+                    await asyncio.to_thread(run_followthrough_sweep)
+                    last_followthrough_mono = now_mono
+                if (now_mono - last_notification_mono) >= 2:
+                    await asyncio.to_thread(deliver_notification_batch)
+                    last_notification_mono = now_mono
+                if (now_mono - last_cmms_mono) >= 2:
+                    await asyncio.to_thread(deliver_cmms_work_request_batch)
+                    last_cmms_mono = now_mono
                 if (now_mono - last_prune_mono) >= settings.outbox_prune_interval_seconds:
                     await asyncio.to_thread(_prune_outbox_sync)
                     last_prune_mono = now_mono
@@ -150,13 +185,15 @@ async def lifespan(_app: FastAPI):
         raise RuntimeError(
             "FastAPI cannot start with PROCESS_ROLE=worker; use PROCESS_ROLE=web or all, or run 'python -m app.worker'."
         )
-    with SessionLocal() as db:
-        seed_plant_data(db)
+    if settings.app_env != "production":
+        with SessionLocal() as db:
+            seed_plant_data(db)
 
     live_bus.start_listener(asyncio.get_running_loop())
 
     ticker_task: asyncio.Task | None = None
     ingest_worker_task: asyncio.Task | None = None
+    opcua_collector_task: asyncio.Task | None = None
 
     if settings.live_ticker_enabled:
         ticker_task = asyncio.create_task(_live_stream_loop())
@@ -165,6 +202,7 @@ async def lifespan(_app: FastAPI):
 
     if settings.in_process_worker_enabled:
         ingest_worker_task = asyncio.create_task(_event_ingest_worker_loop())
+        opcua_collector_task = asyncio.create_task(_opcua_collector_loop())
     else:
         logger.info("In-process EventIngestJob worker disabled (PROCESS_ROLE=%s); expecting dedicated worker.", settings.process_role)
 
@@ -177,10 +215,10 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        for task in (ticker_task, ingest_worker_task):
+        for task in (ticker_task, ingest_worker_task, opcua_collector_task):
             if task is not None:
                 task.cancel()
-        for task in (ticker_task, ingest_worker_task):
+        for task in (ticker_task, ingest_worker_task, opcua_collector_task):
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await task

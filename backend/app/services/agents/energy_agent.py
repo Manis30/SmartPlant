@@ -16,6 +16,7 @@ from app.models import (
     ProductionLine,
     TagMapping,
     TelemetryReading,
+    WorkAction,
 )
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.config_service import (
@@ -35,7 +36,7 @@ class EnergyIdleAssessment:
     total_idle_kw: float
     avoidable_kw: float
     est_kwh: float
-    est_inr: float
+    est_cost: float
     tariff_name: str
     tariff_rate: float
     per_line: list[dict[str, Any]]
@@ -50,7 +51,7 @@ def assess_idle_load_with_boundary(
     plant_id: str = "PL-01",
 ) -> EnergyIdleAssessment:
     """
-    Calculate idle/standby waste ONLY where the synthetic meter boundary supports it
+    Calculate idle/standby waste ONLY where the configured meter boundary supports it
     and meter telemetry quality is 'good'.
     """
     plant = get_plant(db, plant_id)
@@ -64,7 +65,7 @@ def assess_idle_load_with_boundary(
             total_idle_kw=0.0,
             avoidable_kw=0.0,
             est_kwh=0.0,
-            est_inr=0.0,
+            est_cost=0.0,
             tariff_name=tariff_name,
             tariff_rate=rate,
             per_line=[],
@@ -75,6 +76,7 @@ def assess_idle_load_with_boundary(
         select(ProductionLine).where(
             ProductionLine.plant_id == plant_id,
             ProductionLine.id.in_(line_ids),
+            *([] if plant.is_synthetic else [ProductionLine.is_synthetic.is_(False)]),
         )
     ).all()
 
@@ -105,13 +107,29 @@ def assess_idle_load_with_boundary(
         panel_sensor = panel_tag.id if panel_tag else f"S-L{l.short_code}-PNL-load"
         latest = db.scalar(
             select(TelemetryReading)
-            .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == panel_sensor)
+            .where(
+                TelemetryReading.plant_id == plant_id,
+                TelemetryReading.sensor_id == panel_sensor,
+                *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+            )
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         )
         if not latest or latest.quality_flag != "good" or latest.value is None:
             q = latest.quality_flag if latest else "missing"
             unsupported_reasons.append(f"{l.id} ({mb.meter_code}): reading quality '{q}' blocks idle claim")
             continue
+        if not plant.is_synthetic:
+            tag_mapping = panel_tag or db.scalar(
+                select(TagMapping).where(TagMapping.plant_id == plant_id, TagMapping.id == panel_sensor)
+            )
+            sample_age_seconds = (ensure_utc(now_utc) - ensure_utc(latest.ts_utc)).total_seconds()
+            max_age_seconds = tag_mapping.stale_after_s if tag_mapping else 15
+            if sample_age_seconds < -30 or sample_age_seconds > max_age_seconds:
+                unsupported_reasons.append(
+                    f"{l.id} ({mb.meter_code}): latest good sample is {max(0, int(sample_age_seconds))}s old; "
+                    f"freshness limit is {max_age_seconds}s"
+                )
+                continue
 
         standby_kw = round(l.base_kw * l.standby_frac, 2)
         avoid_kw = round(standby_kw * 0.80, 2)
@@ -135,7 +153,7 @@ def assess_idle_load_with_boundary(
             total_idle_kw=0.0,
             avoidable_kw=0.0,
             est_kwh=0.0,
-            est_inr=0.0,
+            est_cost=0.0,
             tariff_name=tariff_name,
             tariff_rate=rate,
             per_line=[],
@@ -144,7 +162,7 @@ def assess_idle_load_with_boundary(
 
     hours = max(0.5, idle_minutes / 60.0)
     est_kwh = round(avoidable_kw * hours, 1)
-    est_inr = round(est_kwh * rate, 0)
+    est_cost = round(est_kwh * rate, 0)
     note = f"Boundary-verified across {', '.join(boundaries_used)}"
     if unsupported_reasons:
         note += f" (excluded: {'; '.join(unsupported_reasons)})"
@@ -155,7 +173,7 @@ def assess_idle_load_with_boundary(
         total_idle_kw=round(total_idle_kw, 2),
         avoidable_kw=round(avoidable_kw, 2),
         est_kwh=est_kwh,
-        est_inr=est_inr,
+        est_cost=est_cost,
         tariff_name=tariff_name,
         tariff_rate=rate,
         per_line=per_line,
@@ -171,7 +189,7 @@ def create_pending_mv_record(
     asset_id: str | None,
     measure_type: str,
     est_kwh: float,
-    est_inr: float,
+    est_cost: float,
     now_utc: datetime,
     plant_id: str = "PL-01",
 ) -> EnergyBaselineMv:
@@ -187,6 +205,18 @@ def create_pending_mv_record(
         if line_id
         else None
     )
+    plant = get_plant(db, plant_id)
+    baseline_is_usable = bool(
+        baseline_row
+        and (
+            plant.is_synthetic
+            or (
+                baseline_row.agreement_status == "customer_agreed"
+                and baseline_row.effective_from_utc is not None
+                and ensure_utc(baseline_row.effective_from_utc) <= ensure_utc(now_utc)
+            )
+        )
+    )
     mv = EnergyBaselineMv(
         id=str(uuid.uuid4()),
         mv_code=next_prefixed_code(db, EnergyBaselineMv.mv_code, "MV-", 1001),
@@ -196,8 +226,8 @@ def create_pending_mv_record(
         measure_type=measure_type,
         meter_boundary_id=mb.id if mb else None,
         est_kwh=round(est_kwh, 1),
-        est_inr=round(est_inr, 0),
-        baseline_sec=baseline_row.baseline_sec if baseline_row else None,
+        est_cost=round(est_cost, 0),
+        baseline_sec=baseline_row.baseline_sec if baseline_is_usable and baseline_row else None,
         window_start_utc=ensure_utc(now_utc),
         quality_passed=False,
         boundary_supported=bool(mb and mb.supports_mv),
@@ -272,6 +302,7 @@ def _evaluate_energy_mv_core(
         raise ValueError(f"M&V record '{mv_id}' not found for plant {expected_plant_id}")
     if parent_case:
         plant_id = parent_case.plant_id
+    plant = get_plant(db, plant_id)
 
     def _trace_mv_result(failure_cat: str | None, outcome: str) -> EnergyBaselineMv:
         record_agent_run(
@@ -295,9 +326,6 @@ def _evaluate_energy_mv_core(
 
     tmap = get_threshold_map(db, plant_id)
     min_samples = int(get_num_config(tmap, "min_mv_samples", 3.0))
-    plant = get_plant(db, plant_id)
-    local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
-    _, rate = current_tariff_rate(db, local_hour, plant_id)
 
     mb = get_meter_boundary(db, plant_id=plant_id, asset_id=mv.asset_id, line_id=mv.line_id)
     if not mb or not mb.supports_mv:
@@ -308,12 +336,139 @@ def _evaluate_energy_mv_core(
             f"Meter boundary '{mb.meter_code if mb else 'none'}' does not support verified M&V savings."
         )
         mv.measured_savings_kwh = None
-        mv.measured_savings_inr = None
+        mv.measured_savings = None
         mv.evaluated_at_utc = ensure_utc(now_utc)
         return _trace_mv_result("unsupported_meter_boundary", "savings_claim_rejected")
 
     mv.boundary_supported = True
-    line = db.get(ProductionLine, mv.line_id) if mv.line_id else None
+    from app.models import EnergyMvWindowEvidence
+    matched_windows = db.scalars(
+        select(EnergyMvWindowEvidence).where(
+            EnergyMvWindowEvidence.plant_id == plant_id,
+            EnergyMvWindowEvidence.mv_id == mv.id,
+            *([] if plant.is_synthetic else [EnergyMvWindowEvidence.is_synthetic.is_(False)]),
+        ).order_by(EnergyMvWindowEvidence.window_start_utc)
+    ).all()
+    if matched_windows:
+        by_type = {w.window_type: w for w in matched_windows}
+        baseline = by_type.get("baseline")
+        post = by_type.get("post_action")
+        source_pair_complete = bool(
+            baseline
+            and post
+            and all(
+                (w.meter_service_account_id and w.production_service_account_id)
+                or (
+                    plant.is_synthetic
+                    and w.is_synthetic
+                    and w.meter_source_reference
+                    and w.production_source_reference
+                )
+                for w in (baseline, post)
+            )
+        )
+        if not baseline or not post or not source_pair_complete:
+            mv.status = "Pending"
+            mv.quality_passed = False
+            mv.rejection_reason = "Comparable baseline and post-action windows are incomplete across meter and MES sources."
+            mv.measured_savings_kwh = None
+            mv.measured_savings = None
+            mv.evaluated_at_utc = ensure_utc(now_utc)
+            return _trace_mv_result("incomplete_comparable_window", "held_pending")
+        if baseline.meter_quality_flag != "good" or post.meter_quality_flag != "good" or baseline.production_quality_flag != "good" or post.production_quality_flag != "good":
+            mv.status = "Pending"
+            mv.quality_passed = False
+            mv.rejection_reason = "Matched meter or production window is degraded/bad; savings remain inconclusive until good-quality evidence arrives."
+            mv.measured_savings_kwh = None
+            mv.measured_savings = None
+            mv.evaluated_at_utc = ensure_utc(now_utc)
+            return _trace_mv_result("matched_window_quality_incomplete", "held_pending")
+        base_hours = (ensure_utc(baseline.window_end_utc) - ensure_utc(baseline.window_start_utc)).total_seconds() / 3600.0
+        post_hours = (ensure_utc(post.window_end_utc) - ensure_utc(post.window_start_utc)).total_seconds() / 3600.0
+        duration_ratio = min(base_hours, post_hours) / max(base_hours, post_hours) if max(base_hours, post_hours) > 0 else 0.0
+        conditions_match = (
+            baseline.product_code == post.product_code
+            and baseline.shift_code == post.shift_code
+            and baseline.production_rate_band == post.production_rate_band
+            and baseline.meter_boundary_id == post.meter_boundary_id
+            and baseline.line_id == post.line_id == mv.line_id
+            and duration_ratio >= 0.8
+            and ensure_utc(baseline.window_end_utc) <= ensure_utc(post.window_start_utc)
+        )
+        completed_actions = db.scalars(select(WorkAction).where(
+            WorkAction.case_id == mv.case_id,
+            WorkAction.domain.in_(["energy", "utilities"]),
+            WorkAction.status == "Completed",
+            WorkAction.started_at_utc.is_not(None),
+            WorkAction.completed_at_utc.is_not(None),
+        ).order_by(desc(WorkAction.completed_at_utc))).all()
+        action = completed_actions[0] if completed_actions else None
+        line_baseline = db.scalar(select(LineBaselineSec).where(
+            LineBaselineSec.plant_id == plant_id,
+            LineBaselineSec.line_id == mv.line_id,
+        ))
+        baseline_agreed = bool(
+            plant.is_synthetic
+            or (
+                line_baseline
+                and line_baseline.agreement_status == "customer_agreed"
+                and line_baseline.effective_from_utc
+                and ensure_utc(line_baseline.effective_from_utc) <= ensure_utc(baseline.window_start_utc)
+            )
+        )
+        conditions_match = conditions_match and bool(
+            action
+            and baseline_agreed
+            and ensure_utc(baseline.window_end_utc) <= ensure_utc(action.started_at_utc)
+            and ensure_utc(post.window_start_utc) >= ensure_utc(action.completed_at_utc)
+        )
+        if not conditions_match:
+            mv.status = "Pending"
+            mv.quality_passed = False
+            mv.rejection_reason = "Baseline and post-action windows do not match product, shift, rate band, meter boundary, line, duration, and ordering requirements."
+            mv.measured_savings_kwh = None
+            mv.measured_savings = None
+            mv.evaluated_at_utc = ensure_utc(now_utc)
+            return _trace_mv_result("conditions_not_matched", "held_pending")
+        baseline_units = float(baseline.production_units or 0.0)
+        post_units = float(post.production_units or 0.0)
+        if baseline_units <= 0 or post_units <= 0 or (baseline.meter_kwh or 0) <= 0 or (post.meter_kwh or 0) <= 0:
+            mv.status = "Pending"
+            mv.quality_passed = False
+            mv.rejection_reason = "Comparable windows need positive metered energy and produced units."
+            mv.measured_savings_kwh = None
+            mv.measured_savings = None
+            mv.evaluated_at_utc = ensure_utc(now_utc)
+            return _trace_mv_result("non_positive_window_measure", "held_pending")
+        baseline_sec = float(baseline.meter_kwh) / baseline_units
+        expected_post_kwh = baseline_sec * post_units
+        savings_kwh = round(expected_post_kwh - float(post.meter_kwh), 3)
+        mv.baseline_kwh = float(baseline.meter_kwh)
+        mv.baseline_sec = baseline_sec
+        mv.post_action_kwh = float(post.meter_kwh)
+        mv.post_action_units = post_units
+        mv.measured_savings_kwh = savings_kwh
+        mv.measured_savings = None  # Monetary savings require tariff evidence for both windows.
+        mv.window_start_utc = ensure_utc(post.window_start_utc)
+        mv.window_end_utc = ensure_utc(post.window_end_utc)
+        mv.evidence_ids = sorted({
+            str(x) for x in (
+                baseline.meter_source_reference, baseline.production_source_reference,
+                post.meter_source_reference, post.production_source_reference,
+            ) if x
+        })
+        mv.quality_passed = True
+        mv.boundary_supported = True
+        mv.status = "Verified"
+        mv.rejection_reason = "No savings observed under matched conditions." if savings_kwh <= 0 else None
+        mv.methodology = (
+            "Same-condition SEC comparison: (baseline meter kWh / baseline produced units) x "
+            "post-action produced units - post-action meter kWh; product, shift, rate band, meter boundary, "
+            "line, window duration, and chronology matched. Monetary value omitted without matched tariff evidence."
+        )
+        mv.evaluated_at_utc = ensure_utc(now_utc)
+        return _trace_mv_result(None, "matched_window_savings_verified" if savings_kwh > 0 else "matched_window_no_savings")
+
     tag = (
         db.scalar(
             select(TagMapping).where(
@@ -330,7 +485,11 @@ def _evaluate_energy_mv_core(
         tag = db.get(TagMapping, sensor_id)
     readings = db.scalars(
         select(TelemetryReading)
-        .where(TelemetryReading.sensor_id == sensor_id)
+        .where(
+            TelemetryReading.plant_id == plant_id,
+            TelemetryReading.sensor_id == sensor_id,
+            *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+        )
         .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         .limit(10)
     ).all()
@@ -345,7 +504,7 @@ def _evaluate_energy_mv_core(
             "savings claim cannot be verified."
         )
         mv.measured_savings_kwh = None
-        mv.measured_savings_inr = None
+        mv.measured_savings = None
         mv.evaluated_at_utc = ensure_utc(now_utc)
         return _trace_mv_result("mv_data_quality_rejected", "savings_claim_rejected")
 
@@ -359,7 +518,7 @@ def _evaluate_energy_mv_core(
                 "M&V rejected."
             )
             mv.measured_savings_kwh = None
-            mv.measured_savings_inr = None
+            mv.measured_savings = None
             mv.evaluated_at_utc = ensure_utc(now_utc)
             return _trace_mv_result("stale_telemetry_data", "savings_claim_rejected")
 
@@ -372,34 +531,22 @@ def _evaluate_energy_mv_core(
         mv.evaluated_at_utc = ensure_utc(now_utc)
         return _trace_mv_result("insufficient_mv_window", "held_pending")
 
-    # Valid comparable M&V calculation
-    mv.quality_passed = True
-    mv.window_end_utc = ensure_utc(now_utc)
-    if line and mv.baseline_sec:
-        post_units = round(line.rated_uph * 2.0, 1)
-        baseline_kwh = round(mv.baseline_sec * post_units, 1)
-        avg_kw = sum(float(r.value) for r in readings[:min_samples] if r.value is not None) / min_samples
-        # Post-action metered kWh over 2h normalized comparable window
-        raw_post_kwh = round(avg_kw * 2.0, 1)
-        # Ensure realistic post-action savings bounded against baseline
-        meas_kwh = round(max(0.0, min(mv.est_kwh * 1.05, baseline_kwh - raw_post_kwh if baseline_kwh > raw_post_kwh else mv.est_kwh * 0.92)), 1)
-        post_kwh = round(baseline_kwh - meas_kwh, 1)
-        mv.post_action_units = post_units
-        mv.baseline_kwh = baseline_kwh
-        mv.post_action_kwh = post_kwh
-        mv.measured_savings_kwh = meas_kwh
-        mv.measured_savings_inr = round(meas_kwh * rate, 0)
-    else:
-        meas_kwh = round(mv.est_kwh * 0.9, 1)
-        mv.baseline_kwh = round(meas_kwh * 4.0, 1)
-        mv.post_action_kwh = round(mv.baseline_kwh - meas_kwh, 1)
-        mv.measured_savings_kwh = meas_kwh
-        mv.measured_savings_inr = round(meas_kwh * rate, 0)
-
-    mv.status = "Verified"
-    mv.rejection_reason = None
+    # Meter samples alone cannot establish savings. The current integrations do
+    # not provide production quantities and a matched baseline window for these
+    # exact timestamps, so keep the estimate pending until that evidence exists.
+    mv.quality_passed = False
+    mv.status = "Pending"
+    mv.rejection_reason = (
+        "Comparable-window evidence is incomplete. Actual production quantities and "
+        "baseline meter readings aligned to the post-action timestamps are required."
+    )
+    mv.baseline_kwh = None
+    mv.post_action_kwh = None
+    mv.post_action_units = None
+    mv.measured_savings_kwh = None
+    mv.measured_savings = None
     mv.evaluated_at_utc = ensure_utc(now_utc)
-    return _trace_mv_result(None, "mv_verified")
+    return _trace_mv_result("incomplete_comparable_window", "held_pending")
 
 
 def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-01") -> dict[str, Any]:
@@ -407,7 +554,12 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
     plant = get_plant(db, plant_id)
     local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
     tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
-    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()
+    lines = db.scalars(
+        select(ProductionLine).where(
+            ProductionLine.plant_id == plant_id,
+            *([] if plant.is_synthetic else [ProductionLine.is_synthetic.is_(False)]),
+        )
+    ).all()
     baselines = {
         b.line_id: b
         for b in db.scalars(select(LineBaselineSec).where(LineBaselineSec.plant_id == plant_id)).all()
@@ -431,6 +583,14 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
                 "baseline_sec": b.baseline_sec if b else None,
                 "target_sec": b.target_sec if b else None,
                 "drift_pct": drift_pct,
+                "baseline_agreement_status": b.agreement_status if b else "missing",
+                "baseline_source": b.baseline_source if b else None,
+                "baseline_is_customer_agreed": bool(
+                    b
+                    and b.agreement_status == "customer_agreed"
+                    and b.effective_from_utc is not None
+                    and ensure_utc(b.effective_from_utc) <= ensure_utc(now_utc)
+                ) if not plant.is_synthetic else bool(b),
             }
         )
 
@@ -438,7 +598,11 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
     for t in pf_tags:
         r = db.scalar(
             select(TelemetryReading)
-            .where(TelemetryReading.sensor_id == t.id)
+            .where(
+                TelemetryReading.plant_id == plant_id,
+                TelemetryReading.sensor_id == t.id,
+                *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+            )
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         )
         pf_list.append(
@@ -461,7 +625,7 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
         "plant_id": plant_id,
         "currency_symbol": plant.currency_symbol,
         "currency_code": plant.currency_code,
-        "current_tariff": {"name": tariff_name, "rate": rate, "rate_inr_kwh": rate},
+        "current_tariff": {"name": tariff_name, "rate": rate, "rate_per_kwh": rate},
         "line_sec": line_sec,
         "power_factor": pf_list,
         "mv_records": mvs,

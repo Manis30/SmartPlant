@@ -82,7 +82,7 @@ class DomoAIClient:
         }
         prompt = (
             f"Purpose: {purpose}\n"
-            f"All numbers and statuses below are authoritative synthetic system outputs. "
+            f"All numbers and statuses below are authoritative SmartPlant system outputs; respect the supplied synthetic/live provenance. "
             f"Do not invent metrics or approve actions.\n"
             f"Context: {safe_context}"
         )

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ReplayStartRequest(BaseModel):
@@ -18,6 +19,7 @@ class LiveStreamRequest(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     decision: Literal["approve", "revise", "reject", "escalate"]
     comment: str = Field(default="", max_length=1000)
+    approval_id: str | None = Field(default=None, max_length=36)
 
 
 class ActionUpdateRequest(BaseModel):
@@ -26,7 +28,34 @@ class ActionUpdateRequest(BaseModel):
     evidence_desc: str | None = Field(default=None, max_length=500)
 
 
-class UtilityInjectRequest(BaseModel):
+class CommitmentUpdateRequest(BaseModel):
+    operation: Literal["accept", "complete", "reschedule"]
+    due_utc: datetime | None = None
+    evidence: str | None = Field(default=None, min_length=3, max_length=1000)
+
+    @field_validator("due_utc")
+    @classmethod
+    def _require_due_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
+            raise ValueError("due_utc must include a timezone offset.")
+        return value
+
+
+class SourceEnvelope(BaseModel):
+    source_id: str | None = Field(default=None, min_length=1, max_length=120)
+    source_sequence: int | None = Field(default=None, ge=0)
+    schema_version: int = Field(default=1, ge=1)
+    source_ts_utc: datetime | None = None
+
+    @field_validator("source_ts_utc")
+    @classmethod
+    def _require_source_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
+            raise ValueError("source_ts_utc must include a timezone offset.")
+        return value
+
+
+class UtilityInjectRequest(SourceEnvelope):
     sensor_id: str = "S-AC-01-press"
     values: list[float | None] = Field(default_factory=lambda: [4.65, 4.60, 4.55])
     quality_flag: Literal["good", "stale", "missing", "out_of_range", "comms_loss"] = "good"
@@ -34,7 +63,7 @@ class UtilityInjectRequest(BaseModel):
     idempotency_key: str | None = None
 
 
-class WorkforceAbsenceRequest(BaseModel):
+class WorkforceAbsenceRequest(SourceEnvelope):
     employee_id: str
     reason: str = Field(default="Unplanned sick leave (synthetic)", max_length=300)
     idempotency_key: str | None = None
@@ -44,7 +73,7 @@ class WorkforceAbsenceRequest(BaseModel):
     category: str | None = Field(default=None, max_length=48)
 
 
-class WorkforceChangeEventRequest(BaseModel):
+class WorkforceChangeEventRequest(SourceEnvelope):
     event_type: Literal[
         "absence",
         "separation",
@@ -74,19 +103,84 @@ class WorkforceChangeEventRequest(BaseModel):
         return v
 
 
-class EnergyTriggerRequest(BaseModel):
+class EnergyTriggerRequest(SourceEnvelope):
     measure_type: Literal["standby_cut", "air_leak_repair", "tou_shift", "pf_correction"] = "tou_shift"
     line_id: str | None = "LN-C"
     asset_id: str | None = "AC-01"
     idempotency_key: str | None = None
 
 
-class EhsReportRequest(BaseModel):
+class ProductionContextEventRequest(SourceEnvelope):
+    source_id: str = Field(..., min_length=1, max_length=120)
+    source_ts_utc: datetime
+    idempotency_key: str = Field(..., min_length=1, max_length=160)
+    line_id: str = Field(..., min_length=1, max_length=32)
+    status: Literal["running", "degraded", "stopped"] | None = None
+    units_per_hour_actual: float | None = Field(default=None, ge=0, le=1_000_000)
+    output_factor: float | None = Field(default=None, ge=0, le=2)
+    status_reason: str | None = Field(default=None, max_length=500)
+    order_code: str | None = Field(default=None, min_length=1, max_length=64)
+    completed_qty: int | None = Field(default=None, ge=0, le=2_000_000_000)
+    order_urgency_tier: Literal["Critical", "High", "Standard"] | None = None
+
+    @model_validator(mode="after")
+    def _require_update(self) -> "ProductionContextEventRequest":
+        if all(
+            value is None
+            for value in (
+                self.status,
+                self.units_per_hour_actual,
+                self.output_factor,
+                self.status_reason,
+                self.completed_qty,
+                self.order_urgency_tier,
+            )
+        ):
+            raise ValueError("At least one production line or order field must be provided.")
+        if (self.completed_qty is not None or self.order_urgency_tier is not None) and not self.order_code:
+            raise ValueError("order_code is required when updating order progress or urgency.")
+        return self
+
+
+class EhsReportRequest(SourceEnvelope):
     zone_id: str = "Z01"
     incident_type: str = Field(default="Slip / Coolant Spill Hazard", max_length=120)
     severity: Literal["Low", "Medium", "High", "Critical"] = "High"
     description: str = Field(..., min_length=3, max_length=1000)
     idempotency_key: str | None = None
+
+
+class EhsPanelEventRequest(SourceEnvelope):
+    source_id: str = Field(..., min_length=1, max_length=120)
+    source_ts_utc: datetime
+    idempotency_key: str = Field(..., min_length=1, max_length=160)
+    panel_id: str = Field(..., min_length=1, max_length=64)
+    zone_id: str = Field(..., min_length=1, max_length=32)
+    signal_kind: Literal["alarm", "fault", "supervisory"]
+    message: str = Field(default="Read-only fire panel event", min_length=3, max_length=300)
+
+    @field_validator("source_ts_utc")
+    @classmethod
+    def _require_panel_timestamp_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("source_ts_utc must include an explicit timezone offset.")
+        return value
+
+
+class EhsPanelHeartbeatRequest(SourceEnvelope):
+    source_id: str = Field(..., min_length=1, max_length=120)
+    source_ts_utc: datetime
+    idempotency_key: str = Field(..., min_length=1, max_length=160)
+    panel_id: str = Field(..., min_length=1, max_length=64)
+    zone_id: str = Field(..., min_length=1, max_length=32)
+    reported_state: Literal["connected", "communication_fault"]
+
+    @field_validator("source_ts_utc")
+    @classmethod
+    def _require_heartbeat_timestamp_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("source_ts_utc must include an explicit timezone offset.")
+        return value
 
 
 class ThresholdUpdateRequest(BaseModel):
@@ -107,6 +201,112 @@ class PriorityWeightsRequest(BaseModel):
 class MeterBoundaryUpdateRequest(BaseModel):
     supports_idle_calc: bool
     supports_mv: bool
+
+
+class CustomerAgreedBaselineRequest(BaseModel):
+    baseline_sec: float = Field(gt=0, le=3600)
+    target_sec: float = Field(gt=0, le=3600)
+    evidence_reference: str = Field(min_length=3, max_length=512)
+    effective_from_utc: datetime
+
+    @field_validator("evidence_reference")
+    @classmethod
+    def _require_evidence_reference(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise ValueError("evidence_reference must identify a customer-approved source.")
+        return cleaned
+
+    @field_validator("effective_from_utc")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("effective_from_utc must include a timezone offset.")
+        return value
+
+
+class PlantActionPolicyUpdateRequest(BaseModel):
+    tier: int = Field(ge=0, le=4)
+    approver_roles: list[str] = Field(default_factory=list, max_length=8)
+    undo_window_seconds: int = Field(default=0, ge=0, le=86400)
+    change_reason: str = Field(..., min_length=5, max_length=500)
+
+
+class ConnectorTagMappingRequest(BaseModel):
+    sensor_id: str = Field(..., min_length=1, max_length=64)
+    node_id: str = Field(..., min_length=3, max_length=256)
+
+    @field_validator("node_id")
+    @classmethod
+    def _validate_node_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value.startswith(("i=", "s=", "g=", "b=", "ns=")):
+            raise ValueError("node_id must be an OPC UA NodeId such as 'ns=2;s=Compressor.Pressure'.")
+        return value
+
+
+class OpcUaConnectorUpdateRequest(BaseModel):
+    name: str = Field(default="OT Historian", min_length=2, max_length=80)
+    enabled: bool = True
+    endpoint_url: str = Field(..., min_length=12, max_length=512)
+    poll_interval_seconds: int = Field(default=5, ge=2, le=300)
+    timeout_seconds: int = Field(default=5, ge=1, le=30)
+    security_policy: Literal["Basic256Sha256", "Aes128_Sha256_RsaOaep", "Aes256_Sha256_RsaPss"] = "Basic256Sha256"
+    security_mode: Literal["Sign", "SignAndEncrypt"] = "SignAndEncrypt"
+    username_env_var: str | None = Field(default=None, pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    password_env_var: str | None = Field(default=None, pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    client_certificate_env_var: str | None = Field(default=None, pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    private_key_env_var: str | None = Field(default=None, pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    server_certificate_env_var: str | None = Field(default=None, pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    tag_mappings: list[ConnectorTagMappingRequest] = Field(default_factory=list, max_length=500)
+    change_reason: str = Field(..., min_length=5, max_length=500)
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def _validate_endpoint(cls, value: str) -> str:
+        value = value.strip()
+        parsed = urlparse(value)
+        if parsed.scheme != "opc.tcp" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("endpoint_url must be an opc.tcp://host:port URL without embedded credentials, query, or fragment.")
+        return value
+
+    @field_validator("tag_mappings")
+    @classmethod
+    def _validate_unique_tag_mappings(cls, values: list[ConnectorTagMappingRequest]) -> list[ConnectorTagMappingRequest]:
+        sensors = [row.sensor_id for row in values]
+        if len(sensors) != len(set(sensors)):
+            raise ValueError("Each sensor_id may appear only once in tag_mappings.")
+        return values
+
+    @model_validator(mode="after")
+    def _validate_credential_references(self) -> "OpcUaConnectorUpdateRequest":
+        if bool(self.username_env_var) != bool(self.password_env_var):
+            raise ValueError("Username and password environment variable references must be configured together.")
+        cert_refs = [self.client_certificate_env_var, self.private_key_env_var, self.server_certificate_env_var]
+        if any(cert_refs) and not all(cert_refs):
+            raise ValueError("Client certificate, private key, and server certificate references must be configured together.")
+        if self.enabled and not all(cert_refs):
+            raise ValueError("Enabled OPC UA connectors require client certificate, private key, and server certificate references.")
+        if self.enabled and not self.tag_mappings:
+            raise ValueError("At least one tag mapping is required before enabling an OPC UA connector.")
+        return self
+
+
+class TeamsNotificationRouteUpdateRequest(BaseModel):
+    enabled: bool = True
+    webhook_env_var: str = Field(..., pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    change_reason: str = Field(..., min_length=5, max_length=500)
+
+
+class CmmsRouteUpdateRequest(BaseModel):
+    endpoint_url: str = Field(..., min_length=12, max_length=512)
+    bearer_token_env_var: str = Field(..., pattern=r"^SMARTPLANT_[A-Z0-9_]+$", max_length=96)
+    enabled: bool = True
+    change_reason: str = Field(..., min_length=5, max_length=500)
+
+
+class CmmsResubmissionRequest(BaseModel):
+    reason: str = Field(..., min_length=5, max_length=500)
 
 
 class CopilotChatRequest(BaseModel):

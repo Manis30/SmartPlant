@@ -103,6 +103,14 @@ def record_agent_run(
     safe_tools = sorted({t for t in (permitted_tools_used or []) if t in ALLOWED_DIGITAL_TOOLS})
     safe_ev = list(dict.fromkeys(str(e) for e in (evidence_ids or []) if e))
     safe_rec = list(dict.fromkeys(str(r) for r in (recommendation_ids or []) if r))
+    plant = db.get(Plant, plant_id)
+    origin_is_synthetic = bool(plant.is_synthetic) if plant else True
+    source_event = db.get(SourceEvent, source_event_id) if source_event_id else None
+    case = db.get(IncidentCase, case_id) if case_id else None
+    if source_event is not None:
+        origin_is_synthetic = source_event.is_synthetic
+    elif case is not None:
+        origin_is_synthetic = case.is_synthetic
 
     row = AgentExecutionRun(
         id=run_id or str(uuid.uuid4()),
@@ -127,7 +135,7 @@ def record_agent_run(
         retry_count=max(0, int(retry_count)),
         retry_or_fallback_outcome=retry_or_fallback_outcome[:96] if retry_or_fallback_outcome else None,
         summary=_sanitize_summary(summary),
-        is_synthetic=True,
+        is_synthetic=origin_is_synthetic,
     )
     db.add(row)
     db.flush()
@@ -315,5 +323,5 @@ def get_agent_execution_trace(
             "total_pages": max(1, math.ceil(total / safe_size)) if total > 0 else 1,
             "order_by": "started_at_utc DESC, id ASC",
         },
-        "is_synthetic": True,
+        "is_synthetic": plant.is_synthetic,
     }

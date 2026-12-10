@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,7 +33,7 @@ class IncidentCase(Base):
     business_impact: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
 
     # Ownership & SLA
-    owner_role: Mapped[str] = mapped_column(String(64), default="Maintenance Lead")
+    owner_role: Mapped[str] = mapped_column(String(64), default="Production Line Supervisor")
     owner_name: Mapped[str] = mapped_column(String(120), default="Unassigned")
     ack_status: Mapped[str] = mapped_column(String(32), default="Pending")  # Pending, Acknowledged, Breached
     ack_due_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -111,10 +111,14 @@ class ApprovalRecord(Base):
             unique=True,
             postgresql_where=text("status IN ('Pending', 'Approved')"),
         ),
+        Index("ix_approvals_action_status", "action_id", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    action_id: Mapped[str | None] = mapped_column(ForeignKey("work_actions.id"), nullable=True, index=True)
+    plan_snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    policy_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     plan_version: Mapped[int] = mapped_column(Integer, default=1)
     level: Mapped[int] = mapped_column(Integer, default=0)
     action_scope: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -168,11 +172,58 @@ class WorkAction(Base):
     status: Mapped[str] = mapped_column(String(32), default="Pending Approval", index=True)
     notes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    depends_on_action_ids: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     started_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     due_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class ActionCommitment(Base):
+    __tablename__ = "action_commitments"
+    __table_args__ = (
+        Index("uq_action_commitments_action", "work_action_id", unique=True),
+        Index("ix_action_commitments_due", "status", "due_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    work_action_id: Mapped[str] = mapped_column(ForeignKey("work_actions.id"), nullable=False)
+    owner_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    requested_due_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="Requested", index=True)
+    last_chased_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    chase_count: Mapped[int] = mapped_column(Integer, default=0)
+    completion_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CmmsWorkRequestDraft(Base):
+    __tablename__ = "cmms_work_request_drafts"
+    __table_args__ = (Index("uq_cmms_work_request_draft_action", "work_action_id", unique=True),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    work_action_id: Mapped[str] = mapped_column(ForeignKey("work_actions.id"), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="prepared", nullable=False, index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    prepared_by_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    prepared_by_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    submitted_by_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    submitted_by_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    submission_requested_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempted_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class VerificationRecord(Base):
@@ -217,13 +268,13 @@ class EnergyBaselineMv(Base):
     measure_type: Mapped[str] = mapped_column(String(48), nullable=False)  # standby_cut, air_leak_repair, tou_shift, pf_correction
     meter_boundary_id: Mapped[str | None] = mapped_column(String(48), nullable=True)
     est_kwh: Mapped[float] = mapped_column(Float, default=0.0)
-    est_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    est_cost: Mapped[float] = mapped_column(Float, default=0.0)
     baseline_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
     baseline_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     post_action_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
     post_action_units: Mapped[float | None] = mapped_column(Float, nullable=True)
     measured_savings_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
-    measured_savings_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    measured_savings: Mapped[float | None] = mapped_column(Float, nullable=True)
     window_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     window_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     quality_passed: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -236,6 +287,39 @@ class EnergyBaselineMv(Base):
     )
     evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
     evaluated_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EnergyMvWindowEvidence(Base):
+    """Meter and MES evidence for one same-condition pre/post M&V window."""
+
+    __tablename__ = "energy_mv_window_evidence"
+    __table_args__ = (
+        UniqueConstraint("mv_id", "window_type", name="uq_energy_mv_window_type"),
+        Index("ix_energy_mv_window_plant_case", "plant_id", "case_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    mv_id: Mapped[str] = mapped_column(ForeignKey("energy_baselines_mv.id"), nullable=False, index=True)
+    line_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    window_type: Mapped[str] = mapped_column(String(16), nullable=False)  # baseline, post_action
+    window_start_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    window_end_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    meter_boundary_id: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    meter_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
+    meter_quality_flag: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    meter_source_reference: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    meter_service_account_id: Mapped[str | None] = mapped_column(ForeignKey("integration_service_accounts.id"), nullable=True)
+    production_units: Mapped[float | None] = mapped_column(Float, nullable=True)
+    production_quality_flag: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    product_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    shift_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    production_rate_band: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    production_source_reference: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    production_service_account_id: Mapped[str | None] = mapped_column(ForeignKey("integration_service_accounts.id"), nullable=True)
+    received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class CaseImpactEntry(Base):

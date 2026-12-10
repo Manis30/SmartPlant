@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import ActorContext, resolve_actor, resolve_plant_id
 from app.core.time_utils import to_plant_local_iso
 from app.db.session import get_db
@@ -20,7 +21,19 @@ from app.services.replay_service import (
     step_replay,
 )
 
-router = APIRouter()
+def require_replay_demo(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+) -> None:
+    settings = get_settings()
+    if settings.app_env == "production" or not settings.demo_auth_enabled:
+        raise HTTPException(status_code=404, detail="Replay is unavailable in this environment")
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        raise HTTPException(status_code=404, detail="Replay is available only for synthetic development plants")
+
+
+router = APIRouter(dependencies=[Depends(require_replay_demo)])
 
 
 @router.get("/replay/scenarios")
@@ -34,7 +47,11 @@ def get_replay_state(
     db: Session = Depends(get_db),
     _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    sim = db.get(SimulationRun, f"SIM-{plant_id}") or db.get(SimulationRun, "SIM-CURRENT")
+    sim = db.get(SimulationRun, f"SIM-{plant_id}")
+    if sim is None:
+        candidate = db.get(SimulationRun, "SIM-CURRENT")
+        if candidate and candidate.plant_id == plant_id:
+            sim = candidate
     plant = db.get(Plant, plant_id)
     tz = plant.timezone if plant else "Asia/Kolkata"
     if not sim:
@@ -104,8 +121,10 @@ def replay_resume(
 def replay_reset(
     plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
-    _actor: ActorContext = Depends(resolve_actor),
+    actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
+    if actor.role != "Plant Manager":
+        raise HTTPException(status_code=403, detail="Plant Manager role required to reset replay state")
     sim = reset_replay(db, plant_id=plant_id)
     return {
         "plant_id": plant_id,

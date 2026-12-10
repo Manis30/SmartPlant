@@ -67,6 +67,9 @@ class Alarm(Base):
 
 class SourceEvent(Base):
     __tablename__ = "source_events"
+    __table_args__ = (
+        Index("ix_source_events_stream_sequence", "plant_id", "source_domain", "source_id", "source_sequence"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
@@ -77,16 +80,22 @@ class SourceEvent(Base):
     line_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     zone_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     employee_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_id: Mapped[str] = mapped_column(String(120), nullable=False, default="unknown")
+    source_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
     root_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     parent_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     hop_count: Mapped[int] = mapped_column(Integer, default=0)
     occurred_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     quality_status: Mapped[str] = mapped_column(String(32), default="good")
-    dedupe_status: Mapped[str] = mapped_column(String(32), default="accepted")  # accepted, suppressed_duplicate, blocked_loop
+    dedupe_status: Mapped[str] = mapped_column(String(32), default="accepted")  # accepted, duplicate, sequence_conflict, stale_sequence, blocked_loop
     dedupe_of_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     case_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     config_version: Mapped[int] = mapped_column(Integer, default=1)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class EventIngestJob(Base):
@@ -103,6 +112,7 @@ class EventIngestJob(Base):
         ),
         Index("ix_ingest_jobs_due", "status", "available_at_utc"),
         Index("ix_ingest_jobs_lease", "status", "locked_until_utc"),
+        Index("ix_ingest_jobs_dead_letter_alert_due", "plant_id", "status", "dead_letter_alerted_at_utc", "received_at_utc"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -129,6 +139,7 @@ class EventIngestJob(Base):
     received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     started_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dead_letter_alerted_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 
 

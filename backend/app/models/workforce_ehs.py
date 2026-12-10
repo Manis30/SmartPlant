@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -110,6 +110,29 @@ class WorkforceAttritionRecord(Base):
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class PayrollSettlement(Base):
+    """Source-authenticated, aggregate payroll settlement for a completed workforce action."""
+
+    __tablename__ = "payroll_settlements"
+    __table_args__ = (
+        UniqueConstraint("plant_id", "settlement_id", name="uq_payroll_settlement_plant_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    action_code: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    settlement_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    settled_hours: Mapped[float] = mapped_column(Float, nullable=False)
+    settled_cost: Mapped[float] = mapped_column(Float, nullable=False)
+    currency_code: Mapped[str] = mapped_column(String(8), nullable=False)
+    source_reference: Mapped[str] = mapped_column(String(160), nullable=False)
+    settled_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    service_account_id: Mapped[str] = mapped_column(ForeignKey("integration_service_accounts.id"), nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class EmployeeSkill(Base):
     __tablename__ = "employee_skills"
 
@@ -144,7 +167,7 @@ class WorkforceCandidateEval(Base):
     employee_role: Mapped[str] = mapped_column(String(64), nullable=False)
     eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
     rank_score: Mapped[float] = mapped_column(Float, default=0.0)
-    est_ot_cost_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    est_ot_cost: Mapped[float] = mapped_column(Float, default=0.0)
     reasons: Mapped[list[str]] = mapped_column(JSONB, default=list)
     excluded_reasons: Mapped[list[str]] = mapped_column(JSONB, default=list)
     selected_for_action: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -152,7 +175,7 @@ class WorkforceCandidateEval(Base):
 
 
 class EhsIncident(Base):
-    """Human-reported EHS incident and CAPA record (no live CCTV monitoring claimed)."""
+    """Human- or panel-reported EHS incident and CAPA record (no live CCTV monitoring claimed)."""
 
     __tablename__ = "ehs_incidents"
 
@@ -177,3 +200,49 @@ class EhsIncident(Base):
     evidence_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
     reported_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     cleared_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class PermitToWorkStatus(Base):
+    """Read-only mirror of a site permit system; never represents AI safety clearance."""
+
+    __tablename__ = "permit_to_work_statuses"
+    __table_args__ = (
+        UniqueConstraint("plant_id", "permit_id", name="uq_ptw_plant_permit"),
+        Index("ix_ptw_plant_case_status", "plant_id", "case_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    permit_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    case_id: Mapped[str | None] = mapped_column(ForeignKey("incident_cases.id"), nullable=True, index=True)
+    zone_id: Mapped[str | None] = mapped_column(ForeignKey("zones.id"), nullable=True)
+    line_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    permit_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)  # active, suspended, closed, cancelled
+    source_reference: Mapped[str] = mapped_column(String(160), nullable=False)
+    source_updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    service_account_id: Mapped[str] = mapped_column(ForeignKey("integration_service_accounts.id"), nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class EhsPanelHeartbeat(Base):
+    """Latest read-only connectivity pulse; never represents an all-clear or hazard clearance."""
+
+    __tablename__ = "ehs_panel_heartbeats"
+    __table_args__ = (
+        UniqueConstraint("plant_id", "panel_id", name="uq_ehs_panel_heartbeat_plant_panel"),
+        Index("ix_ehs_panel_heartbeat_plant_last_seen", "plant_id", "last_seen_at_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    panel_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    zone_id: Mapped[str] = mapped_column(ForeignKey("zones.id"), nullable=False)
+    reported_state: Mapped[str] = mapped_column(String(24), nullable=False)  # connected, communication_fault
+    source_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    source_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    source_ts_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

@@ -33,7 +33,7 @@ class TariffSchedule(Base):
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     from_hour: Mapped[int] = mapped_column(Integer, nullable=False)
     to_hour: Mapped[int] = mapped_column(Integer, nullable=False)
-    rate_inr_kwh: Mapped[float] = mapped_column(Float, nullable=False)
+    rate_per_kwh: Mapped[float] = mapped_column(Float, nullable=False)
 
 
 class LineBaselineSec(Base):
@@ -45,6 +45,12 @@ class LineBaselineSec(Base):
     baseline_sec: Mapped[float] = mapped_column(Float, nullable=False)
     target_sec: Mapped[float] = mapped_column(Float, nullable=False)
     history_30d: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    agreement_status: Mapped[str] = mapped_column(String(24), default="unreviewed", nullable=False)
+    baseline_source: Mapped[str] = mapped_column(String(120), default="unverified", nullable=False)
+    evidence_reference: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    customer_agreed_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    customer_agreed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    effective_from_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class MaintenanceHistorySeed(Base):
@@ -56,7 +62,7 @@ class MaintenanceHistorySeed(Base):
     days_ago: Mapped[int] = mapped_column(Integer, nullable=False)
     fault_type: Mapped[str] = mapped_column(String(200), nullable=False)
     downtime_min: Mapped[int] = mapped_column(Integer, default=0)
-    cost_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    cost: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(32), default="Closed")
 
 

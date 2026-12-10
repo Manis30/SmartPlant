@@ -1,14 +1,14 @@
 # SmartPlant AI
 
-SmartPlant AI is an advisory manufacturing operations demo. It brings Utilities, Energy, Workforce, and EHS signals into one case workflow, recommends next actions, routes restricted actions for human approval, and tracks recovery evidence and estimated business impact.
+SmartPlant AI is an integrated manufacturing operations coordination system for Utilities, Energy, Workforce, and EHS. Domain agents correlate live or synthetic plant signals into operational cases, coordinate prerequisite-aware recovery actions with human approval where required, and verify outcomes against follow-through evidence and measured impact.
 
-> **Synthetic demo only.** Plant topology, telemetry, orders, employee rosters, safety reports, and savings are generated demonstration data. The application does not connect to live plant equipment and never writes to PLC, SCADA, interlocks, or certified emergency systems. The role switch is also a demo mechanism, not production authentication.
+> **Synthetic development default; advisory live-data path available.** Seeded topology, telemetry, orders, rosters, safety reports, and savings are generated demo data. An optional read-only OPC UA connector can ingest configured live measurements; the application never writes to PLC, SCADA, interlocks, or certified emergency systems. The role switch is a demo mechanism, not production authentication.
 
 ```text
 React + TypeScript + Vite
           │ HTTP + Server-Sent Events (LiveStreamOutbox + LISTEN/NOTIFY)
           ▼
-FastAPI ── LangGraph selective router ── deterministic domain agents
+FastAPI ── explicit domain router ── deterministic domain agents
           │                                       │
           ├── PostgreSQL + SQLAlchemy + Alembic   └── Separate Worker CLI (`app.worker`)
           └── Optional Domo AI narrative client
@@ -30,7 +30,7 @@ d:\smartplant\
 │   │   ├── db/               # SQLAlchemy 2 engine & session
 │   │   ├── models/           # Multi-plant, telemetry, cases, append-only events, recommendations, M&V, workforce, EHS, entitlements
 │   │   ├── schemas/          # Pydantic request/response schemas
-│   │   ├── seed/             # Idempotent multi-plant seeder (PL-01 CNC INR/IST & PL-02 Stamping USD/CST)
+│   │   ├── seed/             # Synthetic plant profiles (PL-01 CNC INR/IST, PL-02 Stamping USD/CST, PL-03 Precision EUR/Europe-Berlin)
 │   │   ├── worker.py         # Dedicated EventIngestJob worker CLI (multi-worker SKIP LOCKED)
 │   │   └── services/
 │   │       ├── agents/       # Deterministic domain engines (Utilities, Production Context, Energy, Workforce, EHS)
@@ -38,7 +38,7 @@ d:\smartplant\
 │   │       ├── domo_client.py        # Bounded Domo AI client + deterministic fallback
 │   │       ├── event_bus.py          # Durable LiveStreamOutbox + LISTEN/NOTIFY broadcaster + cursor retention
 │   │       ├── event_ingest_queue.py # PostgreSQL-backed ingest queue & worker heartbeats
-│   │       ├── recovery_coordinator.py # LangGraph selective agent router, recommendations, ranking & value engine
+│   │       ├── recovery_coordinator.py # explicit agent routing, recommendations, ranking & value engine
 │   │       └── replay_service.py     # Deterministic scenarios, SLA clock advancement, & live telemetry stream
 │   └── tests/                # PostgreSQL-backed pytest suite
 └── frontend/
@@ -53,14 +53,21 @@ d:\smartplant\
   - Deterministic rules own safety thresholds, persistence, hysteresis, telemetry quality (`good`, `stale`, `missing`, `out_of_range`, `comms_loss`), asset dependency traversal, production order exposure, workforce eligibility, priority ranking, and M&V checks.
   - Cases compute structured recommendations (reason, evidence IDs, confidence, expected benefit, risks/constraints, owner, deadline, and approval gate) plus side-by-side recovery options compared.
   - Explicit tool allow-list permits automatic execution only for low-risk reversible digital tasks; staffing/overtime, schedule changes, equipment isolation, and repairs remain behind human approval.
-  - Domo AI is optional and used solely for evidence-grounded narratives and handover drafts, with deterministic fallback when Domo is unconfigured or unavailable.
-- **Multi-Plant Configurability**: Demonstrates `PL-01` (Discrete CNC Manufacturing, `INR`/`₹`, `Asia/Kolkata`) and `PL-02` (Automotive Stamping, `USD`/`$`, `America/Chicago`) isolated via `X-Plant-Id` / `plant_id` scoping and server-side entitlements.
+  - Domo AI is optional for evidence-grounded narratives, handovers, and case-bound structured plan review. The planner can order only existing actions and identify bounded evidence categories; invalid or unavailable model output falls back to deterministic prerequisite-aware ordering. It cannot create, modify, execute, or approve work actions.
+- **Multi-Plant Configurability**: Demonstrates `PL-01` (Discrete CNC Manufacturing, `INR`/`₹`, `Asia/Kolkata`), `PL-02` (Automotive Stamping, `USD`/`$`, `America/Chicago`), and `PL-03` (Precision Assembly, `EUR`/`€`, `Europe/Berlin`) isolated via `X-Plant-Id` / `plant_id` scoping and server-side entitlements. All three are explicitly synthetic development profiles; a real plant must be onboarded with its own topology, source identities, tariffs, baselines, and operating data.
 - **Plant Value Tracking & Separate M&V**: Tracks open financial exposure, MTTA, MTTR, estimated downtime hours, SEC intensity, action completion %, and verification pass rate separately from Energy M&V verified vs. pending savings.
 - **Workforce Analytics & Staffing-Risk Intelligence**: SQL-aggregated headcount (direct vs. contractor across 5 synthetic vendors per plant), dated planned/unplanned absences, dated attrition trends with explicit denominators, line/shift coverage gaps, and deterministic staffing-risk recommendations (`GET /api/v1/workforce/analytics`, documented in `backend/UI_DATA_HANDOFF.md`). Gender is not used in eligibility/ranking decisions.
 - **Real-Time Synthetic Ticker & OT/IT Adapter Contracts**: Toggle continuous simulated telemetry ticks (`POST /api/v1/replay/live`) alongside 8 deterministic replay scenarios. Adapter contracts in `backend/app/adapters/contracts.py` define the boundaries required for real Historian/OPC-UA, MES, CMMS, HRMS, and EHS integration.
+- **Live Operational Feeds**: Optional read-only OPC UA telemetry and timestamped MES line/order events enter the same source-event and recovery-verification path. External notification delivery is opt-in; synthetic development remains the default.
+- **Three Plant Personas**: The app exposes Workforce Coordinator, Production Line Supervisor, and Plant Manager. OIDC legacy groups are normalized to these personas; System Administrator entitlements are disabled by the migration and must be re-provisioned through the trusted identity bootstrap. Historical audit actors and action-plan snapshots remain unchanged.
+- **Live Workforce Onboarding**: OIDC-authenticated Workforce Coordinators and Plant Managers can import bounded VMS vendor and privacy-minimized employee roster CSVs into a non-synthetic plant. Import vendors first at `POST /api/v1/integrations/imports/workforce-vendors-csv` with `vendor_id,vendor_code,name,specialty,contract_headcount_cap,hourly_rate,sla_response_hours`; then employees at `/api/v1/integrations/imports/workforce-roster-csv` with `employee_id,role,department,shift_id,employment_type` and optional `line_id,vendor_id,active,weekly_off,ot_week_hours,hours_since_last_shift,skills,loto_valid_until`. Both validate references before writing, record file digests in the audit chain, and never deactivate records omitted from a file. Changed vendor capacity queues durable workforce reassessment events. Employee imports contain no names or demographics; absences and leave remain driven by workforce events. Overview and analytics report live-versus-synthetic roster counts so mixed migration data is visible.
+- **Live Plant Master Data**: Plant Managers can provision live topology and connector references with `PUT /api/v1/integrations/master-data` (JSON, max 2 MiB). The payload accepts `zones`, `shifts`, `lines`, `assets`, `dependencies`, `sensors`, `orders`, `meters`, `tariffs`, and `line_baselines`, each bounded and validated against plant-owned IDs. Include shift windows before roster imports, site-measured line capacity (`required_crew`, `rated_uph`, `base_kw`, `standby_frac`, `uses_compressed_air`), and timestamped order snapshots (`completed_qty`, `status`, `due_utc`). New lines remain `unknown` until live operating-state data arrives; omitted rows are never deleted. Meter boundaries declare whether they support idle-load calculations and M&V; baseline and tariff values must be supplied in the plant's configured currency and energy units. The response and hash-chained audit record include inserted/updated counts and a payload digest. Provision master data before enabling OPC UA polling or sending MES events.
+- **Tenant scope and configurable role checks**: After authentication, API database sessions apply the selected plant filter to ORM reads and reject ORM writes carrying another plant ID. The multi-plant worker remains deliberately unscoped and must include explicit plant predicates in its jobs. API approval, execution, and config gates consult that plant's `AppRolePermission` row while preserving the hard-coded segregation-of-duties restrictions.
+- **Customer-agreed productivity baselines**: Master-data imports create or refresh baselines as `unreviewed`; this does not assert customer approval. A Plant Manager records an explicit attestation with `PUT /api/v1/config/lines/{line_id}/baseline/agreement`, including an evidence reference and effective date. `GET /api/v1/config` returns the agreement, evidence, actor, and dates. Synthetic profiles label baselines `synthetic_demo` and never claim customer agreement.
+- **Live Data Readiness & Agent Evidence Gates**: `GET /api/v1/data-readiness` reports per-domain live evidence state (`ready`, `degraded`, `blocked`, or `unverified`) for Utilities, Energy, Production, Workforce, and EHS. Sensor freshness uses each mapped tag's staleness limit; energy M&V readiness requires fresh readings mapped to its configured meters; production readiness requires a recent, complete MES snapshot per line; workforce freshness uses the live roster audit timestamp and stale rosters block candidate eligibility. Fire-panel integrations can post connectivity-only pulses to `POST /api/v1/ehs/panel/heartbeat` with `panel_id,zone_id,reported_state,source_id,source_ts_utc,idempotency_key` and optional `source_sequence`; accepted states are `connected` and `communication_fault`. Heartbeats older than five minutes are rejected, and freshness never proves a zone is safe or clears a hazard. EHS readiness remains unverified until commissioned panel inventory coverage is confirmed. Live production impact and recovery claims require current, complete MES state, and energy idle-load estimates reject stale good-quality meter samples. Synthetic plants are labeled `synthetic_development`, never reported as live-ready.
 
 ## Production-Readiness Boundaries & Known Limitations
-- **Synthetic Data & Authentication Boundary**: Telemetry, orders, rosters, and savings are synthetic. The UI role switch (`X-Demo-Role` / `X-Demo-Actor` / untrusted `X-Plant-Id`) works **only** when `AUTH_MODE=demo` and `ALLOW_DEMO_AUTH=true` in non-production (`APP_ENV!=production`). Production deployments enforce `AUTH_MODE=oidc` with `ALLOW_DEMO_AUTH=false` (`app/core/security.py`), validating asymmetric JWKS-signed JWTs (`RS256`/`ES256`/`PS256`) and enforcing plant access from token entitlements and PostgreSQL `identity_plant_entitlements`.
+- **Synthetic Data & Authentication Boundary**: Seeded development telemetry, orders, rosters, and savings remain synthetic by default. Production can use the optional read-only OPC UA connector and authenticated domain event APIs; source, case, agent, evidence, action, and impact records carry synthetic/live provenance. The UI role switch (`X-Demo-Role` / `X-Demo-Actor` / untrusted `X-Plant-Id`) works **only** when `AUTH_MODE=demo` and `ALLOW_DEMO_AUTH=true` in non-production (`APP_ENV!=production`). Production deployments enforce `AUTH_MODE=oidc` with `ALLOW_DEMO_AUTH=false` (`app/core/security.py`), validating asymmetric JWKS-signed JWTs (`RS256`/`ES256`/`PS256`) and enforcing plant access from token entitlements and PostgreSQL `identity_plant_entitlements`.
 - **Live Telemetry Ticker (Demo Single-Worker Boundary)**: The background asyncio ticker (`_live_stream_loop` in `backend/app/main.py`) runs in FastAPI only when `PROCESS_ROLE=all` (default) or `PROCESS_ROLE=web` with `ENABLE_LIVE_TICKER=true` on a single web instance. It never runs in `app.worker` (`PROCESS_ROLE=worker`), and uses a PostgreSQL transaction-level advisory lock (`pg_try_advisory_xact_lock`) to avoid duplicate concurrent ticks.
 - **Process Separation & Role Matrix**:
   - `PROCESS_ROLE=all` (default local/demo mode): FastAPI runs with both the in-process `EventIngestJob` worker and live ticker enabled unless overridden.
@@ -68,8 +75,9 @@ d:\smartplant\
   - `PROCESS_ROLE=worker`: Runs only the dedicated `python -m app.worker` queue consumer (`SELECT ... FOR UPDATE SKIP LOCKED`) and never starts FastAPI or the live ticker. `ENABLE_IN_PROCESS_INGEST_WORKER` applies only to FastAPI, so setting `ENABLE_IN_PROCESS_INGEST_WORKER=false` alongside `PROCESS_ROLE=worker` is valid. Setting `PROCESS_ROLE=worker` with `ENABLE_LIVE_TICKER=true` is rejected as contradictory.
 - **Advisory-Only Control Boundary**: Never writes to PLC, SCADA, safety interlocks, or certified emergency systems.
 - **Value Summary Provenance**: `GET /api/v1/operations/value-summary` separates M&V-verified savings from pending estimates and includes calculation formulas, tariff basis, and evidence counts (`provenance.roi_claimed = false`).
-- **EHS Boundary**: Uses human-reported incidents and synthetic CAPA evidence only; continuous camera/CCTV surveillance is intentionally out of scope.
-- **External Integrations Not Yet Live**: Read-only OPC-UA/Historian connectors, MES APIs, CMMS work-order APIs, HRMS rosters, and customer SSO require customer credentials and plant endpoints (currently served by `Synthetic*Adapter` implementations; inspect via `GET /api/v1/adapters/contracts`).
+- **EHS Boundary**: Human-reported incidents and read-only OIDC-authenticated fire-panel alarm/fault/supervisory events (`POST /api/v1/ehs/panel/events`) can open cases. Panel events never clear hazards or write to certified emergency systems; EHS closure still requires the human CAPA process. Continuous camera/CCTV surveillance is intentionally out of scope.
+- **External Integrations**: Read-only OPC UA and authenticated MES/workforce/EHS event feeds are implemented. SmartPlant can onboard VMS vendors and workforce rosters through the documented CSV routes (raw UTF-8 CSV body; OIDC and live plant required), prepare CMMS drafts from action-bound-approved actions, and explicitly submit them once through a configured generic REST endpoint. Customer-specific HRMS streaming, production identity provisioning, and source credentials/endpoints still require site configuration (inspect contracts via `GET /api/v1/adapters/contracts`).
+- **Machine Ingestion Identities**: Plant Managers using OIDC can create a live-plant, single-domain service credential with `POST /api/v1/integrations/service-accounts` (`source_domain`: `production`, `utilities`, `workforce`, or `ehs`). The returned `X-SmartPlant-Service-Token` value is shown once; only its SHA-256 digest is stored. Credentials are bound to one plant and one source domain and can call only their matching intake routes: production event/CSV, utility events, workforce events/roster CSV, and EHS panel events/heartbeats. List credentials with `GET /api/v1/integrations/service-accounts`, revoke with `DELETE /api/v1/integrations/service-accounts/{account_id}`, and rotate by creating a replacement then revoking the old token. They cannot authenticate to operator, approval, action-execution, or configuration routes.
 
 - `backend/app/api/v1/`: FastAPI routes and SSE stream.
 - `backend/app/services/agents/`: deterministic Utilities, Energy, Workforce, EHS, and production-context logic.
@@ -90,7 +98,7 @@ d:\smartplant\
 
 ### 1. Get the repository and configure environment
 
-```bash
+```powershell
 git clone https://github.com/Manis30/SmartPlant.git
 cd SmartPlant
 cp .env.example .env
@@ -107,6 +115,24 @@ cd d:\smartplant\backend
 .\.venv\Scripts\alembic.exe upgrade head
 .\.venv\Scripts\alembic.exe check
 ```
+
+For an API and dedicated worker in containers, configure `.env` and set `SMARTPLANT_DOCKER_DATABASE_URL` to a PostgreSQL URL whose host is `db` (or use the local-development default):
+
+```powershell
+docker compose --profile app run --rm api alembic upgrade head
+docker compose --profile app up --build -d
+```
+
+The backend image runs as a non-root user and includes the optional OPC UA client. The API binds to localhost on port 8000; the worker runs separately and reports health through its worker heartbeat. The default Compose command still starts only PostgreSQL.
+
+Create and validate a PostgreSQL custom-format backup from a host with `pg_dump` and `pg_restore` installed:
+
+```powershell
+$env:DATABASE_URL = "postgresql+psycopg://postgres:password@127.0.0.1:5432/smartplant"
+./scripts/backup-postgres.ps1 -BackupDirectory ./backups -RetentionDays 30
+```
+
+The script verifies the archive with `pg_restore --list`, removes only expired `smartplant-*.dump` files from the selected backup directory, and keeps credentials out of process arguments. Store backups on protected storage and exercise restore procedures before production use.
 
 ### 3. Run Backend API (FastAPI + Uvicorn)
 ```powershell
@@ -126,14 +152,45 @@ $env:ENABLE_IN_PROCESS_INGEST_WORKER="false"  # optional/valid when sharing Fast
 ```
 - Optional flags: `--once` (drain ready/expired-lease jobs once and exit), `--healthcheck` (verify PostgreSQL connectivity and active worker heartbeat), and `--prune-outbox` (run one bounded, advisory-locked `live_stream_outbox` prune pass and exit).
 - Key worker env vars: `DATABASE_URL`, `PROCESS_ROLE`, `WORKER_ID` (optional), `WORKER_CONCURRENCY` (1-32), `WORKER_POLL_INTERVAL_SECONDS` (0.1-60), `WORKER_BATCH_LIMIT` (1-100), `WORKER_LEASE_SECONDS` (15-3600, `>= WORKER_HEARTBEAT_INTERVAL_SECONDS`), `WORKER_MAX_ATTEMPTS` (1-20), `WORKER_SHUTDOWN_GRACE_SECONDS` (1-300), and `WORKER_HEARTBEAT_INTERVAL_SECONDS` (1-120).
+
+### Read-only OPC UA connector
+
+The OPC UA collector is opt-in; no connector is created for synthetic development plants. Install the optional `ot` extra (`pip install -e 'backend[ot]'`) to enable the `asyncua` client. Configure exact endpoint hosts in `OPCUA_ALLOWED_HOSTS`; production requires this allow-list and OPC UA `SignAndEncrypt`.
+
+Configure a plant through `PUT /api/v1/integrations/connectors/opcua` with the endpoint, poll interval, OPC UA NodeIds mapped to existing `TagMapping` sensor IDs, and the **names** of environment variables holding certificate paths and optional user credentials. Secret values are not stored in PostgreSQL. Set those environment variables on every worker that may claim connector polls. The collector reads data values only, applies tag scale and engineering limits, preserves source timestamps and quality, and forwards rule-bearing readings into the same utilities agents and case workflow used by authenticated events. Synthetic replay refuses to overwrite a live-connected tag, and the development simulator skips it.
+
+For bounded historian backfill, `POST /api/v1/integrations/imports/telemetry-csv` accepts `text/csv` with `source_id`, `source_ts_utc`, `idempotency_key`, `sensor_id`, `value`, and `quality_flag` columns (plus optional sequence/schema columns), up to 2 MB and 100 samples. Samples are queued through the durable utilities event worker with provenance and lateness checks. The importer refuses sensors already owned by an OPC UA connector; it is an import path, not a streaming connector.
+
+### Timestamped MES production context
+
+Authenticated MES sources can post timestamped line state and order progress to `POST /api/v1/events/production`; bounded CSV files can use `POST /api/v1/integrations/imports/production-csv` (`Content-Type: text/csv`, at most 2 MB and 100 events). The envelope requires `source_id`, `source_sequence` when available, `source_ts_utc`, schema version, and a stable idempotency key. The API rejects events over 24 hours old or more than 30 seconds in the future, quarantines out-of-order stream sequences, and avoids applying a timestamp older than the last applied line state. Accepted running-state events re-run verification for open cases associated with the line. MES remains read-only from SmartPlant's perspective; no command is sent to production equipment. Development replay continues to control seeded synthetic lines and does not overwrite lines marked live.
+
+### Teams delivery for follow-through notices
+
+Follow-through and terminal ingest-failure notices remain visible in the in-app inbox. To deliver them to a shared Teams Workflow channel, set `ENABLE_EXTERNAL_NOTIFICATIONS=true`, set the exact approved host in `NOTIFICATION_ALLOWED_HOSTS` in production, and define a plant-specific webhook secret in both API and worker environments. Configure the secret **environment-variable name** with `PUT /api/v1/integrations/notifications/teams`; the webhook value is never stored in PostgreSQL. The worker records `queued`, `delivered`, `rejected`, `failed`, or `unknown` separately from human acknowledgement. A timeout or interrupted send is marked `unknown` and is not automatically retried, avoiding duplicate posts when the receiver may already have accepted the message. A 2xx response confirms webhook acceptance, not that an operator read or acknowledged it.
+
+### CMMS work request drafts
+
+After a restricted action is approved and assigned, a permitted executor calls `POST /api/v1/integrations/cmms/work-requests/{action_id}/draft` to create a durable review payload. A separate `POST /api/v1/integrations/cmms/work-requests/{action_id}/submit` explicitly queues that payload for the plant's generic REST endpoint. Configure `ENABLE_EXTERNAL_CMMS=true`, `CMMS_ALLOWED_HOSTS`, and `PUT /api/v1/integrations/cmms`; the bearer token is supplied through the named environment variable on both API and worker. Synthetic development actions are blocked from external submission. The worker sends the payload once with a stable idempotency key and never retries an ambiguous result. A permitted executor can use `POST /api/v1/integrations/cmms/work-requests/{action_id}/retry` only for a known-unsent failure, with a reason; unknown and rejected receipts cannot be retried. Request and receipt states appear in the case timeline and `GET /api/v1/integrations/cmms/work-requests`, which shows `prepared`, `queued`, `sending`, `accepted`, `rejected`, `failed`, and `unknown`. `accepted` means the endpoint returned 2xx; vendor-specific field mapping and proof that the CMMS created its work order still depend on the customer API contract.
+
+### Audit integrity
+
+Audit events are chained per plant with SHA-256 hashes over the actor, event, details, timestamp, and previous event hash. `GET /api/v1/audit/integrity` checks the complete selected-plant chain and reports the first invalid event ID without returning audit contents. This detects later edits or removals; production retention and access controls still protect the database and backups themselves.
+
+### Cross-domain action ordering
+
+Work actions can carry prerequisites. For utility incidents that need a workforce reassignment, the maintenance action records the assignment action as a prerequisite. The server blocks maintenance start/completion until the prerequisite is completed, returns prerequisite IDs in the case action payload, and includes them in the immutable approval snapshot.
+
+`GET /api/v1/events/scheduled-jobs` exposes due rechecks and their lease/retry status. Case detail includes plant-scoped citations to similar closed cases, their completed action categories, and evidence IDs. This initial plant-memory implementation uses relational similarity (shared assets/lines/domain); it does not send historical case content to an LLM.
 - **Outbox Retention & `resync_required`**: `live_stream_outbox` retains events per plant according to `OUTBOX_RETENTION_HOURS` (`1-720`, default `24`) and `OUTBOX_RETENTION_MAX_ROWS_PER_PLANT` (`100-500000`, default `5000`), pruned in bounded batches (`OUTBOX_PRUNE_BATCH_SIZE`, default `500`) every `OUTBOX_PRUNE_INTERVAL_SECONDS` (`10-3600`, default `300`) under a non-blocking PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) without resetting the `BIGSERIAL` cursor sequence or deleting audit/evidence/case/source/job tables. If an SSE (`GET /api/v1/live/stream`) or REST (`GET /api/v1/live/events`) client presents a cursor older than the plant's retained `pruned_through_cursor`, the server emits an explicit `resync_required` event/response containing `earliest_available_cursor` and `latest_available_cursor` so the client knows to reload its full snapshot (e.g., `/api/v1/operations/board`) before resuming from `latest_available_cursor` rather than assuming complete delivery.
 
 ### 3c. Authentication (Generic OIDC/JWT, Plant Entitlements & SSE)
 - **Demo Mode (`AUTH_MODE=demo`, `ALLOW_DEMO_AUTH=true`, `APP_ENV!=production`)**: Preserves `X-Demo-Role`, `X-Demo-Actor`, and `X-Plant-Id`/`plant_id` for local operator UI demos. `APP_ENV=production` rejects `AUTH_MODE=demo` or `ALLOW_DEMO_AUTH=true` at startup.
 - **OIDC/JWT Mode (`AUTH_MODE=oidc`)**:
   - Validates `Authorization: Bearer <jwt>` signatures via bounded JWKS caching (`OIDC_JWKS_URL`, automatic rotation refresh on unknown `kid`), rejecting expired (`exp`), immature (`nbf`), bad-signature, wrong-issuer (`OIDC_ISSUER`), wrong-audience (`OIDC_AUDIENCE`), `alg=none`, or symmetric `HS*` tokens (`401`).
-  - Resolves roles from `OIDC_ROLE_CLAIM` / `OIDC_ROLES_CLAIM` mapped via `OIDC_ROLE_MAPPING_JSON` to SmartPlant roles (`Shift Lead`, `Maintenance Lead`, `Energy Manager`, `Workforce Manager`, `EHS Officer`, `Department Manager`, `Plant Head`, `System Administrator`), failing closed (`403`) on unknown/unmapped roles, missing role claims, or conflicting multi-role claims.
+  - Resolves roles from `OIDC_ROLE_CLAIM` / `OIDC_ROLES_CLAIM` mapped via `OIDC_ROLE_MAPPING_JSON` to `Workforce Coordinator`, `Production Line Supervisor`, or `Plant Manager`. Supported legacy roles normalize to those personas; unknown or unmapped groups and ambiguous claims fail closed (`403`).
   - Enforces per-plant access from trusted `OIDC_PLANTS_CLAIM` and/or server-side PostgreSQL `identity_plant_entitlements` rows (`(issuer, subject, plant_id, role, is_active)`); arbitrary `X-Plant-Id` or `X-Demo-*` headers are never trusted to expand access or override identity.
+  - Plant identity entitlements are provisioned by the trusted identity/bootstrap layer outside SmartPlant. The application consumes server-side issuer/subject/plant/role mappings and does not expose user or tenant provisioning routes.
   - Least-privilege & advisory boundaries remain enforced: authenticated identities still require persisted human `ApprovalRecord` sign-off for restricted actions and never gain PLC/SCADA control.
 - **SSE Authentication Without Query Tokens**:
   - `GET /api/v1/live/stream` rejects URL query tokens (`?token=`, `?access_token=`, etc.) with `401`.
@@ -190,14 +247,16 @@ DOMO_DEVELOPER_TOKEN=your-token
 DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic
 ```
 
-Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions.
+Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions. Authorized operations roles can request a case-bound plan review with `POST /api/v1/cases/{case_id}/plan-review`; the output is persisted in case context and the agent trace, and requires human review. In synthetic development or without Domo credentials, the same endpoint returns a deterministic sequence based on stored action prerequisites.
 
 ## Verification
 
-Run the backend suite against a migrated PostgreSQL database:
+Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. The test bootstrap applies Alembic migrations before the suite and refuses to fall back to the application's `DATABASE_URL`:
 
-```bash
+```powershell
+createdb smartplant_test
 cd backend
+$env:SMARTPLANT_TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/smartplant_test"
 uv run pytest -q
 ```
 
@@ -213,4 +272,6 @@ GitHub Actions runs both checks on pushes and pull requests to `main`, with a di
 
 ## Production integration boundary
 
-This repository is a synthetic customer-pitch demo, not a production plant deployment. Real deployments still need customer-specific OT/IT connectors (such as historian, MES, CMMS, and identity systems), plant mapping and data validation, role-based authentication, monitoring and retention policies, and safety review. Keep production actions behind the customer’s approved control systems and human procedures.
+This repository provides a synthetic-default development environment and generic live-data integration paths; it is not a site-certified production deployment. Real deployments still need customer-specific OT/IT connector mapping (such as historian, MES, CMMS, HRMS/VMS, and EHS), identity bootstrap and credentials, plant data validation, monitoring and retention policies, and site safety review. Keep production actions behind the customer's approved control systems and human procedures.
+
+PostgreSQL tenant row policies are enabled by Alembic migrations for plant-owned rows and records owned through a plant case, employee, or copilot session. Production migrations must run with a schema-owner role; set the API/worker `DATABASE_URL` afterward to a runtime role that does not own these tables and does not have `BYPASSRLS`. HTTP database sessions start tenant-scoped from the authenticated plant entitlement. Trusted internal worker sessions set a transaction-local system-access flag. Local development commonly uses the schema owner and therefore bypasses PostgreSQL RLS; application-level plant scoping remains active in that mode.
