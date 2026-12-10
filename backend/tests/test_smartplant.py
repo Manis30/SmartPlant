@@ -11,6 +11,7 @@ from app.core.security import ActorContext
 from app.db.session import SessionLocal
 from app.main import app
 from app.models import (
+    ApprovalRecord,
     CaseEvent,
     DataQualityEvent,
     EnergyBaselineMv,
@@ -185,6 +186,44 @@ def test_missed_ack_escalation_and_append_only_timeline(client: TestClient):
     with SessionLocal() as db:
         events = db.scalars(select(CaseEvent).where(CaseEvent.case_id == case["id"]).order_by(CaseEvent.seq)).all()
         assert [e.seq for e in events] == list(range(1, len(events) + 1))
+
+
+def test_missed_approval_escalates_once_and_renews_deadline(client: TestClient):
+    r = client.post(
+        "/api/v1/replay/start",
+        json={"scenario_key": "compressor_full_recovery", "auto_complete": False},
+        headers={"X-Demo-Role": "Shift Lead"},
+    )
+    assert r.status_code == 200
+
+    with SessionLocal() as db:
+        approval = db.scalar(select(ApprovalRecord).where(ApprovalRecord.status == "Pending"))
+        sim = db.get(SimulationRun, "SIM-CURRENT")
+        assert approval is not None and sim is not None
+        case_id = approval.case_id
+        approval.due_utc = sim.sim_time_utc - timedelta(seconds=1)
+        db.commit()
+
+    checked = client.post("/api/v1/slas/check")
+    assert checked.status_code == 200
+    escalations = checked.json()["escalated"]
+    assert len(escalations) == 1
+    assert escalations[0]["reason"] == "missed_approval"
+    assert escalations[0]["to_role"] == "Department Manager"
+
+    with SessionLocal() as db:
+        records = db.scalars(
+            select(ApprovalRecord).where(ApprovalRecord.case_id == case_id).order_by(ApprovalRecord.level)
+        ).all()
+        assert [(record.level, record.status) for record in records] == [(0, "Escalated"), (1, "Pending")]
+        assert records[-1].due_utc is not None
+        assert records[-1].required_roles == ["Department Manager", "Plant Head"]
+
+    # The newly escalated approval has a fresh deadline, so a repeat monitor pass
+    # must not send a duplicate escalation.
+    repeated_check = client.post("/api/v1/slas/check")
+    assert repeated_check.status_code == 200
+    assert repeated_check.json()["escalated"] == []
 
 
 def test_failed_repair_and_split_equipment_without_production_recovery(client: TestClient):

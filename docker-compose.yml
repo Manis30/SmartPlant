@@ -1,0 +1,19 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: smartplant
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartplant_dev}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - smartplant_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d smartplant"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  smartplant_postgres:

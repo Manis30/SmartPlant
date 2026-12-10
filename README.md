@@ -1,32 +1,46 @@
-# SmartPlant AI — Agentic Manufacturing Operations (Synthetic Demo)
+# SmartPlant AI
 
-> **Advisory-Only · Synthetic Data Disclaimer**: All plant topology, telemetry readings, production orders, employee rosters, safety incidents, and energy savings in this repository are **synthetic** demonstration data. SmartPlant AI operates strictly in **Advisory Mode** and never writes to PLC, SCADA, interlocks, or certified fire/emergency systems.
+SmartPlant AI is an advisory manufacturing operations demo. It brings Utilities, Energy, Workforce, and EHS signals into one case workflow, recommends next actions, routes restricted actions for human approval, and tracks recovery evidence and estimated business impact.
 
-## Architecture & Project Structure
+> **Synthetic demo only.** Plant topology, telemetry, orders, employee rosters, safety reports, and savings are generated demonstration data. The application does not connect to live plant equipment and never writes to PLC, SCADA, interlocks, or certified emergency systems. The role switch is also a demo mechanism, not production authentication.
+
+```text
+React + TypeScript + Vite
+          │ HTTP + Server-Sent Events (LiveStreamOutbox + LISTEN/NOTIFY)
+          ▼
+FastAPI ── LangGraph selective router ── deterministic domain agents
+          │                                       │
+          ├── PostgreSQL + SQLAlchemy + Alembic   └── Separate Worker CLI (`app.worker`)
+          └── Optional Domo AI narrative client
+```
 
 ```
 d:\smartplant\
 ├── .env.example              # Environment template (placeholders only)
+├── docker-compose.yml        # Local PostgreSQL 16 service
+├── .github/workflows/ci.yml  # Backend pytest + frontend Vite build CI
 ├── .gitignore                # Excludes .env, .pgdata, venv, node_modules, dist
 ├── backend/
 │   ├── alembic/              # SQLAlchemy 2 + Alembic PostgreSQL migrations
 │   ├── UI_DATA_HANDOFF.md    # Backend API contracts (workforce analytics, attrition, vendor supply)
 │   ├── app/
 │   │   ├── adapters/         # Typed OT/IT integration Protocols (Historian, MES, CMMS, Workforce, EHS) + synthetic mocks
-│   │   ├── api/v1/           # FastAPI endpoints + SSE live stream (/api/v1/live/stream) + /health & /ready
-│   │   ├── core/             # Config (Pydantic Settings), structured JSON logging, UTC/plant-local time, role/plant scoping
+│   │   ├── api/v1/           # FastAPI endpoints + SSE live stream (/api/v1/live/stream) + /auth/* + /health & /ready
+│   │   ├── core/             # Config (Pydantic Settings), structured JSON logging, UTC/plant-local time, OIDC/JWT & demo auth
 │   │   ├── db/               # SQLAlchemy 2 engine & session
-│   │   ├── models/           # Multi-plant, telemetry, cases, append-only events, recommendations, M&V, workforce, EHS
+│   │   ├── models/           # Multi-plant, telemetry, cases, append-only events, recommendations, M&V, workforce, EHS, entitlements
 │   │   ├── schemas/          # Pydantic request/response schemas
 │   │   ├── seed/             # Idempotent multi-plant seeder (PL-01 CNC INR/IST & PL-02 Stamping USD/CST)
+│   │   ├── worker.py         # Dedicated EventIngestJob worker CLI (multi-worker SKIP LOCKED)
 │   │   └── services/
 │   │       ├── agents/       # Deterministic domain engines (Utilities, Production Context, Energy, Workforce, EHS)
 │   │       ├── config_service.py
 │   │       ├── domo_client.py        # Bounded Domo AI client + deterministic fallback
-│   │       ├── event_bus.py          # SSE pub/sub broadcaster
+│   │       ├── event_bus.py          # Durable LiveStreamOutbox + LISTEN/NOTIFY broadcaster + cursor retention
+│   │       ├── event_ingest_queue.py # PostgreSQL-backed ingest queue & worker heartbeats
 │   │       ├── recovery_coordinator.py # LangGraph selective agent router, recommendations, ranking & value engine
 │   │       └── replay_service.py     # Deterministic scenarios, SLA clock advancement, & live telemetry stream
-│   └── tests/                # PostgreSQL-backed pytest suite (12 end-to-end & boundary tests)
+│   └── tests/                # PostgreSQL-backed pytest suite
 └── frontend/
     └── src/
         ├── components/       # Layout (plant switcher, live ticker, role switch), SSE context, Copilot drawer, shadcn/ui
@@ -40,9 +54,9 @@ d:\smartplant\
   - Cases compute structured recommendations (reason, evidence IDs, confidence, expected benefit, risks/constraints, owner, deadline, and approval gate) plus side-by-side recovery options compared.
   - Explicit tool allow-list permits automatic execution only for low-risk reversible digital tasks; staffing/overtime, schedule changes, equipment isolation, and repairs remain behind human approval.
   - Domo AI is optional and used solely for evidence-grounded narratives and handover drafts, with deterministic fallback when Domo is unconfigured or unavailable.
-- **Multi-Plant Configurability**: Demonstrates `PL-01` (Discrete CNC Manufacturing, `INR`/`₹`, `Asia/Kolkata`) and `PL-02` (Automotive Stamping, `USD`/`$`, `America/Chicago`) isolated via `X-Plant-Id` / `plant_id` scoping.
+- **Multi-Plant Configurability**: Demonstrates `PL-01` (Discrete CNC Manufacturing, `INR`/`₹`, `Asia/Kolkata`) and `PL-02` (Automotive Stamping, `USD`/`$`, `America/Chicago`) isolated via `X-Plant-Id` / `plant_id` scoping and server-side entitlements.
 - **Plant Value Tracking & Separate M&V**: Tracks open financial exposure, MTTA, MTTR, estimated downtime hours, SEC intensity, action completion %, and verification pass rate separately from Energy M&V verified vs. pending savings.
-- **Workforce Analytics & Staffing-Risk Intelligence**: SQL-aggregated headcount (direct vs. contractor across 5 synthetic vendors per plant), dated planned/unplanned absences, dated attrition trends with explicit denominators, line/shift coverage gaps, and deterministic staffing-risk recommendations (`GET /api/v1/workforce/analytics`, documented in `backend/UI_DATA_HANDOFF.md`). Gender is not captured or used in eligibility/ranking decisions.
+- **Workforce Analytics & Staffing-Risk Intelligence**: SQL-aggregated headcount (direct vs. contractor across 5 synthetic vendors per plant), dated planned/unplanned absences, dated attrition trends with explicit denominators, line/shift coverage gaps, and deterministic staffing-risk recommendations (`GET /api/v1/workforce/analytics`, documented in `backend/UI_DATA_HANDOFF.md`). Gender is not used in eligibility/ranking decisions.
 - **Real-Time Synthetic Ticker & OT/IT Adapter Contracts**: Toggle continuous simulated telemetry ticks (`POST /api/v1/replay/live`) alongside 8 deterministic replay scenarios. Adapter contracts in `backend/app/adapters/contracts.py` define the boundaries required for real Historian/OPC-UA, MES, CMMS, HRMS, and EHS integration.
 
 ## Production-Readiness Boundaries & Known Limitations
@@ -57,22 +71,36 @@ d:\smartplant\
 - **EHS Boundary**: Uses human-reported incidents and synthetic CAPA evidence only; continuous camera/CCTV surveillance is intentionally out of scope.
 - **External Integrations Not Yet Live**: Read-only OPC-UA/Historian connectors, MES APIs, CMMS work-order APIs, HRMS rosters, and customer SSO require customer credentials and plant endpoints (currently served by `Synthetic*Adapter` implementations; inspect via `GET /api/v1/adapters/contracts`).
 
-## Local Setup & Run Commands
+- `backend/app/api/v1/`: FastAPI routes and SSE stream.
+- `backend/app/services/agents/`: deterministic Utilities, Energy, Workforce, EHS, and production-context logic.
+- `backend/app/services/recovery_coordinator.py`: cross-domain routing, case lifecycle, approvals, escalation, and verification.
+- `backend/app/services/replay_service.py`: seeded scenarios and simulated time.
+- `backend/app/seed/`: synthetic sample plant data and reset routines.
+- `frontend/src/pages/`: operator screens.
+- `backend/tests/`: PostgreSQL-backed API and workflow tests.
 
-### 1. Environment Configuration
-Copy `.env.example` to `.env` and set your PostgreSQL URL and optional Domo settings:
-```powershell
-Copy-Item .env.example .env
+## Requirements
+
+- Python 3.11 or newer
+- Node.js 20 or newer
+- PostgreSQL 16, or Docker Compose
+- `uv` for Python dependency and environment management
+
+## Run locally
+
+### 1. Get the repository and configure environment
+
+```bash
+git clone https://github.com/Manis30/SmartPlant.git
+cd SmartPlant
+cp .env.example .env
 ```
-Domo configuration (optional — never commit `.env` or expose `DOMO_DEVELOPER_TOKEN`):
-- `DOMO_INSTANCE_URL=https://your-instance.domo.com`
-- `DOMO_DEVELOPER_TOKEN=<your-token>`
-- `DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic`
 
-Without a Domo token, **100% of deterministic detection, correlation, impact ranking, approvals, action tracking, verification, Energy M&V, and replay scenarios work** using deterministic fallback narratives.
+On Windows PowerShell, use `Copy-Item .env.example .env` for the copy step.
 
 ### 2. PostgreSQL & Migrations
-Create the `smartplant` database on your local PostgreSQL installation (e.g., `127.0.0.1:5432`) and set `DATABASE_URL` in `.env`, then run migrations:
+
+Use Docker Compose (`docker compose up -d db`) or create a local `smartplant` database and run migrations:
 ```powershell
 & "D:\postgresql\bin\createdb.exe" -h 127.0.0.1 -p 5432 -U postgres smartplant
 cd d:\smartplant\backend
@@ -111,17 +139,78 @@ $env:ENABLE_IN_PROCESS_INGEST_WORKER="false"  # optional/valid when sharing Fast
   - `GET /api/v1/live/stream` rejects URL query tokens (`?token=`, `?access_token=`, etc.) with `401`.
   - Browser clients can either call `POST /api/v1/auth/sse-session` with `Authorization: Bearer <jwt>` to receive an `HttpOnly; SameSite=Lax` cookie (`OIDC_SSE_COOKIE_NAME`, `Secure=true` in production, accepted only on `GET /api/v1/live/stream`, `/api/v1/live/events`, and `/api/v1/auth/me` so state-changing endpoints stay immune to cookie CSRF) for native `EventSource({ withCredentials: true })`, or connect via authenticated `fetch()` streaming with `Authorization: Bearer <jwt>` directly. Clear the cookie via `POST /api/v1/auth/logout`.
 
-### 4. Run Frontend (React + TypeScript + Vite)
-```powershell
-cd d:\smartplant\frontend
-npm install
+Set `DATABASE_URL` in `.env` to match your local PostgreSQL credentials. With the included Compose database, the default is:
+
+```text
+DATABASE_URL=postgresql+psycopg://postgres:smartplant_dev@127.0.0.1:5432/smartplant
+```
+
+The Compose password is for local development only. Do not reuse it in a deployed environment.
+
+### 2. Start PostgreSQL
+
+```bash
+docker compose up -d db
+```
+
+Alternatively, create an empty PostgreSQL database named `smartplant` yourself and point `DATABASE_URL` at it.
+
+### 3. Install backend dependencies, migrate, and start the API
+
+```bash
+cd backend
+uv sync --extra dev
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+The API docs are at `http://127.0.0.1:8000/docs`; health endpoint is `http://127.0.0.1:8000/api/v1/health`.
+
+### 4. Start the frontend
+
+In a second terminal from the repository root:
+
+```bash
+cd frontend
+npm ci
 npm run dev
 ```
 - Production build check: `npm run build`
 - Operator UI: `http://localhost:5173` (proxies `/api` to `http://127.0.0.1:8000`)
 
-### 5. Run Automated Tests
-```powershell
-cd d:\smartplant\backend
-.\.venv\Scripts\pytest.exe -v
+Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI server.
+
+### 5. Optional Domo AI narrative integration
+
+The app works without a Domo token. To enable optional narrative generation, set these values in `.env` using credentials from your Domo developer account:
+
+```text
+DOMO_INSTANCE_URL=https://your-instance.domo.com
+DOMO_DEVELOPER_TOKEN=your-token
+DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic
 ```
+
+Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions.
+
+## Verification
+
+Run the backend suite against a migrated PostgreSQL database:
+
+```bash
+cd backend
+uv run pytest -q
+```
+
+Build the frontend:
+
+```bash
+cd frontend
+npm ci
+npm run build
+```
+
+GitHub Actions runs both checks on pushes and pull requests to `main`, with a disposable PostgreSQL service for backend tests.
+
+## Production integration boundary
+
+This repository is a synthetic customer-pitch demo, not a production plant deployment. Real deployments still need customer-specific OT/IT connectors (such as historian, MES, CMMS, and identity systems), plant mapping and data validation, role-based authentication, monitoring and retention policies, and safety review. Keep production actions behind the customer’s approved control systems and human procedures.

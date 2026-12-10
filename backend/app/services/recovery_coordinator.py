@@ -4655,31 +4655,58 @@ def _check_and_escalate_slas_core(
             )
             escalated_events.append({"case_id": case.id, "case_code": case.case_code, "to_role": target_role, "reason": "missed_ack"})
 
-        # 2. Overdue pending approval SLA
-        pend_appr = db.scalar(
-            select(ApprovalRecord).where(
-                ApprovalRecord.case_id == case.id,
-                ApprovalRecord.status == "Pending",
-                ApprovalRecord.due_utc.is_not(None),
-            )
+        # 2. Overdue pending approval SLA (independent from acknowledgement deadlines).
+        # Move an overdue approval to the next authority level while preserving history,
+        # or renew the Plant Head deadline when already at the top level.
+        pending_approval = db.scalar(
+            select(ApprovalRecord)
+            .where(ApprovalRecord.case_id == case.id, ApprovalRecord.status == "Pending")
+            .order_by(desc(ApprovalRecord.created_at_utc))
         )
-        if pend_appr and pend_appr.due_utc and now_u > ensure_utc(pend_appr.due_utc) and pend_appr.level < 2:
-            prev_lvl = pend_appr.level
-            new_lvl = min(2, prev_lvl + 1)
-            target_role = ["Shift Lead", "Department Manager", "Plant Head"][new_lvl]
-            pend_appr.level = new_lvl
-            pend_appr.required_roles = [target_role, "Plant Head"] if new_lvl == 1 else ["Plant Head"]
-            pend_appr.due_utc = now_u + timedelta(seconds=mgr_sla_s)
-            case.approval_level = new_lvl
+        if (
+            pending_approval
+            and pending_approval.due_utc
+            and now_u > ensure_utc(pending_approval.due_utc)
+        ):
+            previous_level = pending_approval.level
+            missed_due_utc = ensure_utc(pending_approval.due_utc)
+            next_level = min(2, max(case.approval_level, pending_approval.level) + 1)
+            target_role = ["Shift Lead", "Department Manager", "Plant Head"][next_level]
+            case.approval_level = next_level
             case.escalated = True
+
+            if next_level > previous_level:
+                pending_approval.status = "Escalated"
+                db.flush()
+                db.add(
+                    ApprovalRecord(
+                        id=str(uuid.uuid4()),
+                        case_id=case.id,
+                        plan_version=pending_approval.plan_version,
+                        level=next_level,
+                        action_scope=pending_approval.action_scope,
+                        restricted_action_type=pending_approval.restricted_action_type,
+                        required_roles=[target_role, "Plant Head"] if next_level == 1 else ["Plant Head"],
+                        status="Pending",
+                        due_utc=now_u + timedelta(seconds=mgr_sla_s),
+                        created_at_utc=now_u,
+                    )
+                )
+            else:
+                pending_approval.required_roles = ["Plant Head"]
+                pending_approval.due_utc = now_u + timedelta(seconds=mgr_sla_s)
+
             append_case_event(
                 db,
                 case,
                 event_kind="approval_sla_escalated",
-                to_status="Escalated",
+                to_status="Escalated" if case.status == "Pending Approval" else None,
                 actor_role="SLA Monitor",
-                actor_name="Approval SLA Timer",
-                summary=f"Approval SLA overdue at level {prev_lvl}; escalated to level {new_lvl} ({target_role}).",
+                actor_name="Escalation Timer",
+                summary=(
+                    f"Approval SLA missed (due {missed_due_utc.isoformat()}); "
+                    f"restricted action escalated to level {next_level} ({target_role})."
+                ),
                 at_utc=now_u,
             )
             notif_emitted = (
@@ -4687,15 +4714,27 @@ def _check_and_escalate_slas_core(
                     db,
                     plant_id=plant_id,
                     case_id=case.id,
-                    target_roles=[target_role],
+                    target_roles=[target_role] if target_role == "Plant Head" else [target_role, "Plant Head"],
                     severity="critical",
-                    subject=f"ESCALATION L{new_lvl}: {case.case_code} approval overdue",
-                    body=f"Pending approval escalated to {target_role}.",
+                    subject=f"ESCALATION L{next_level}: {case.case_code} approval overdue",
+                    body=f"Restricted action approval escalated to {target_role} after its SLA expired.",
                     now_utc=now_u,
                 )
                 or notif_emitted
             )
-            escalated_events.append({"case_id": case.id, "case_code": case.case_code, "to_role": target_role, "reason": "approval_overdue"})
+            log_audit(
+                db,
+                plant_id=plant_id,
+                case_id=case.id,
+                actor_role="SLA Monitor",
+                actor_name="Escalation Timer",
+                kind="approval_escalation",
+                message=f"{case.case_code} approval escalated to {target_role} after missing its SLA.",
+                at_utc=now_u,
+            )
+            escalated_events.append(
+                {"case_id": case.id, "case_code": case.case_code, "to_role": target_role, "reason": "missed_approval"}
+            )
 
         # 3. Overdue active work actions (notify once per action)
         overdue_acts = db.scalars(
@@ -4966,7 +5005,8 @@ def decide_approval(
                     restricted_action_type=appr.restricted_action_type,
                     required_roles=appr.required_roles,
                     status="Pending",
-                    due_utc=ensure_utc(now_utc) + timedelta(seconds=lead_sla_s),
+                    due_utc=ensure_utc(now_utc)
+                    + timedelta(seconds=mgr_sla_s if appr.level >= 1 else lead_sla_s),
                     created_at_utc=ensure_utc(now_utc),
                 )
             )
