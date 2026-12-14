@@ -25,6 +25,7 @@ from app.models import (
     TelemetryReading,
     Vendor,
 )
+from app.services.config_service import CONFIG_KEYS, PRIORITY_WEIGHT_KEYS, get_threshold_map, valid_numeric_config
 
 LIVE_PRODUCTION_STATE_MAX_AGE_SECONDS = 300
 LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS = 26 * 60 * 60
@@ -279,11 +280,30 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
     domains = {"utilities": utilities, "energy": energy, "production": production, "workforce": workforce, "ehs": ehs}
     statuses = {item["status"] for item in domains.values()}
     overall = "ready" if statuses == {"ready"} else "blocked" if "blocked" in statuses else "degraded" if "degraded" in statuses else "partial"
+    configuration = get_threshold_map(db, plant.id)
+    required = CONFIG_KEYS - {
+        key for key in CONFIG_KEYS if key.startswith("critical_")
+    }
+    rule_config = {
+        "R1": {"critical_air_pressure"}, "R2": {"critical_temp_factor"}, "R3": {"critical_vibration"},
+        "R4": {"critical_flow_factor"}, "R5": {"critical_steam_high", "critical_steam_low"},
+        "R6": {"critical_current_factor"},
+    }
+    for tag in live_tags:
+        required.update(rule_config.get(tag.rule_code, ()))
+    missing = sorted(
+        key for key in required if key not in configuration or not valid_numeric_config(key, configuration[key].value_num)
+    )
+    if any(key not in (plant.priority_weights or {}) for key in PRIORITY_WEIGHT_KEYS):
+        missing.append("priority_weights")
+    if missing:
+        overall = "blocked"
     return {
         "plant_id": plant.id,
         "mode": "live",
         "assessed_at_utc": now.isoformat(),
         "overall_status": overall,
+        "missing_configuration_keys": missing,
         "agent_policy": "Use only current plant-owned evidence; unknown or stale state must be stated as unknown and must not be interpreted as safe, normal, or recovered.",
         "domains": domains,
     }

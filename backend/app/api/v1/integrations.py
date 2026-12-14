@@ -110,7 +110,7 @@ class _LineMaster(_MasterRow):
     base_kw: float = Field(ge=0, le=10_000_000)
     standby_frac: float = Field(ge=0, le=1)
     uses_compressed_air: bool
-    unit_name: str = Field(default="units", max_length=64)
+    unit_name: str = Field(min_length=1, max_length=64)
 
 
 class _AssetMaster(_MasterRow):
@@ -145,6 +145,17 @@ class _TagMaster(_MasterRow):
     warn_lo: float | None = None
     warn_hi: float | None = None
     stale_after_s: int = Field(default=15, ge=1, le=86400)
+    rule_code: Literal["R1", "R2", "R3", "R4", "R5", "R6", "R7"] | None = None
+
+    @model_validator(mode="after")
+    def validate_rule_limits(self):
+        if self.rule_code in {"R1", "R4", "R5"} and self.lo_limit is None:
+            raise ValueError("Selected rule requires a lower limit.")
+        if self.rule_code in {"R2", "R3", "R5", "R6"} and self.hi_limit is None:
+            raise ValueError("Selected rule requires an upper limit.")
+        if self.lo_limit is not None and self.hi_limit is not None and self.lo_limit >= self.hi_limit:
+            raise ValueError("Lower limit must be less than upper limit.")
+        return self
 
 
 class _OrderMaster(_MasterRow):
@@ -835,6 +846,8 @@ async def upsert_plant_master_data(
             else:
                 for field in fields:
                     setattr(current, field, row[field])
+            if name == "sensors" and row["rule_code"] is not None:
+                current.rule_code = row["rule_code"]
                 counts[name]["updated"] += 1
             if name in {"lines", "orders"}:
                 current.is_synthetic = False

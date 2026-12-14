@@ -16,6 +16,7 @@ from app.core.logging_config import configure_logging
 from app.db.session import SessionLocal, engine
 from app.models import Plant, SimulationRun
 from app.seed.seeder import seed_plant_data
+from app.services.config_service import MissingPlantConfiguration
 from app.services.event_bus import live_bus, prune_live_stream_outbox
 from app.services.event_ingest_queue import (
     drain_ingest_queue_once,
@@ -250,6 +251,13 @@ async def safe_unhandled_exception_handler(request: Request, exc: Exception) -> 
             "advisory_only": True,
         },
     )
+
+@app.exception_handler(MissingPlantConfiguration)
+async def plant_configuration_required(_request: Request, exc: MissingPlantConfiguration) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "detail": str(exc), "status": "configuration_required", "missing_key": exc.key,
+    })
+
 
 app.add_middleware(
     CORSMiddleware,

@@ -74,6 +74,8 @@ from app.services.agents.workforce_agent import (
     verify_workforce_coverage_recovery,
 )
 from app.services.config_service import (
+    MissingPlantConfiguration,
+    PRIORITY_WEIGHT_KEYS,
     current_tariff_rate,
     get_action_policy,
     get_num_config,
@@ -477,6 +479,8 @@ def compute_priority_rank(
     Deterministic incident ranking using configured weights:
     safety, production_impact, order_urgency, downtime, cost, confidence.
     """
+    if not plant.is_synthetic and any(key not in (plant.priority_weights or {}) for key in PRIORITY_WEIGHT_KEYS):
+        raise MissingPlantConfiguration(plant.id, "priority_weights")
     w = plant.priority_weights or {
         "safety": 0.25,
         "production_impact": 0.25,
