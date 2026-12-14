@@ -472,7 +472,7 @@ def compute_priority_rank(
     output_loss_uph: float,
     max_urgency_weight: float,
     est_downtime_min: int,
-    est_cost_exposure: float,
+    est_cost_exposure: float | None,
     confidence: float,
     sources: list[str],
 ) -> tuple[float, str, dict[str, Any]]:
@@ -498,7 +498,7 @@ def compute_priority_rank(
     down_sub = min(100.0, (est_downtime_min / 60.0) * 100.0)
     # Normalize exposure against plant-local overtime capacity instead of assuming a currency.
     cost_ref = max(1.0, (plant.overtime_hourly_rate or 1.0) * 200.0)
-    cost_sub = min(100.0, (est_cost_exposure / cost_ref) * 100.0)
+    cost_sub = min(100.0, (est_cost_exposure / cost_ref) * 100.0) if est_cost_exposure is not None else 0.0
     conf_sub = round(max(0.0, min(1.0, confidence)) * 100.0, 1)
 
     total = round(
@@ -547,7 +547,7 @@ def compute_priority_rank(
                 "weight": w.get("cost", 0.10),
                 "raw_score": round(cost_sub, 1),
                 "weighted": round(w.get("cost", 0.10) * cost_sub, 1),
-                "reason": f"Est. exposure {sym}{est_cost_exposure:,.0f}",
+                "reason": f"Est. exposure {sym}{est_cost_exposure:,.0f}" if est_cost_exposure is not None else "Cost exposure unavailable",
             },
             {
                 "factor": "Signal confidence",
@@ -839,8 +839,8 @@ def execute_allowed_digital_tool(
                 line_id=p.get("line_id"),
                 asset_id=p.get("asset_id"),
                 measure_type=p["measure_type"],
-                est_kwh=float(p.get("est_kwh", 0.0)),
-                est_cost=float(p.get("est_cost", 0.0)),
+                est_kwh=float(p["est_kwh"]) if p.get("est_kwh") is not None else None,
+                est_cost=float(p["est_cost"]) if p.get("est_cost") is not None else None,
                 now_utc=now_utc,
                 plant_id=plant_id,
             )
@@ -2143,9 +2143,9 @@ def _process_utility_sensor_event_core(
         "impacted_orders": prod.impacted_orders,
         "energy_idle_supported": energy_assess.supported if energy_assess else False,
         "energy_idle_note": energy_assess.reason if energy_assess else "Not evaluated",
-        "estimated_avoidable_kwh": energy_assess.est_kwh if (energy_assess and energy_assess.supported) else 0.0,
-        "estimated_avoidable": energy_assess.est_cost if (energy_assess and energy_assess.supported) else 0.0,
-        "estimated_avoidable_cost": energy_assess.est_cost if (energy_assess and energy_assess.supported) else 0.0,
+        "estimated_avoidable_kwh": energy_assess.est_kwh if (energy_assess and energy_assess.supported) else None,
+        "estimated_avoidable": energy_assess.est_cost if (energy_assess and energy_assess.supported) else None,
+        "estimated_avoidable_cost": energy_assess.est_cost if (energy_assess and energy_assess.supported) else None,
         "staffing_implication": (
             f"1x {req_skill} technician matched: {chosen_cand.name} ({chosen_cand.kind})"
             if chosen_cand
@@ -2408,8 +2408,8 @@ def _process_utility_sensor_event_core(
         },
         {
             "option": "Option B: Redundant Standby / Reduced-Load Operation During Inspection",
-            "est_downtime_min": round(prod.estimated_downtime_min * 0.6),
-            "est_cost_exposure": round(total_cost_exposure * 0.75, 0),
+            "est_downtime_min": None,
+            "est_cost_exposure": None,
             "risk": "Medium/High — pressure instability may trigger repeat line trip or scrap",
             "verdict": "Fallback only if standby capacity verified",
         },
@@ -2726,10 +2726,21 @@ def _process_energy_event_core(
     src_ev.zone_id = line.zone_id if line else (asset.zone_id if asset else None)
 
     evaluation_time = now_utc if plant.is_synthetic else src_ev.received_at_utc
-    local_hour = ensure_utc(evaluation_time).astimezone(ZoneInfo(plant.timezone)).hour
-    tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
-    est_kwh = 0.0 if measure_type == "tou_shift" else 160.0
-    est_cost = round(207.0 * (rate * 0.45), 0) if measure_type == "tou_shift" else round(160.0 * rate, 0)
+    if plant.is_synthetic:
+        local_hour = ensure_utc(evaluation_time).astimezone(ZoneInfo(plant.timezone)).hour
+        tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+        est_kwh = 0.0 if measure_type == "tou_shift" else 160.0
+        est_cost = round(207.0 * (rate * 0.45), 0) if measure_type == "tou_shift" else round(160.0 * rate, 0)
+        value_stage = "estimated"
+        benefit = f"Synthetic assumption: {est_kwh} kWh / {sym}{est_cost:,.0f}, pending M&V."
+        estimate_source = f"Synthetic tariff scenario ({tariff_name} {sym}{rate}/kWh)"
+    else:
+        tariff_name, rate = None, None
+        est_kwh, est_cost = None, None
+        value_stage = "unavailable"
+        benefit = "Savings unavailable until a comparable baseline and meter measurements are supplied."
+        estimate_source = "Operator-reported opportunity; quantitative baseline unavailable."
+    confidence = 0.9 if plant.is_synthetic else 0.0
 
     relevant_agents = _route_relevant_agents(
         domain="energy",
@@ -2779,13 +2790,13 @@ def _process_energy_event_core(
             case_id=existing_case.id,
             evidence_type="METER",
             source="Energy Analytics",
-            description=f"Estimated opportunity: {est_kwh} kWh / {sym}{est_cost:,.0f} (ESTIMATE — M&V pending)",
+            description=benefit,
             unit="kWh",
             payload={
                 "measure_type": measure_type,
                 "line_id": line_id,
                 "asset_id": asset_id,
-                "est_kwh": est_kwh,
+                "est_kwh": est_kwh, "value_stage": value_stage,
                 "est_cost": est_cost,
                 "currency_code": plant.currency_code,
                 "tariff_name": tariff_name,
@@ -2802,15 +2813,15 @@ def _process_energy_event_core(
                 domain="energy",
                 finding_type=f"ENERGY_{measure_type.upper()}",
                 title=f"Energy opportunity ({measure_type.replace('_', ' ')}) — {line_id or asset_id}",
-                summary=f"Estimated {sym}{est_cost:,.0f} saving for {line_id or asset_id}; comparable M&V window required.",
+                summary=benefit,
                 severity="Medium",
-                confidence=0.9,
+                confidence=confidence,
                 evidence_ids=[ev_corr.evidence_code],
                 metrics={
                     "line_id": line_id,
                     "asset_id": asset_id,
                     "measure_type": measure_type,
-                    "est_kwh": est_kwh,
+                    "est_kwh": est_kwh, "value_stage": value_stage,
                     "est_cost": est_cost,
                     "currency_code": plant.currency_code,
                     "tariff_name": tariff_name,
@@ -2834,7 +2845,7 @@ def _process_energy_event_core(
                 "line_id": line_id,
                 "asset_id": asset_id,
                 "measure_type": measure_type,
-                "est_kwh": est_kwh,
+                "est_kwh": est_kwh, "value_stage": value_stage,
                 "est_cost": est_cost,
             },
         )
@@ -2853,10 +2864,10 @@ def _process_energy_event_core(
                     "id": corr_rec_id,
                     "domain": "energy",
                     "title": f"Execute {measure_type.replace('_', ' ')} on {line_id or asset_id}",
-                    "reason": f"Correlated under {tariff_name} ({sym}{rate}/kWh)",
+                    "reason": estimate_source,
                     "evidence_ids": [ev_corr.evidence_code],
-                    "confidence": 0.9,
-                    "expected_benefit": f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V passes)",
+                    "confidence": confidence,
+                    "expected_benefit": benefit,
                     "risks_constraints": "Schedule/load change requires approval; M&V tracked separately.",
                     "owner_role": "Production Line Supervisor",
                     "owner_name": en_owner,
@@ -2885,9 +2896,9 @@ def _process_energy_event_core(
                 requires_approval=True,
                 restricted_action_type="schedule_change",
                 recommendation_id=corr_rec_id,
-                expected_benefit=f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f}; savings remain unverified until M&V passes",
+                expected_benefit=benefit,
                 risks_constraints="Requires current schedule approval and a comparable post-action M&V window.",
-                confidence=0.9,
+                confidence=confidence,
                 status="Pending Approval",
                 due_utc=corr_deadline,
                 requester_issuer=actor.issuer,
@@ -2924,7 +2935,7 @@ def _process_energy_event_core(
             actor_role="Energy Agent",
             actor_name="Correlation Bus",
             summary=(
-                f"Correlated energy {measure_type} finding ({est_kwh} kWh / {sym}{est_cost:,.0f} estimated) into "
+                f"Correlated energy {measure_type} finding into "
                 f"{existing_case.case_code}: {corr_reason}. "
                 + (
                     f"Action {active_energy_action.action_code} remains active."
@@ -2982,8 +2993,8 @@ def _process_energy_event_core(
         max_urgency_weight=1.1,
         est_downtime_min=0,
         est_cost_exposure=est_cost,
-        confidence=0.9,
-        sources=[f"Tariff schedule ({tariff_name} {sym}{rate}/kWh)", f"Meter boundary ({line_id or asset_id})"],
+        confidence=confidence,
+        sources=[estimate_source, f"Requested scope: {line_id or asset_id}"],
     )
 
     case = IncidentCase(
@@ -2992,7 +3003,7 @@ def _process_energy_event_core(
         case_code=case_code,
         plant_id=plant_id,
         title=f"Energy opportunity ({measure_type.replace('_', ' ')}) — {line_id or asset_id}",
-        cause=f"Energy Agent detected {measure_type} opportunity (estimate pending M&V).",
+        cause=f"Reported energy opportunity: {measure_type}. {benefit}",
         primary_domain="energy",
         domains_involved=relevant_agents,
         affected_zones=[line.zone_id] if line else [],
@@ -3003,10 +3014,12 @@ def _process_energy_event_core(
         priority_score=prio_score,
         priority_rank_label=prio_label,
         priority_breakdown=prio_breakdown,
-        confidence=0.9,
+        confidence=confidence,
         business_impact={
             "currency_code": plant.currency_code,
             "currency_symbol": sym,
+            "energy_value_stage": value_stage,
+            "energy_estimate_basis": estimate_source,
             "estimated_avoidable_kwh": est_kwh,
             "estimated_avoidable": est_cost,
             "estimated_avoidable_cost": est_cost,
@@ -3031,7 +3044,7 @@ def _process_energy_event_core(
         case_id=case.id,
         evidence_type="METER",
         source="Energy Analytics",
-        description=f"Estimated opportunity: {est_kwh} kWh / {sym}{est_cost:,.0f} (ESTIMATE — M&V pending)",
+        description=benefit,
         at_utc=now_utc,
     )
     rec_id = f"REC-{case_code}-1"
@@ -3040,10 +3053,10 @@ def _process_energy_event_core(
             "id": rec_id,
             "domain": "energy",
             "title": f"Execute {measure_type.replace('_', ' ')} on {line_id or asset_id}",
-            "reason": f"Tariff/waste opportunity detected under {tariff_name} ({sym}{rate}/kWh)",
+            "reason": estimate_source,
             "evidence_ids": [ev.evidence_code],
-            "confidence": 0.9,
-            "expected_benefit": f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V passes)",
+            "confidence": confidence,
+            "expected_benefit": benefit,
             "risks_constraints": "Schedule/load move requires human approval; savings remain Pending until comparable window verified.",
             "owner_role": owner_role,
             "owner_name": owner_name,
@@ -3077,11 +3090,11 @@ def _process_energy_event_core(
             domain="energy",
             finding_type=f"ENERGY_{measure_type.upper()}",
             title=case.title,
-            summary=f"Estimated {sym}{est_cost:,.0f} saving. Requires schedule/crew approval and comparable post-action M&V.",
+            summary=benefit,
             severity="Medium",
-            confidence=0.9,
+            confidence=confidence,
             evidence_ids=[ev.evidence_code],
-            metrics={"est_kwh": est_kwh, "est_cost": est_cost},
+            metrics={"est_kwh": est_kwh, "value_stage": value_stage, "est_cost": est_cost},
             is_deterministic=True,
             created_at_utc=ensure_utc(now_utc),
         )
@@ -3098,7 +3111,7 @@ def _process_energy_event_core(
             "line_id": line_id,
             "asset_id": asset_id,
             "measure_type": measure_type,
-            "est_kwh": est_kwh,
+            "est_kwh": est_kwh, "value_stage": value_stage,
             "est_cost": est_cost,
         },
     )
@@ -3116,9 +3129,9 @@ def _process_energy_event_core(
         requires_approval=True,
         restricted_action_type="schedule_change",
         recommendation_id=rec_id,
-        expected_benefit=f"Est. {est_kwh} kWh / {sym}{est_cost:,.0f}",
+        expected_benefit=benefit,
         risks_constraints="Requires schedule approval & comparable M&V window",
-        confidence=0.9,
+        confidence=confidence,
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,
@@ -3159,7 +3172,7 @@ def _process_energy_event_core(
             "target_roles": [owner_role, "Production Line Supervisor"],
             "severity": "warn",
             "subject": f"[{prio_label}] {case.case_code}: {case.title}",
-            "body": f"Energy opportunity awaiting approval. Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V).",
+            "body": f"Energy opportunity awaiting approval. {benefit}",
         },
     )
     recalculate_case_impact_ledger(db, case=case, now_utc=now_utc)
@@ -3772,7 +3785,9 @@ def _process_workforce_absence_event_core(
     owner_role = "Workforce Coordinator"
     owner_name = _owner_name_for_role(db, owner_role, plant_id)
     deadline = ensure_utc(now_utc) + timedelta(seconds=exec_sla_s)
-    est_cost = chosen.est_ot_cost if chosen else round(8.0 * plant.overtime_hourly_rate, 0)
+    est_cost = chosen.est_ot_cost if chosen else (round(8.0 * plant.overtime_hourly_rate, 0) if plant.is_synthetic else None)
+
+    cost_description = f"estimated staffing cost {sym}{est_cost:,.0f}" if est_cost is not None else "staffing cost unavailable"
 
     prio_score, prio_label, prio_breakdown = compute_priority_rank(
         plant,
@@ -3864,7 +3879,7 @@ def _process_workforce_absence_event_core(
             "reason": "; ".join(chosen.reasons) if chosen else f"No eligible {skill} candidate met rest/OT/cert rules",
             "evidence_ids": [ev.evidence_code],
             "confidence": 0.92,
-            "expected_benefit": f"Eliminates staffing gap on {emp.line_id or emp.department} (est. cost {sym}{est_cost:,.0f})",
+            "expected_benefit": f"Eliminates staffing gap on {emp.line_id or emp.department} ({cost_description})",
             "risks_constraints": "Overtime, shift moves, and reassignments require manager approval.",
             "owner_role": owner_role,
             "owner_name": owner_name,
@@ -3886,7 +3901,7 @@ def _process_workforce_absence_event_core(
         {
             "option": "Option B: Run line at reduced crew capacity",
             "est_downtime_min": 15,
-            "est_cost_exposure": round(est_cost * 1.4, 0),
+            "est_cost_exposure": None,
             "risk": "Reduces throughput and delays active orders",
             "verdict": "Fallback",
         },
@@ -5349,11 +5364,13 @@ def _process_workforce_change_event_core(
     shortfall = max(1, int(coverage.get("max_shortfall") or 0))
     est_cost = (
         chosen.est_ot_cost
-        if chosen and chosen.est_ot_cost > 0
-        else round(8.0 * plant.overtime_hourly_rate * shortfall, 0)
+        if chosen
+        else (round(8.0 * plant.overtime_hourly_rate * shortfall, 0) if plant.is_synthetic else None)
     )
     out_loss_uph = round((line_obj.rated_uph * 0.25) if line_obj else 0.0, 1)
     severity = "High" if (shortfall >= 2 or staffing_risk["risk_level"] == "high" or (vendor_impact and vendor_impact["deactivated_with_crew"])) else "Medium"
+
+    cost_description = f"estimated staffing cost {sym}{est_cost:,.0f}" if est_cost is not None else "staffing cost unavailable"
 
     prio_score, prio_label, prio_breakdown = compute_priority_rank(
         plant,
@@ -5452,7 +5469,7 @@ def _process_workforce_change_event_core(
                 "reason": "; ".join(chosen.reasons),
                 "evidence_ids": [ev.evidence_code],
                 "confidence": 0.91,
-                "expected_benefit": f"Restores crew coverage on {primary_line or primary_shift} (est. cost {sym}{est_cost:,.0f})",
+                "expected_benefit": f"Restores crew coverage on {primary_line or primary_shift} ({cost_description})",
                 "risks_constraints": "Advisory only — overtime, shift moves, and reassignments require human approval; no HRMS write.",
                 "owner_role": owner_role,
                 "owner_name": owner_name,
@@ -5535,7 +5552,7 @@ def _process_workforce_change_event_core(
         {
             "option": "Option B: Run affected line at reduced crew capacity",
             "est_downtime_min": 20 * shortfall,
-            "est_cost_exposure": round(est_cost * 1.4, 0),
+            "est_cost_exposure": None,
             "risk": "Output slowdown & SLA slip on active production orders",
             "verdict": "Fallback",
         },
@@ -7505,10 +7522,12 @@ def _run_recovery_verification_core(
 def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[str, Any]:
     """Aggregate plant-level operational and business value metrics, separating estimates from verified M&V."""
     plant = get_plant(db, plant_id)
-    cases = db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+    now_utc = utcnow()
+    all_cases = db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+    cases = [case for case in all_cases if case.is_synthetic == plant.is_synthetic]
     case_provenance = {
-        "synthetic": sum(bool(case.is_synthetic) for case in cases),
-        "live": sum(not bool(case.is_synthetic) for case in cases),
+        "synthetic": sum(bool(case.is_synthetic) for case in all_cases),
+        "live": sum(not bool(case.is_synthetic) for case in all_cases),
     }
     source_event_provenance = {"synthetic": 0, "live": 0}
     for is_synthetic, count in db.execute(
@@ -7532,45 +7551,52 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
     ]
     mttr_s = round(sum(res_times) / len(res_times), 1) if res_times else None
 
-    open_exposure = sum(
-        float((c.business_impact or {}).get("estimated_total_exposure", 0.0)) for c in open_cases
-    )
-    open_output_loss_uph = sum(
-        float((c.business_impact or {}).get("output_loss_uph", 0.0)) for c in open_cases
-    )
-    est_downtime_min = sum(
-        float((c.business_impact or {}).get("estimated_downtime_min", 0.0)) for c in cases
-    )
+    def case_metric(records, key, digits):
+        values = [case.business_impact[key] for case in records
+                  if (case.business_impact or {}).get(key) is not None]
+        return round(sum(float(value) for value in values), digits) if values else None
+
+    open_exposure = case_metric(open_cases, "estimated_total_exposure", 0)
+    open_output_loss_uph = case_metric(open_cases, "output_loss_uph", 1)
+    est_downtime_min = case_metric(cases, "estimated_downtime_min", 1)
 
     case_ids = [c.id for c in cases]
     actions = db.scalars(select(WorkAction).where(WorkAction.case_id.in_(case_ids))).all() if case_ids else []
     completed_acts = sum(1 for a in actions if a.status == "Completed")
-    action_completion_pct = round((completed_acts / len(actions)) * 100.0, 1) if actions else 100.0
+    action_completion_pct = round((completed_acts / len(actions)) * 100.0, 1) if actions else None
 
     verifs = db.scalars(select(VerificationRecord).where(VerificationRecord.case_id.in_(case_ids))).all() if case_ids else []
     passed_verifs = sum(1 for v in verifs if v.status == "Passed")
-    verif_pass_pct = round((passed_verifs / len(verifs)) * 100.0, 1) if verifs else 100.0
+    verif_pass_pct = round((passed_verifs / len(verifs)) * 100.0, 1) if verifs else None
 
     mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id.in_(case_ids))).all() if case_ids else []
-    verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mvs if m.status == "Verified")
-    verified_cost = sum(m.measured_savings or 0.0 for m in mvs if m.status == "Verified")
-    estimated_pending_kwh = sum(m.est_kwh for m in mvs if m.status == "Pending")
-    estimated_pending_cost = sum(m.est_cost for m in mvs if m.status == "Pending")
+    verified_energy = [mv.measured_savings_kwh for mv in mvs
+                       if mv.status == "Verified" and mv.measured_savings_kwh is not None]
+    verified_costs = [mv.measured_savings for mv in mvs
+                      if mv.status == "Verified" and mv.measured_savings is not None]
+    pending_energy = [mv.est_kwh for mv in mvs if mv.status == "Pending" and mv.est_kwh is not None]
+    pending_costs = [mv.est_cost for mv in mvs if mv.status == "Pending" and mv.est_cost is not None]
+    estimated_pending_kwh = sum(pending_energy) if pending_energy else None
+    estimated_pending_cost = sum(pending_costs) if pending_costs else None
     rejected_mv_count = sum(1 for m in mvs if m.status == "Rejected")
     verified_mv_count = sum(1 for m in mvs if m.status == "Verified")
     pending_mv_count = sum(1 for m in mvs if m.status == "Pending")
     evidence_count = len(db.scalars(select(EvidenceRef.id).where(EvidenceRef.case_id.in_(case_ids))).all()) if case_ids else 0
 
-    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()
-    total_kw = sum(l.current_kw for l in lines)
+    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id, ProductionLine.is_synthetic == plant.is_synthetic)).all()
+    total_kw = sum(l.current_kw for l in lines) if lines and all(l.current_kw is not None for l in lines) else None
     total_uph = sum(l.units_per_hour_actual for l in lines)
-    sec_now = round(total_kw / total_uph, 3) if total_uph > 0 else None
-    tariff_name, rate = current_tariff_rate(db, 10, plant_id)
-    cost_per_unit = round(sec_now * rate, 2) if sec_now is not None else None
+    sec_now = round(total_kw / total_uph, 3) if total_kw is not None and total_uph > 0 else None
+    local_hour = now_utc.astimezone(ZoneInfo(plant.timezone)).hour
+    try:
+        tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+    except MissingPlantConfiguration:
+        tariff_name, rate = None, None
+    cost_per_unit = round(sec_now * rate, 2) if sec_now is not None and rate is not None else None
 
     # Backfill missing ledger entries (or legacy pre-timestamps/obsolete-EHS entries) idempotently, then aggregate via SQL
     existing_ledger_cases = set(
-        db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id).distinct()).all()
+        db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic).distinct()).all()
     )
     stale_legacy_cases = set(
         db.scalars(
@@ -7620,7 +7646,7 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
             ).label("fin_sum"),
             func.coalesce(func.sum(sa_case((CaseImpactEntry.financial_value.is_(None), 1), else_=0)), 0).label("no_cost_cnt"),
         )
-        .where(CaseImpactEntry.plant_id == plant_id)
+        .where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic)
         .group_by(family_expr, CaseImpactEntry.unit, CaseImpactEntry.value_stage)
     ).all()
 
@@ -7668,7 +7694,7 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
 
     ledger_summary = {
         "distinct_cases_covered": len(
-            set(db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id).distinct()).all())
+            set(db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic).distinct()).all())
         ),
         "counts_by_stage": counts_by_stage,
         "physical_measures_by_unit_and_stage": {
@@ -7704,19 +7730,19 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
         "currency_symbol": plant.currency_symbol,
         "unit_system": plant.unit_system,
         "timezone": plant.timezone,
-        "open_risk_exposure": round(open_exposure, 0),
-        "open_output_loss_uph": round(open_output_loss_uph, 1),
+        "open_risk_exposure": open_exposure,
+        "open_output_loss_uph": open_output_loss_uph,
         "mtta_seconds": mtta_s,
         "mttr_seconds": mttr_s,
-        "cumulative_est_downtime_min": round(est_downtime_min, 1),
+        "cumulative_est_downtime_min": est_downtime_min,
         "factory_sec_kwh_per_unit": sec_now,
         "energy_cost_per_unit": cost_per_unit,
         "action_completion_pct": action_completion_pct,
         "verification_pass_pct": verif_pass_pct,
-        "verified_savings_kwh": round(verified_kwh, 1),
-        "verified_savings_cost": round(verified_cost, 0),
-        "estimated_pending_kwh": round(estimated_pending_kwh, 1),
-        "estimated_pending_cost": round(estimated_pending_cost, 0),
+        "verified_savings_kwh": round(sum(verified_energy), 1) if verified_energy else None,
+        "verified_savings_cost": round(sum(verified_costs), 0) if verified_costs else None,
+        "estimated_pending_kwh": round(estimated_pending_kwh, 1) if estimated_pending_kwh is not None else None,
+        "estimated_pending_cost": round(estimated_pending_cost, 0) if estimated_pending_cost is not None else None,
         "impact_ledger": ledger_summary,
         "provenance": {
             "cases_by_source": case_provenance,

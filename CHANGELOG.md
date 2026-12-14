@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-09** reports unavailable live energy estimates and empty KPI denominators as null. Synthetic assumptions remain labelled and separate from live values.
+
 - **WP-08** binds EHS clearance to the specific report and requires an independent live clearer. The worker alerts once per panel connectivity outage.
 
 - **WP-07** correlates cases by recent accepted evidence. A repeat on the same asset can link to a closed predecessor.

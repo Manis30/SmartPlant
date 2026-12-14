@@ -508,7 +508,7 @@ def operations_board(
     ).all()
     verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mv_all if m.status == "Verified")
     verified_value = sum(m.measured_savings or 0.0 for m in mv_all if m.status == "Verified")
-    pending_kwh = sum(m.est_kwh for m in mv_all if m.status == "Pending")
+    pending_kwh = [m.est_kwh for m in mv_all if m.status == "Pending" and m.est_kwh is not None]
 
     # Latest readings for key sensors
     key_tags = db.scalars(
@@ -592,7 +592,7 @@ def operations_board(
             "source_sequence_rejections": source_sequence_rejections,
             "verified_savings_kwh": round(verified_kwh, 1),
             "verified_savings": round(verified_value, 0),
-            "pending_estimated_kwh": round(pending_kwh, 1),
+            "pending_estimated_kwh": round(sum(pending_kwh), 1) if pending_kwh else None,
         },
         "zones": [{"id": z.id, "name": z.name, "kind": z.kind, "gx": z.gx, "gy": z.gy, "line_id": z.line_id} for z in zones],
         "lines": [

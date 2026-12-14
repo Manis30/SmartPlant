@@ -410,8 +410,8 @@ def recalculate_case_impact_ledger(
     #    - Keep OT/vendor estimates 'estimated' until completed hours & actual payroll/vendor cost exist
     is_wf_case = (
         case.primary_domain == "workforce"
-        or "workforce" in (case.domains_involved or [])
-        or any(s.source_domain == "workforce" for s in src_events)
+        or any(action.domain == "workforce" for action in actions)
+        or any(s.source_domain == "workforce" and s.dedupe_status == "accepted" for s in src_events)
     )
     if is_wf_case:
         wf_ok, wf_checks, wf_expl = verify_workforce_coverage_recovery(db, case=case, now_utc=ref_utc)
@@ -685,12 +685,13 @@ def recalculate_case_impact_ledger(
             }
         else:
             has_cost = has_tariff and mv.est_cost is not None and mv.est_cost > 0
+            has_estimate = mv.est_kwh is not None or has_cost
             desired[m_key] = {
                 "domain": "energy",
                 "label": f"Estimated Pending M&V Savings ({mv.mv_code})",
-                "value_stage": "estimated",
+                "value_stage": "estimated" if has_estimate else "unavailable",
                 "status": "pending",
-                "value_num": float(mv.est_kwh),
+                "value_num": mv.est_kwh,
                 "unit": "kWh",
                 "financial_value": float(mv.est_cost) if has_cost else None,
                 "currency_code": plant.currency_code if has_cost else None,

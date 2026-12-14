@@ -230,6 +230,62 @@ def test_live_configuration_exposes_missing_threshold_and_tariff(worker_sessions
         assert "priority_weights" in readiness["missing_configuration_keys"]
 
 
+def test_value_summary_empty_denominators_and_measurements_are_unavailable(client):
+    summary = client.get("/api/v1/operations/value-summary")
+    assert summary.status_code == 200, summary.text
+    for field in ("action_completion_pct", "verification_pass_pct", "verified_savings_kwh",
+                  "estimated_pending_kwh", "estimated_pending_cost"):
+        assert summary.json()[field] is None
+
+
+def test_live_manual_energy_trigger_keeps_unmeasured_savings_unavailable(worker_sessions, monkeypatch):
+    from uuid import uuid4
+    from app.core.time_utils import utcnow
+    from app.models import CaseImpactEntry, Plant, PlantActionPolicy
+    from app.services.recovery_coordinator import process_energy_event
+
+    with worker_sessions() as db:
+        monkeypatch.setattr(db, "commit", db.flush)
+        plant = Plant(
+            id="WP09-TEST", name="Live energy fixture", short_name="Energy", manufacturing_type="Assembly",
+            timezone="Etc/UTC", currency_code="USD", currency_symbol="$", unit_system="metric",
+            overtime_hourly_rate=27, is_synthetic=False,
+            priority_weights={"safety": 0.25, "production_impact": 0.25, "order_urgency": 0.18,
+                              "downtime": 0.14, "cost": 0.1, "confidence": 0.08},
+        )
+        db.add(plant)
+        db.flush()
+        for key in ("correlation_window", "sla_ownership_ack", "sla_supervisor_approval", "sla_execution"):
+            db.add(RuleThreshold(plant_id=plant.id, key=key, category="test", value_num=1800))
+        for kind in ("create_pending_mv_record", "notify_owner"):
+            db.add(PlantActionPolicy(
+                id=str(uuid4()), plant_id=plant.id, action_kind=kind, tier=0, version=1,
+                changed_by_role="Plant Manager", changed_by_name="Fixture", change_reason="Disposable test policy.",
+            ))
+        db.add(PlantActionPolicy(
+            id=str(uuid4()), plant_id=plant.id, action_kind="schedule_change", tier=2, version=1,
+            approver_roles=["Plant Manager"], executor_roles=["Production Line Supervisor"],
+            changed_by_role="Plant Manager", changed_by_name="Fixture", change_reason="Disposable test policy.",
+        ))
+        db.flush()
+        result = process_energy_event(
+            db, plant_id=plant.id, measure_type="pf_correction", line_id=None, asset_id=None,
+            now_utc=utcnow(), idempotency_key="unmeasured-energy",
+            actor=ActorContext("Production Line Supervisor", "Fixture", plant.id, False, "oidc",
+                               subject="operator", issuer="https://identity.example.invalid"),
+        )
+        case = db.get(IncidentCase, result["case_id"])
+        assert case.business_impact["energy_value_stage"] == "unavailable"
+        assert case.business_impact["estimated_avoidable_kwh"] is None
+        mv = db.scalar(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id))
+        assert mv.status == "Pending"
+        assert mv.est_kwh is None and mv.est_cost is None
+        ledger = db.scalar(select(CaseImpactEntry).where(
+            CaseImpactEntry.case_id == case.id, CaseImpactEntry.measure_key.like("energy_mv:%"),
+        ))
+        assert ledger.value_stage == "unavailable" and ledger.value_num is None
+
+
 def test_two_plants_can_raise_their_first_alarm(client):
     for plant, sensor in (("PL-01", "S-AC-01-press"), ("PL-02", "S-P2-AC-01-press")):
         response = client.post("/api/v1/events/utility", headers={
