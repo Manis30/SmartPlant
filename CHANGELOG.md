@@ -8,6 +8,7 @@
 - Energy M&V now requires savings to exceed the configured `min_detectable_savings_kwh` threshold before reporting verified savings; live plants without this setting fail closed.
 - Integration service accounts now require an explicit expiry, reject expired credentials, and record last use.
 - Worker health diagnostics now expose bounded queue totals, pending jobs, dead letters, and expired leases.
+- Recovery ranking now uses configurable absolute production, energy, and cost reference values instead of only comparing options within one case.
 
 - **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
 

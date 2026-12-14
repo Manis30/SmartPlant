@@ -65,3 +65,5 @@ Energy M&V remains response-compatible. A matched window below `min_detectable_s
 Service-account creation now requires `expires_at_utc`. Account listings add expiry and last-use timestamps. Existing accounts receive a one-time migration expiry and must be rotated.
 
 `GET /api/v1/events/workers` adds a `queue` object with total, pending, dead-letter, and expired-lease counts plus an observation timestamp. Existing worker fields are unchanged.
+
+Recovery-plan score components remain additive. Ranker v2 uses plant-configured reference values for production impact, energy impact, and cost; live plants without these settings fail closed.

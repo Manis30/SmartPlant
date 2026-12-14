@@ -17,7 +17,7 @@ from app.services.agents.workforce_agent import evaluate_workforce_candidates
 from app.services.config_service import MissingPlantConfiguration, ThresholdMap, get_action_policy, get_num_config, get_threshold_map
 
 
-RANKER_VERSION = "recovery-options-v1"
+RANKER_VERSION = "recovery-options-v2"
 DEFAULT_WEIGHTS = {
     "production_impact": 0.30,
     "recovery_time": 0.15,
@@ -548,6 +548,11 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
 
     # Normalize comparable numeric criteria within this case; never compare unlike units directly.
     maxima: dict[str, float] = {}
+    reference_values = {
+        "production_impact": get_num_config(tmap, "recovery_rank_reference_production_impact", 100.0),
+        "energy_impact": get_num_config(tmap, "recovery_rank_reference_energy_impact", 1000.0),
+        "cost": get_num_config(tmap, "recovery_rank_reference_cost", 10000.0),
+    }
     feasible_metrics = [metrics for metrics, option in zip(all_metrics, options) if option["status"] == "feasible"]
     for criterion in ("production_impact", "energy_impact", "cost"):
         values = [float(m[criterion]) for m in feasible_metrics if m.get(criterion) is not None and float(m[criterion]) >= 0]
@@ -555,13 +560,13 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
     for option, metrics in zip(options, all_metrics):
         components: dict[str, dict[str, Any]] = {}
         raw_scores = {
-            "production_impact": min(1.0, float(metrics["production_impact"]) / maxima["production_impact"]) if metrics["production_impact"] is not None and maxima["production_impact"] else None,
+            "production_impact": min(1.0, float(metrics["production_impact"]) / reference_values["production_impact"]) if metrics["production_impact"] is not None and reference_values["production_impact"] > 0 else None,
             "recovery_time": max(0.0, 1.0 - float(metrics["recovery_time"]) / max_recovery_minutes) if metrics["recovery_time"] is not None else None,
-            "energy_impact": min(1.0, float(metrics["energy_impact"]) / maxima["energy_impact"]) if metrics["energy_impact"] is not None and maxima["energy_impact"] else None,
+            "energy_impact": min(1.0, float(metrics["energy_impact"]) / reference_values["energy_impact"]) if metrics["energy_impact"] is not None and reference_values["energy_impact"] > 0 else None,
             "workforce_feasibility": workforce_score if option["domain"] == "workforce" else (
                 1.0 if any(e.get("type") == "ROSTER" and e.get("quality") == "good" for e in option["evidence"]) else None
             ),
-            "cost": max(0.0, 1.0 - float(metrics["cost"]) / maxima["cost"]) if metrics["cost"] is not None and maxima["cost"] else None,
+            "cost": max(0.0, 1.0 - float(metrics["cost"]) / reference_values["cost"]) if metrics["cost"] is not None and reference_values["cost"] > 0 else None,
             "confidence": option["confidence"],
             "urgency": _urgency_score(option, case, now_utc, max_recovery_minutes),
         }

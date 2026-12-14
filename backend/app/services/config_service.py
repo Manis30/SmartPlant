@@ -46,6 +46,8 @@ CONFIG_KEYS = {
     "workforce_roster_max_age_seconds", "workforce_overtime_multiplier",
     *(f"workforce_score_{name}" for name in ("skill", "on_shift", "call_in", "same_line", "overtime_penalty")),
     "recovery_rank_max_evidence_age_seconds", "recovery_rank_max_recovery_minutes",
+    "recovery_rank_reference_production_impact", "recovery_rank_reference_energy_impact",
+    "recovery_rank_reference_cost",
     "recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds",
     *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
 }
