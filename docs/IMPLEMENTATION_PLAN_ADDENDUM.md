@@ -50,3 +50,9 @@ A new case can link to the latest closed case for the same triggering asset with
 The worker scans registered live panel heartbeats in bounded batches. A reported fault or a gap over five minutes produces one notification per outage. A connected pulse resets eligibility for a later outage. A site still needs to verify inventory completeness and operate its certified safety procedures.
 
 The clearance route selects the action for the specific EHS report and checks the current approval and evidence. For live incidents it compares OIDC issuer and subject against the recorded reporter, approval decision, start and completion identities.
+
+## WP-09 value availability
+
+An operator's energy trigger creates a pending measurement record. Live avoidable idle energy needs a metered idle interval and comparable baseline. Until that evidence exists, estimated amounts remain unavailable. Historical live preliminary energy estimates and placeholder line power are invalidated by the migration. Verified historical M&V values are retained.
+
+Plant value summaries filter by the selected plant and its data provenance. Ratios with no observations and aggregate energy values with no qualifying records remain null. The synthetic paths retain the labelled fixture calculations for comparison and replay.

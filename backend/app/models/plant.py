@@ -119,7 +119,7 @@ class ProductionLine(Base):
     unit_name: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="unknown")  # running, degraded, stopped
     output_factor: Mapped[float] = mapped_column(Float, default=1.0)
-    current_kw: Mapped[float] = mapped_column(Float, default=0.0)
+    current_kw: Mapped[float | None] = mapped_column(Float)
     units_per_hour_actual: Mapped[float] = mapped_column(Float, default=0.0)
     status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     state_source: Mapped[str | None] = mapped_column(String(120), nullable=True)

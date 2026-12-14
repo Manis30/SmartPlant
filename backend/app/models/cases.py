@@ -289,8 +289,8 @@ class EnergyBaselineMv(Base):
     asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     measure_type: Mapped[str] = mapped_column(String(48), nullable=False)  # standby_cut, air_leak_repair, tou_shift, pf_correction
     meter_boundary_id: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    est_kwh: Mapped[float] = mapped_column(Float, default=0.0)
-    est_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    est_kwh: Mapped[float | None] = mapped_column(Float)
+    est_cost: Mapped[float | None] = mapped_column(Float)
     baseline_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
     baseline_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     post_action_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
