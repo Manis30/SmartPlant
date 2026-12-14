@@ -48,6 +48,7 @@ from app.models import (
     UtilityAsset,
     Vendor,
     VerificationRecord,
+    RecoveryVerificationWindow,
     WorkAction,
     WorkforceAbsenceRecord,
     WorkforceAttritionRecord,
@@ -90,6 +91,7 @@ from app.services.domo_client import domo_client
 from app.services.event_bus import live_bus
 from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+from app.services.recovery_windows import assess_recovery_history
 from app.services.recovery_option_ranker import build_recovery_option_plan
 
 AGENT_TOOLS_POLICY = {
@@ -7012,16 +7014,35 @@ def _run_recovery_verification_core(
     if not case or (plant_id and case.plant_id != plant_id):
         raise ValueError("Case not found")
 
+    if case.status == "Closed":
+        return {"status": "Closed", "duplicate": True, "case_id": case.id}
     run_started_utc = run_started_utc or utcnow()
+    live = not case.is_synthetic
     tmap = get_threshold_map(db, case.plant_id)
     max_retries = int(get_num_config(tmap, "max_verification_retries", 2.0))
+    window = None
+    if live:
+        if case.plant_head_hold:
+            return {"status": case.status, "deferred": "plant_manager_hold", "case_id": case.id}
+        now_utc = ensure_utc(run_started_utc)
+        min_interval = get_num_config(tmap, "recovery_min_check_interval_seconds", 0)
+        latest_check = db.scalar(select(func.max(VerificationRecord.verified_at_utc)).where(
+            VerificationRecord.case_id == case.id,
+        ))
+        if latest_check and (now_utc - ensure_utc(latest_check)).total_seconds() < min_interval:
+            return {"status": case.status, "deferred": "verification_rate_limited", "case_id": case.id}
+        window = db.scalar(select(RecoveryVerificationWindow).where(
+            RecoveryVerificationWindow.case_id == case.id, RecoveryVerificationWindow.status == "observing",
+        ))
 
     case.verification_attempts += 1
     att = case.verification_attempts
 
     ut_ok, ut_stale_blocked, ut_checks, ut_expl = (
-        verify_equipment_recovery(db, case.affected_assets or [], now_utc, case.plant_id)
-        if "utilities" in (case.domains_involved or []) or case.affected_assets
+        verify_equipment_recovery(db, case.affected_assets or [], now_utc, case.plant_id, clear_alarm_state=not live)
+        if case.primary_domain == "utilities" or db.scalar(select(Alarm.id).where(
+            Alarm.plant_id == case.plant_id, Alarm.case_id == case.id,
+        ).limit(1)) or (not live and ("utilities" in (case.domains_involved or []) or case.affected_assets))
         else (True, False, [{"name": "No utility equipment attached", "ok": True, "detail": "N/A"}], "Not applicable")
     )
     case.equipment_recovered = ut_ok
@@ -7039,7 +7060,7 @@ def _run_recovery_verification_core(
         )
     )
 
-    prod_ok, prod_checks, next_inv = verify_production_recovery(db, case.affected_lines or [], case.plant_id)
+    prod_ok, prod_checks, next_inv = verify_production_recovery(db, case.affected_lines or [], case.plant_id, now_utc=now_utc)
     case.production_recovered = prod_ok
     case.next_investigation = next_inv if (ut_ok and not prod_ok) else None
     db.add(
@@ -7183,7 +7204,77 @@ def _run_recovery_verification_core(
             )
         )
 
-    if ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok:
+    live_recovery_passed = not live
+    live_relapse = False
+    if live:
+        energy_evidence_ok = True
+        if case.primary_domain == "energy":
+            energy_rows = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
+            energy_evidence_ok = bool(energy_rows) and all(row.quality_passed for row in energy_rows)
+        can_start = ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok and energy_evidence_ok
+        evidence_checks = [
+            {"name": "Equipment", "ok": ut_ok}, {"name": "Production", "ok": prod_ok},
+            {"name": "Workforce", "ok": wf_ok}, {"name": "EHS", "ok": ehs_ok},
+            {"name": "Required actions", "ok": actions_ok},
+            {"name": "Energy measurement basis", "ok": energy_evidence_ok},
+        ]
+        if window and case.last_event_at_utc and ensure_utc(case.last_event_at_utc) > window.started_at_utc:
+            window.status = "superseded"
+            window.ended_at_utc = now_utc
+            window.last_checked_at_utc = now_utc
+            window.checks = [{"name": "New linked evidence", "ok": False, "reason": "reassessment_required"}]
+            db.flush()
+            window = None
+        if window is None and can_start:
+            hold = get_num_config(tmap, "recovery_hold_seconds", 0)
+            max_gap = int(get_num_config(tmap, "recovery_max_observation_gap_seconds", 0))
+            if max_gap >= hold:
+                raise MissingPlantConfiguration(case.plant_id, "recovery_max_observation_gap_seconds")
+            window = RecoveryVerificationWindow(
+                id=str(uuid.uuid4()), plant_id=case.plant_id, case_id=case.id, status="observing",
+                started_at_utc=now_utc, target_at_utc=now_utc + timedelta(seconds=hold),
+                last_checked_at_utc=now_utc, max_gap_seconds=max_gap, checks=evidence_checks,
+            )
+            db.add(window)
+        elif window is not None:
+            history = assess_recovery_history(db, case, window, end=now_utc)
+            window.last_checked_at_utc = now_utc
+            window.checks = [*evidence_checks, *history]
+            live_relapse = any(check.get("reason") == "relapse" for check in history) and actions_ok
+            if live_relapse:
+                window.status = "relapsed"
+                window.ended_at_utc = now_utc
+            elif now_utc >= ensure_utc(window.target_at_utc):
+                live_recovery_passed = can_start and all(check["ok"] for check in history)
+                window.status = "passed" if live_recovery_passed else "blocked"
+                window.ended_at_utc = now_utc
+        if not live_recovery_passed and not live_relapse:
+            observing = window is not None and window.status == "observing"
+            desired = "Verifying" if observing else "Pending Verification"
+            if case.status != desired:
+                append_case_event(
+                    db, case, event_kind="recovery_window_observing" if observing else "recovery_window_blocked",
+                    to_status=desired, actor_role="Verification Orchestrator", actor_name=actor.actor_name,
+                    summary="Recovery evidence must pass the live hold window before closure.",
+                    details={"window_id": window.id if window else None, "checks": evidence_checks}, at_utc=now_utc,
+                )
+            db.commit()
+            return {"status": case.status, "verification_window_id": window.id if window else None,
+                    "checks": window.checks if window else evidence_checks}
+        if live_relapse:
+            # Re-enter the established failure flow once for the completed window.
+            ut_ok = False
+            ut_stale_blocked = False
+            ut_expl = "A fresh observation recorded a relapse in the live recovery window."
+
+    if ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok and live_recovery_passed:
+        if live:
+            alarms = db.scalars(select(Alarm).where(
+                Alarm.plant_id == case.plant_id, Alarm.case_id == case.id, Alarm.state == "Active",
+            )).all()
+            for alarm in alarms:
+                alarm.state = "Cleared"
+                alarm.cleared_at_utc = now_utc
         for recheck_act in db.scalars(
             select(WorkAction).where(
                 WorkAction.case_id == case.id,

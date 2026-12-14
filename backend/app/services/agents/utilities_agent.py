@@ -281,6 +281,8 @@ def verify_equipment_recovery(
     asset_ids: list[str],
     now_utc: datetime,
     plant_id: str = "PL-01",
+    *,
+    clear_alarm_state: bool = True,
 ) -> tuple[bool, bool, list[dict[str, Any]], str]:
     """
     Verify utilities equipment recovery deterministically.
@@ -302,6 +304,8 @@ def verify_equipment_recovery(
         )
     ).all()
 
+    if not sensors and not plant.is_synthetic and asset_ids:
+        return False, True, [{"name": "Utility mapping", "ok": False, "detail": "No configured recovery sensors."}], "Recovery sensors missing"
     if not sensors:
         return True, False, [{"name": "No threshold-bound utility sensors on asset", "ok": True, "detail": "Passed"}], "No sensor faults attached"
 
@@ -367,7 +371,7 @@ def verify_equipment_recovery(
                 oldest_good_ts = ensure_utc(r.ts_utc)
             good_consecutive_s = int((ensure_utc(latest.ts_utc) - oldest_good_ts).total_seconds())
             # Also count sample count if timestamps are closely spaced
-            if good_consecutive_s == 0:
+            if plant.is_synthetic and good_consecutive_s == 0:
                 good_consecutive_s = sum(
                     1
                     for r in readings
@@ -387,7 +391,7 @@ def verify_equipment_recovery(
         )
         all_ok = all_ok and stable_ok
 
-    if all_ok:
+    if all_ok and clear_alarm_state:
         for al in active_alarms:
             al.state = "Cleared"
             al.cleared_at_utc = ensure_utc(now_utc)

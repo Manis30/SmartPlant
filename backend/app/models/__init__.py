@@ -11,6 +11,7 @@ from app.models.cases import (
     EvidenceRef,
     IncidentCase,
     VerificationRecord,
+    RecoveryVerificationWindow,
     WorkAction,
 )
 from app.models.plant import (
@@ -111,6 +112,7 @@ __all__ = [
     "ApprovalRecord",
     "WorkAction",
     "VerificationRecord",
+    "RecoveryVerificationWindow",
     "EvidenceRef",
     "EnergyBaselineMv",
     "EnergyMvWindowEvidence",

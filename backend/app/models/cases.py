@@ -406,3 +406,21 @@ class AgentExecutionRun(Base):
     retry_or_fallback_outcome: Mapped[str | None] = mapped_column(String(96), nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class RecoveryVerificationWindow(Base):
+    __tablename__ = "recovery_verification_windows"
+    __table_args__ = (
+        Index("uq_recovery_window_active", "case_id", unique=True, postgresql_where=text("status = 'observing'")),
+        Index("ix_recovery_windows_case_start", "case_id", "started_at_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id", ondelete="CASCADE"), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    started_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    target_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_checked_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ended_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    max_gap_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    checks: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)

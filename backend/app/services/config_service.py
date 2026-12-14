@@ -46,6 +46,7 @@ CONFIG_KEYS = {
     "workforce_roster_max_age_seconds", "workforce_overtime_multiplier",
     *(f"workforce_score_{name}" for name in ("skill", "on_shift", "call_in", "same_line", "overtime_penalty")),
     "recovery_rank_max_evidence_age_seconds", "recovery_rank_max_recovery_minutes",
+    "recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds",
     *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
 }
 
@@ -59,6 +60,8 @@ def valid_numeric_config(key: str, value: float | None) -> bool:
         return value <= 100
     if key == "workforce_roster_max_age_seconds":
         return 0 < value <= 86400
+    if key in {"recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds"}:
+        return float(value).is_integer() and 0 < value <= 86400
     if key == "min_line_coverage_pct":
         return value <= 100
     if key in {"max_overtime_per_week", "max_plan_revisions", "max_verification_retries",

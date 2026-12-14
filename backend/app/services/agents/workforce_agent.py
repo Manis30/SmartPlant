@@ -1242,10 +1242,17 @@ def recalculate_affected_coverage(
     plant_id: str,
     shift_ids: list[str],
     line_ids: list[str],
+    observed_after: datetime | None = None,
+    observed_before: datetime | None = None,
 ) -> dict[str, Any]:
     """Recalculate active crew coverage using SQL aggregation strictly for affected shifts and lines."""
     plant = get_plant(db, plant_id)
     employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
+    if observed_after is not None and observed_before is not None:
+        employee_origin_filter.extend([
+            Employee.rest_hours_as_of_utc.between(observed_after, observed_before),
+            Employee.ot_week_as_of_utc.between(observed_after, observed_before),
+        ])
     tmap = get_threshold_map(db, plant_id)
     min_cov_pct = get_num_config(tmap, "min_line_coverage_pct", 100.0)
     default_min_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
@@ -1469,6 +1476,12 @@ def verify_workforce_coverage_recovery(
     """Deterministic Workforce verification: confirm affected shift/line coverage & vendor capacity meet thresholds."""
     plant = get_plant(db, case.plant_id)
     employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
+    observed_before = ensure_utc(now_utc)
+    observed_after = None
+    if not plant.is_synthetic:
+        max_age = get_num_config(get_threshold_map(db, plant.id), "workforce_roster_max_age_seconds", 0)
+        observed_after = observed_before - timedelta(seconds=max_age)
+
     src_rows = db.scalars(
         select(SourceEvent).where(
             SourceEvent.case_id == case.id,
@@ -1512,7 +1525,11 @@ def verify_workforce_coverage_recovery(
             plant_id=case.plant_id,
             shift_ids=shift_ids,
             line_ids=list(case.affected_lines),
+            observed_after=observed_after, observed_before=observed_before,
         )
+        if observed_after is not None and len(cov["affected_slots"]) < len(set(case.affected_lines)) * len(shift_ids):
+            all_ok = False
+            reasons.append("Live workforce coverage is missing for part of the affected scope.")
         for slot in cov["affected_slots"]:
             slot_ok = not slot["threshold_crossed"]
             if not slot_ok:
@@ -1541,6 +1558,10 @@ def verify_workforce_coverage_recovery(
                         Employee.on_leave.is_(False),
                         Employee.weekly_off.is_(False),
                         *employee_origin_filter,
+                        *([] if observed_after is None else [
+                            Employee.rest_hours_as_of_utc.between(observed_after, observed_before),
+                            Employee.ot_week_as_of_utc.between(observed_after, observed_before),
+                        ]),
                     )
                 )
                 or 0

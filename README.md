@@ -265,6 +265,8 @@ Live EHS clearance requires a verified human identity distinct from the reporter
 
 The value summary uses null when a KPI has no denominator or an energy value lacks evidence. Live manual energy triggers open an assessment with M&V pending. Synthetic opportunities retain explicitly labelled scenario assumptions.
 
+Live verification begins a hold window after the applicable checks and required actions pass. Configure `recovery_hold_seconds`, `recovery_max_observation_gap_seconds`, and `recovery_min_check_interval_seconds`. The case detail includes the latest window and its evidence. A telemetry gap blocks closure without consuming a repair retry.
+
 ## Verification
 
 Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.

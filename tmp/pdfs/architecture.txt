@@ -1,0 +1,749 @@
+PAGE_COUNT 15
+\n--- PAGE 1 ---\nSmartPlant: Project Document and Target 
+Architecture
+Based on a read-only review of github.com/Manis30/SmartPlant (main, commit 30d4ab7),
+10 December 2026. Nothing was changed or run.
+1. Summary
+Where the code is today. SmartPlant is a well-built case-workflow backend with an
+operator UI, running on synthetic data. It has idempotent ingestion, a Postgres job queue,
+plant scoping, an approval ladder, staged verification and an impact ledger. It is not yet
+agentic: nothing in it acts over time. It records and recommends, then waits for a person
+to open the app.
+Three gaps decide whether a plant would keep using it:
+1. Ingestion. Real events with source timestamps, late and out-of-order handling, and
+silent-source detection.
+2. Follow-through. Something that chases owners, re-checks, escalates and verifies
+without being asked.
+3. Honest savings. The energy "Verified" figure is not derived from measurement
+(finding C1).
+Proposed direction. Position SmartPlant as a follow-through layer for plant disruptions,
+not a fifth monitoring screen. MES, CMMS, SCADA and energy tools detect and record.
+SmartPlant owns what happens after: who was told, who committed to what, whether it
+was done, and whether recovery was proven. The product is a closed loop (observe,
+assess, plan, act within policy, wait, verify, learn) with a hard policy layer between any AI
+output and any action.
+Build order: fix credibility issues before any demo (section 12), then build the follow-
+through loop, then the ingestion and integration layer for a pilot.
+1 / 15
+\n--- PAGE 2 ---\n2. What the code does today
+2.1 Verified by me in this session
+# Finding Where
+C1 "Verified" savings are not
+measured. Post-action units assume
+rated output for 2 hours. If metered
+post-action use is not below baseline,
+the code falls back to 92% of the
+estimate instead of rejecting the
+claim. The measured branch is
+capped at 105% of the estimate, and
+post-action kWh is then back-
+computed from the savings. With no
+baseline, savings are set to 90% of
+the estimate. Status is set to
+"Verified" in every path. The sample-
+count and stale-data gates are good,
+but a claim that cannot fail is not
+M&V.
+services/agents/energy_agent.py, around
+lines 366-400
+C2 Destructive replay endpoints have
+no role or environment check.
+/replay/reset ignores the actor, and
+reset_runtime_state deletes the
+plant's AuditEvent rows,
+contradicting "append-only audit".
+api/v1/replay.py:103; seed/seeder.py:1002
+C3 Seeding runs unconditionally at
+startup, with no environment guard.
+Telemetry models default to
+is_synthetic=True.
+main.py:154; models/telemetry.py
+H1 No autonomous follow-up. The app
+lifespan starts only the synthetic
+ticker and the ingest worker. I found
+no scheduler for SLA escalation, re-
+verification or shift handover.
+main.py lifespan
+2 / 15
+\n--- PAGE 3 ---\nReal strengths: Postgres queue with SKIP LOCKED workers, durable SSE outbox with
+resync, OIDC/JWKS validation with an algorithm allow-list, plant entitlements, an impact
+ledger that separates estimated, measured, verified and unavailable, per-agent
+observability, and a Domo client with timeout and deterministic fallback.
+# Finding Where
+H2 Role model contradicts the brief.
+Eight roles including System
+Administrator; approval level comes
+from a fixed role-to-level map, and
+the Shift Lead is level 0.
+core/security.py:23-50
+H3 Notifications reach no one.
+notify_owner writes a row whose
+channel is "In-app notification
+(synthetic)". The tool policy has 6
+auto-allowed digital tools and 7
+human-approval actions, held as a
+static dict.
+services/recovery_coordinator.py:84-100,
+539
+M1 LangGraph is decorative. A
+StateGraph is built and compiled
+inside a routing function to pick
+agents. No durable state, interrupts
+or timers.
+recovery_coordinator.py:143-148
+M2 Integration contracts exist,
+implementations do not. Protocols
+exist for Historian, MES, CMMS,
+Workforce and EHS, with only
+synthetic implementations.
+adapters/contracts.py
+M3 Thin tests and packaging. 14 tests in
+one file, CI configured, no application
+Dockerfile (docker-compose runs
+Postgres only).
+tests/, repo root
+3 / 15
+\n--- PAGE 4 ---\n2.2 Reported by the earlier review, consistent with what I saw, not individually 
+verified
+Ingest ignores source timestamps and derives a default idempotency key from the
+current second.
+Role checks cover only config, approvals, work-action execution and EHS clear; most
+ingest and read endpoints accept any authenticated role.
+One approval flips every pending action on a case; approvals are not pinned to a plan
+snapshot.
+EHS clearance is a toggled boolean, and verification inputs are synthetic status fields.
+Dead-lettered ingest jobs are audited but nobody is alerted.
+Plant isolation relies on each endpoint comparing plant_id; there is no row-level
+security.
+Currency is baked into field names (for example revenue_per_hour_inr).
+recovery_coordinator.py is about 6,100 lines (28% of the Python), and the workforce
+agent about 1,450.
+I did not read the frontend pages in depth or the full coordinator. Treat findings there as
+lower confidence.
+3. Which parts are agentic
+Component What it really is Verdict
+Utilities, Energy,
+Workforce, EHS "agents"
+Deterministic rules,
+calculations and services
+Correct for safety decisions;
+stop calling them agents until
+they act over time
+Recovery Coordinator Workflow engine with hard-
+coded routing
+Needs a durable state machine
+with timers
+Verification Orchestrator Function that runs when
+called
+Needs to schedule itself
+Domo Narrative text and Q&A,
+non-authoritative
+Correct boundary; widen use
+at the edges only
+Impact ledger Well-designed staging Undermined by C1
+4 / 15
+\n--- PAGE 5 ---\nThe missing piece is a scheduler running a policy-driven state machine, not a bigger
+model. Deterministic logic stays in charge of thresholds, eligibility and approvals. AI
+belongs where language and judgment help and a wrong answer cannot cause harm on its
+own.
+4. What makes it different
+A dashboard shows. An alerting tool notifies. A chatbot answers. A CMMS or MES
+records. SmartPlant should be the layer that closes the loop across domains:
+1. One case per disruption, across domains. A compressor fault, the line it starves, the
+shift short of skilled people and a related hazard report live in one case, not four tools.
+2. Commitment tracking. When a supervisor says "I will check by 3pm" or a vendor
+promises cover, the system records it as a commitment with a due time, chases it, and
+escalates by policy. Metric: dropped follow-up rate.
+3. Claim-safe value ledger. Every number carries its evidence grade (estimated,
+measured, verified, unavailable) and can return "inconclusive". This is rare in the
+market and is a buying argument.
+4. Data trust as a first-class input. Silent, flat-lined, late or duplicated data is detected
+and labelled, and decisions are gated by trust.
+5. Policy-tiered autonomy stored per plant as data. Safe digital steps run automatically;
+risky steps wait for the right person.
+6. Earned autonomy. The system tracks how often each action type is accepted, edited
+or overridden, and proposes moving it to a lower tier. A manager approves the policy
+change, and it is versioned. Autonomy grows from evidence, not from marketing.
+7. Plant memory. Closed cases and the plant’s own SOPs are indexed so a new case
+shows "similar past cases and what worked", with citations. Advisory only.
+What it is not: a replacement for MES, CMMS or SCADA, a CCTV system, or a controller of
+equipment.
+5. Problems to target (hypotheses to validate)
+I have not cited external statistics here because I did not verify them in this session. Treat
+each row as a hypothesis to test in 3 to 5 plant interviews with the customer’s own data. A
+cited research pass can follow if you want figures in the pitch.
+5 / 15
+\n--- PAGE 6 ---\nDomain Problem Who feels it Data that
+reveals it
+What the
+system
+does
+Human must Measure
+Energy Off-shift
+baseload (for
+example
+compressed-
+air leakage)
+rising
+unnoticed
+Utilities or
+maintenance
+engineer
+Compressor
+kW or flow,
+shift calendar
+Detect
+rising same-
+condition
+baseload,
+open case,
+assign leak
+walk,
+schedule
+next off-
+shift
+recheck,
+verify
+Authorise
+repair
+downtime and
+contractors
+Off-shift kW
+before and
+after, over a
+valid
+window
+Utilities Excursion (air
+pressure,
+chiller
+temperature)
+stops or
+degrades a
+line, and
+ownership is
+slow
+Shift
+supervisor,
+maintenance
+Historian tags,
+MES line state
+Filter noise,
+map to line,
+shift and
+order,
+notify
+owner,
+chase,
+verify
+recovery
+Isolation and
+repair
+Minutes
+from event
+to owner;
+MES stop
+and resume
+minutes
+Workforce Shift-start
+coverage gap,
+contract
+labour no-
+shows
+HR
+coordinator,
+supervisor
+Attendance,
+roster, skills
+matrix, vendor
+commitments
+Flag gap
+before shift
+start, rank
+eligible
+cover
+within
+configured
+rest and
+overtime
+limits, draft
+vendor
+request
+Approve
+overtime,
+reassignment,
+vendor
+dispatch
+Late line
+starts; hours
+from
+absence to
+approved
+cover
+6 / 15
+\n--- PAGE 7 ---\nIndia and Europe differ in rules (labour law, working-time limits, data protection, and for
+worker-management AI in the EU, high-risk obligations). Keep these as per-plant and per-
+region configuration, and confirm dates and scope with counsel before relying on them.
+Best first pilot pair: energy off-shift baseload (one meter plus a calendar, and it yields real
+M&V) and EHS corrective-action follow-through (human-reported, no integration, safest
+domain).
+6. Target architecture
+Sources: historian/OPC-UA (read-only), MES, CMMS, HRMS, EHS forms, CSV/Excel, 
+synthetic replay (demo only)
+   |
+   v
+Ingestion and Data Trust
+   event envelope (source_ts, received_ts, seq, source_id, payload_hash, 
+quality)
+Domain Problem Who feels it Data that
+reveals it
+What the
+system
+does
+Human must Measure
+EHS Hazard or
+near-miss
+report stalls
+before
+corrective
+action
+Supervisor,
+plant
+manager
+Human
+reports,
+inspection
+checklists
+Triage by
+plant rules,
+assign
+actions,
+chase
+overdue
+ones,
+request
+closure
+evidence
+Every
+clearance and
+safety decision
+Report-to-
+action time;
+overdue
+actions;
+closures
+with
+evidence
+Cross-
+domain
+Silent or flat-
+lined sensor
+quietly
+corrupts
+decisions
+Everyone
+downstream
+Tag update
+timestamps
+Open data-
+quality
+case, tag
+affected
+claims as
+low trust
+Fix the source Hours of
+undetected
+silence
+Europe Energy audit
+and
+management-
+system
+evidence
+Plant
+manager,
+energy lead
+Verified M&V,
+action trail
+Exportable
+evidence
+trail
+Sign-off Audit-ready
+cases
+(needs real
+M&V)
+7 / 15
+\n--- PAGE 8 ---\n   dedupe, late/out-of-order handling, silent-source detection
+   |
+   v
+Domain assessors (deterministic rules + calculations)
+   Utilities, Energy, Workforce, EHS, Production Context
+   |
+   v
+Case and Workflow Engine (durable state machine in Postgres)
+   open/correlate case, findings, evidence, commitments, timers
+   |                                     ^
+   v                                     |
+Planner (bounded LLM, optional)   Scheduler / Follow-through Engine
+   proposes next steps from a      SLA, chasing, rechecks, handover
+   closed menu of tools
+   |
+   v
+Policy Engine (hard gate, data not code)
+   tier 0..4, approver role, undo window, plan snapshot
+   |
+   +--> Tool Gateway: notify (email/Teams/WhatsApp), draft CMMS request, 
+draft vendor message,
+   |                  schedule recheck, update commitments (all logged, 
+delivery receipts)
+   +--> Approval Inbox: pinned to evidence and plan snapshot
+   |
+   v
+Verification Orchestrator --> Impact Ledger (estimated / measured / verified 
+/ unavailable / inconclusive)
+   |
+   v
+Audit (append-only, tamper-evident), Agent traces, Case memory
+   |
+   v
+API (FastAPI) + SSE  -->  React app: three role-specific home screens
+Rules of the design:
+The LLM never decides approvals, never writes to equipment, and never calls a tool
+directly. It outputs structured JSON, validated against a schema, then passed through
+the policy engine.
+Every cited evidence ID must exist in the database; otherwise the output is rejected.
+8 / 15
+\n--- PAGE 9 ---\nEach domain rule is a configured instance of a small set of primitives: threshold with
+persistence, rate of change, baseline deviation (same-condition), silence or flat-line,
+and expected-event-missing.
+The coordinator is split by domain and driven by per-plant workflow and policy
+definitions, not by if/else in one file.
+LangGraph decision: either use it properly (Postgres checkpointer, human-in-the-
+loop interrupts for approvals, resumable timers) or remove it. If you keep the existing
+Postgres job queue and build a small state machine on it, you can drop the
+dependency. I lean toward the second: fewer moving parts for a pilot.
+Domo: keep it behind a provider interface. I did not verify whether the Domo API
+supports tool calling or strict structured output, so design for JSON-in-text with
+validation and a deterministic fallback.
+7. Agent roles
+Agent Perceives Reasons (how) Acts
+automatically
+Asks a human Verifies
+Data Trust
+(new)
+Tag and feed
+timestamps,
+sequence gaps,
+duplicates
+Deterministic:
+silence, flat-line,
+lateness, out-of-
+range
+Open data-
+quality case;
+label affected
+claims low trust
+Fix or replace a
+source
+Feed resumed
+with good
+samples
+Utilities and
+Equipment
+Utility and
+equipment
+telemetry, asset
+dependencies
+Rules plus
+dependency
+traversal to lines
+Notify owner,
+record
+evidence,
+schedule
+recheck
+Equipment
+isolation, repair
+Telemetry back
+in band, line
+running (MES)
+Energy Meter kW, shift
+calendar,
+baselines
+Same-condition
+baseline
+deviation; real
+M&V with
+uncertainty
+Open pending
+M&V record,
+notify, schedule
+off-shift
+recheck
+Repair
+downtime,
+contractors
+Post-action
+window vs
+baseline; may
+return
+inconclusive
+Workforce Attendance,
+roster, skills,
+vendor
+commitments
+Eligibility and
+ranking within
+configured
+limits
+Draft (not send)
+vendor request;
+flag coverage
+gap
+Overtime,
+reassignment,
+vendor
+dispatch
+Coverage
+achieved
+before shift
+start
+9 / 15
+\n--- PAGE 10 ---\nLLM uses worth keeping: structuring free-text EHS notes, drafting handovers and vendor
+requests, mapping customer tag names at onboarding, and explaining a case with
+citations. None of these decide approvals.
+8. Autonomy policy (stored per plant as data)
+Agent Perceives Reasons (how) Acts
+automatically
+Asks a human Verifies
+EHS Human reports,
+checklists,
+corrective
+actions
+LLM may
+structure free
+text; rules triage
+Assign action,
+chase overdue
+items, request
+closure
+evidence
+Every hazard
+clearance
+Evidence
+attached and
+cleared by
+authorised
+person
+Recovery
+Coordinator
+All of the above Correlation by
+asset, line and
+time; options
+compared;
+optional LLM
+planner
+Open or update
+case, create
+commitments
+Escalate by
+policy
+Calls
+verification
+Follow-
+through
+Engine (new)
+Commitments,
+SLAs, timers
+Policy timers,
+chase ladder
+Chase, escalate,
+re-poll,
+generate
+handover
+None unless
+policy requires
+Closes or
+escalates each
+commitment
+Verification
+Orchestrator
+Action
+completion,
+telemetry, MES
+state
+Multi-gate
+checks, blocks
+on stale data
+Re-run checks
+on a schedule
+Manual
+evidence
+review
+Case close
+allowed only if
+gates pass
+Domo / LLM
+edges
+Case context Language tasks Drafts only n/a Citations
+checked
+Tier Behaviour Examples
+0 Automatic Notify through a real channel, ladder-
+escalate on timers, re-poll telemetry,
+update verification, generate handover,
+open data-quality cases, draft vendor
+requests, create draft CMMS request
+1 Automatic, with notification and an
+undo window
+Reassign a non-critical follow-up,
+reschedule a recheck
+10 / 15
+\n--- PAGE 11 ---\nApprovals are per action, pinned to an evidence and plan snapshot, with separation of
+duties (the requester cannot approve their own request). Earned autonomy moves an
+action type between tiers only through a versioned, manager-approved policy change.
+9. End-to-end flow (target)
+Example: off-shift compressed-air baseload.
+1. Ingest. Meter readings arrive with source and receive timestamps. Data Trust
+confirms the feed is healthy.
+2. Assess. Energy compares off-shift kW to a same-condition baseline over several
+nights. Persistent deviation opens a case.
+3. Act (tier 0, automatic). Notify the supervisor on a real channel with an
+acknowledgement deadline; create a draft CMMS request for a leak walk; schedule
+the next off-shift recheck; create a commitment "leak walk done by X".
+4. Human. Supervisor acknowledges and records findings and evidence.
+5. Escalate by timer. If the commitment is missed, the Follow-through Engine chases,
+then escalates up the configured ladder.
+6. Approve (tier 3). Repair needs downtime, so the Plant Manager sees the evidence
+and plan snapshot and approves or rejects per action.
+7. Verify. After repair, compare off-shift kW across enough nights under the same
+conditions. Outcome is verified, measured or inconclusive, never a fallback to the
+estimate.
+8. Record and learn. Ledger stores the graded result; the case joins plant memory;
+acceptance and override data feed the autonomy review.
+Tier Behaviour Examples
+2 Supervisor approval Plan steps within a line
+3 Plant Manager approval Overtime, schedule change, vendor
+dispatch, repair downtime
+4 Never automated PLC, SCADA, interlocks, hazard clearance
+without a human
+11 / 15
+\n--- PAGE 12 ---\n10. Ingestion and integration
+Event envelope (new): source_id, source_ts, received_ts, sequence number, payload
+hash, quality flags, schema version, and a source-provided idempotency key. Handle late,
+out-of-order and changed-payload-same-key cases explicitly.
+Integration order, cheapest first: CSV or Excel import, then one read-only historian or
+OPC-UA adapter, then MES stop and resume timestamps, then CMMS work-request
+write-back, then HRMS attendance. Service accounts for machine ingestion, separate
+from human users.
+11. Data model additions
+commitment (case, owner, promised_by, due_at, channel, status, last_chase_at,
+chase_policy)
+plant_policy (action_kind, tier, approver_role, undo_window, channel, version)
+plant_rule and plant_workflow (rule primitive, parameters, scope, version)
+notification_delivery (channel, recipient, sent_at, delivered or acknowledged,
+receipt)
+baseline_window (meter, conditions, period, method, uncertainty)
+action_approval (per action, pinned snapshot hash, decided_by, decided_at)
+case_memory (embedding, source case or SOP, retrieved-with citation)
+Currency-neutral money fields with a currency column; global tag IDs scoped by plant
+or tenant.
+12. Roles, access and security
+Three roles only: HR / Workforce Coordinator, Production Line Supervisor, Plant
+Manager. A person may hold more than one. Everything is scoped to a plant.
+Delete the other five roles and System Administrator from the code and the UI. Map
+customer identity groups to the three roles in the identity layer.
+Config changes: Plant Manager, versioned and audited, with maker-checker where
+two people exist. Tenant provisioning happens vendor-side, outside the app.
+Endpoint-by-endpoint RBAC matrix with tests, including cross-plant access on every
+route.
+12 / 15
+\n--- PAGE 13 ---\nRow-level security or a scoped repository so plant isolation is enforced below the
+endpoint.
+Tamper-evident audit (hash chain or equivalent); reset must never delete it.
+Open question: real plants also have EHS officers and maintenance leads. Confirm
+early whether their work overloads the supervisor and manager.
+13. Technology stack
+Layer Keep Add or change
+Backend Python, FastAPI, SQLAlchemy,
+Alembic, Pydantic
+Split the coordinator by domain;
+policy engine; scheduler
+Database PostgreSQL Row-level security; pgvector for
+case memory (optional, later)
+Jobs Existing Postgres queue and worker Add scheduled (run_at) jobs for
+SLA, recheck, handover
+Realtime SSE with outbox Polling would also do for a pilot
+Model Domo behind a provider interface Structured outputs with validation;
+deterministic fallback
+Orchestration Custom state machine, or
+LangGraph with checkpointer
+Decide per section 6
+Notifications none real today Email and Teams or Slack webhook
+first; WhatsApp Business later;
+delivery receipts
+Integrations Adapter protocols CSV import, read-only OPC-UA or
+historian adapter, CMMS draft write
+Observability Agent traces Metrics and alerting; dead-letter
+alerts
+Packaging docker-compose (DB only) Dockerfiles, backups, rate limiting
+Frontend React, Tailwind, shadcn/ui, React
+Router, Framer Motion, lazy loading
+Three role-specific home screens;
+mobile-first supervisor view
+13 / 15
+\n--- PAGE 14 ---\n14. Value: what can and cannot be claimed
+Demonstrable now (synthetic): workflow integrity (dedupe, approvals, audit), data-
+quality gating, case correlation, evidence staging in the ledger, and, once built,
+unprompted follow-through.
+Not claimable without customer data: any savings figure until C1 is fixed and real meter
+data exists; downtime reduction (needs MES stop and resume); revenue protected
+(revenue is not margin); staffing cost avoided (needs payroll); response-time results from
+a simulated clock. Treat MTTA and MTTR from replay as illustrative.
+Agree KPIs and baselines with the customer before go-live.
+15. Roadmap
+Phase 0: fix before any customer demo (credibility)
+1. Make M&V honest: same-condition windows, measured post-action data,
+"inconclusive" instead of fallback, remove the 0.9 and 0.92 branches.
+2. Guard replay and reset behind a demo flag and the Plant Manager role; never delete
+audit rows.
+3. Environment guard for seeding and synthetic time; production uses the wall clock and
+source timestamps.
+4. Collapse to three roles with role-specific home screens.
+5. One real notification channel plus a scheduler for SLA, re-verification and handover,
+so follow-up visibly happens unprompted.
+6. Remove or properly use LangGraph; rename currency-specific fields.
+7. Run tests on a dedicated database; add the targeted tests below.
+Phase 1: demo-grade agentic loop
+Commitments and chase ladder, policy tiers from the database, Data Trust agent, per-
+action approvals with plan snapshots, EUR/CET demo plant, and a short scripted demo of
+the compressed-air flow end to end.
+Phase 2: pilot
+Event envelope and late-data handling, service-account auth, CSV import and one read-
+only historian adapter, baseline modelling for real M&V, endpoint RBAC matrix, row-level
+security, dead-letter alerts, Dockerfiles and backups, workforce legal limits as config,
+case memory, and KPI baselines agreed with the customer.
+14 / 15
+\n--- PAGE 15 ---\nPhase 3: after integrations exist
+Verified downtime and margin loss, payroll-based staffing cost, CMMS write-back,
+permit-to-work integration, earned-autonomy reviews, and ML anomaly detection only if
+it beats rules on the customer’s data.
+Tests to add first: cross-plant access on every route; OIDC rejection cases; queue lease
+recovery and terminal-failure alerts; outbox cursor expiry; approval replay and escalation;
+late and out-of-order events; M&V with no savings; ledger stage classification.
+16. Risks and open decisions
+Over-building infrastructure. SSE and outbox sophistication is ahead of need; spend
+effort on ingestion and follow-through.
+Calling it agentic too early. Until the scheduler and commitments exist, describe it as
+a case workflow with approvals.
+EU worker-management rules. Whether the deterministic staffing ranking falls in
+scope of the EU AI Act needs legal review; design now for human oversight, logging
+and explainability, and expect works-council and GDPR conversations.
+Domo capability. Confirm tool-calling and structured-output support before relying
+on it for planning.
+Role coverage. Validate the three-role assumption with a real plant.
+Appendix: review scope
+I cloned main at commit 30d4ab7 and read the README, repository layout, the energy
+M&V block, replay endpoints, the reset routine, the role and approval definitions, the tool
+policy, the app lifespan, the adapter contracts and the Domo client. I did not read the full
+6,100-line coordinator, the frontend pages in depth, or the workforce agent in full, and I
+ran nothing. Section 2.2 items come from the earlier review and fit what I saw, but are not
+independently confirmed.
+15 / 15

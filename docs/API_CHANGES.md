@@ -11,6 +11,10 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-10 · Case detail, verification and MES ingestion
+
+Case detail adds a nullable `recovery_window` with its status, observation window and evidence checks. A live case may return `Verifying` before `Closed`; treat it as an open case. A repeated check inside the configured interval can return `deferred: verification_rate_limited`. An accepted MES update may include `missing_key` for a verification attempt that needs plant configuration.
+
 ## WP-09 · GET /api/v1/operations/value-summary and Energy responses
 
 Empty action and verification percentages now return null instead of 100. Missing savings, pending estimates, and live current power can also be null. Consumers should display an unavailable state and only format values when present. A zero still represents an available value of zero.

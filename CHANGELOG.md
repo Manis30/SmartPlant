@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
+
 - **WP-09** reports unavailable live energy estimates and empty KPI denominators as null. Synthetic assumptions remain labelled and separate from live values.
 
 - **WP-08** binds EHS clearance to the specific report and requires an independent live clearer. The worker alerts once per panel connectivity outage.

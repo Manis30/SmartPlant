@@ -56,3 +56,9 @@ The clearance route selects the action for the specific EHS report and checks th
 An operator's energy trigger creates a pending measurement record. Live avoidable idle energy needs a metered idle interval and comparable baseline. Until that evidence exists, estimated amounts remain unavailable. Historical live preliminary energy estimates and placeholder line power are invalidated by the migration. Verified historical M&V values are retained.
 
 Plant value summaries filter by the selected plant and its data provenance. Ratios with no observations and aggregate energy values with no qualifying records remain null. The synthetic paths retain the labelled fixture calculations for comparison and replay.
+
+## WP-10 live recovery hold
+
+Passing the current checks opens a recorded window. A later verification checks fresh MES and utility histories inside the window, including sample gaps and relapses, alongside the current Workforce, EHS and action checks. Live Energy cases also require a completed measurement quality check. Cases remain open when history is missing or its bounded scan limit is exceeded. Confirmed relapse can enter the existing approval-aware retry flow.
+
+The API checks live cases already in verification when MES supplies a new status and applies a per-case check interval. The database keeps the latest verification window and its evidence references. Additional case checks can come from subsequent source events or an authorized operator.

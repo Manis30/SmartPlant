@@ -11,6 +11,7 @@ from app.core.time_utils import ensure_utc, utcnow
 from app.models import IncidentCase, Plant, ProductionLine, ProductionOrder, SourceEvent
 from app.schemas.api import ProductionContextEventRequest
 from app.services.agent_observability import record_agent_run
+from app.services.config_service import MissingPlantConfiguration
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     _check_idempotency_and_record_source,
@@ -175,33 +176,40 @@ def ingest_production_context_event(
     db.commit()
 
     verified_cases: list[dict[str, str]] = []
-    if not synthetic_replay and line.status == "running":
+    checked_status = line.status == "running" if plant.is_synthetic else body.status is not None
+    if not synthetic_replay and checked_status:
         cases = db.scalars(
             select(IncidentCase)
             .where(
                 IncidentCase.plant_id == plant_id,
                 IncidentCase.status != "Closed",
+                *([] if plant.is_synthetic else [IncidentCase.status.in_(["Pending Verification", "Verifying", "Verification Failed"])]),
                 IncidentCase.affected_lines.contains([line.id]),
             )
-            .order_by(desc(IncidentCase.opened_at_utc))
+            .order_by(desc(IncidentCase.opened_at_utc)).limit(25)
         ).all()
         for case in cases:
-            result = run_recovery_verification(
-                db,
-                case_id=case.id,
-                now_utc=occurred_at,
-                actor=ActorContext(
-                    role="MES Connector",
-                    actor_name=source_id,
+            try:
+                result = run_recovery_verification(
+                    db,
+                    case_id=case.id,
+                    now_utc=occurred_at,
+                    actor=ActorContext(
+                        role="MES Connector",
+                        actor_name=source_id,
+                        plant_id=plant_id,
+                        is_synthetic_role_switch=False,
+                        auth_mode="integration",
+                        allowed_plant_ids=(plant_id,),
+                    ),
                     plant_id=plant_id,
-                    is_synthetic_role_switch=False,
-                    auth_mode="integration",
-                    allowed_plant_ids=(plant_id,),
-                ),
-                plant_id=plant_id,
-                source_event_id=source_event.id,
-            )
-            verified_cases.append({"case_id": case.id, "status": str(result.get("status", "checked"))})
+                    source_event_id=source_event.id,
+                )
+            except MissingPlantConfiguration as exc:
+                db.rollback()
+                result = {"status": "configuration_required", "missing_key": exc.key}
+            verified_cases.append({"case_id": case.id, "status": str(result.get("status", "checked")),
+                                   **({"missing_key": result["missing_key"]} if "missing_key" in result else {})})
 
     return {
         "status": "accepted",
