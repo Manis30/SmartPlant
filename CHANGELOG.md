@@ -2,5 +2,7 @@
 
 ## Unreleased
 
+- **WP-02** preserves MES observations when utility alarms affect a line. Synthetic scenarios supply separate, labelled MES observations.
+
 - **WP-01** runs HTTP tests as the API login and fixture and background operations as the worker. Database coverage checks inspect forced row security on tenant tables.
 - **WP-00** added the [backend API change log](docs/API_CHANGES.md) so client developers can find contract changes and migration instructions starting from `5d7ceb9`.

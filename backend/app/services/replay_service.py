@@ -26,6 +26,9 @@ from app.models import (
 from app.seed.seeder import reset_runtime_state
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.agents.energy_agent import create_pending_mv_record, evaluate_energy_mv
+from app.services.config_service import get_downstream_impact_map
+from app.schemas.api import ProductionContextEventRequest
+from app.services.production_ingest import ingest_production_context_event
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     acknowledge_case,
@@ -300,6 +303,24 @@ def _plant_unmetered_asset(plant_id: str) -> str:
     if plant_id == "PL-03":
         return "P3-AC-02"
     return "AC-02"
+
+
+def _replay_mes_state(db: Session, sim: SimulationRun, line_ids: list[str], running: bool, at: datetime) -> None:
+    for line_id in line_ids:
+        line = db.get(ProductionLine, line_id)
+        if not line or line.plant_id != sim.plant_id or not line.is_synthetic:
+            raise ValueError("Scenario line must belong to the synthetic plant.")
+        status = "running" if running else "stopped"
+        ingest_production_context_event(
+            db, plant_id=sim.plant_id, synthetic_replay=True,
+            actor=ActorContext("Production Line Supervisor", "Synthetic MES replay", sim.plant_id),
+            body=ProductionContextEventRequest(
+                source_id="synthetic_replay", source_ts_utc=at, line_id=line_id,
+                idempotency_key=f"sim-mes:{sim.scenario_key}:{sim.step_index}:{line_id}:{status}:{at.timestamp()}",
+                status=status, units_per_hour_actual=line.rated_uph if running else 0,
+                output_factor=float(running), status_reason=f"Synthetic MES scenario: {status}",
+            ),
+        )
 
 
 def _push_readings(
@@ -581,6 +602,11 @@ def _step_replay_core(
     step_case_id: str | None = None
     outcome: dict[str, Any] = {"plant_id": plant_id, "scenario_key": key, "step_executed": step, "details": {}}
 
+    if step == 0 and key != "normal_operation":
+        tag = db.get(TagMapping, comp_sensor)
+        lines = get_downstream_impact_map(db, tag.asset_id, plant_id)["lines"]
+        _replay_mes_state(db, sim, lines, False, now)
+
     if key == "normal_operation":
         now = _push_readings(db, comp_sensor, [7.2, 7.18, 7.21], now, step_s=2)
         res = process_utility_sensor_event(
@@ -651,15 +677,8 @@ def _step_replay_core(
             step_case_id = case.id if case else None
             # Push 25s of stable good pressure and restore affected lines
             now = _push_readings(db, comp_sensor, [7.15] * 6, now, step_s=5)
-            for lid in (case.affected_lines or []) if case else []:
-                line = db.get(ProductionLine, lid)
-                if line and line.is_synthetic:
-                    line.status = "running"
-                    line.output_factor = 1.0
-                    line.units_per_hour_actual = line.rated_uph
-                    line.current_kw = round(line.base_kw * 0.74, 2)
-                    line.status_reason = None
-            db.flush()
+            if case:
+                _replay_mes_state(db, sim, case.affected_lines or [], True, now)
             ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             sim.sim_time_utc = now + timedelta(seconds=30)
             sim.step_index = 3
@@ -840,13 +859,7 @@ def _step_replay_core(
                 for act in _assigned_actions_in_dependency_order(db, case.id):
                     _complete_synthetic_action(db, action=act, note="Fixed", now_utc=now + timedelta(seconds=40), plant_id=plant_id)
                 now = _push_readings(db, comp_sensor, [7.2] * 6, now + timedelta(seconds=45), step_s=5)
-                for lid in (case.affected_lines or []):
-                    l = db.get(ProductionLine, lid)
-                    if l:
-                        l.status = "running"
-                        l.output_factor = 1.0
-                        l.units_per_hour_actual = l.rated_uph
-                        l.current_kw = round(l.base_kw * 0.74, 2)
+                _replay_mes_state(db, sim, case.affected_lines or [], True, now)
                 ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
                 mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
                 target_sensor = _plant_panel_sensor(db, plant_id, line_id=mvs[0].line_id if mvs else None)

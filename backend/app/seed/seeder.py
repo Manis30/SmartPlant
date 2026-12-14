@@ -1174,6 +1174,9 @@ def seed_plant_data(db: Session) -> dict[str, int]:
 
 
 def _seed_baseline_readings(db: Session, plant_id: str, ts_utc: datetime) -> None:
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        raise ValueError("Synthetic data setup requires a synthetic plant.")
     tags = db.scalars(select(TagMapping).where(TagMapping.plant_id == plant_id)).all()
     lines = {l.id: l for l in db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()}
     asset_line = {}
@@ -1199,6 +1202,11 @@ def _seed_baseline_readings(db: Session, plant_id: str, ts_utc: datetime) -> Non
             )
         )
     for l in lines.values():
+        if not l.is_synthetic:
+            continue
+        l.state_source = "synthetic_seed"
+        l.state_observed_at_utc = ts_utc
+        l.source_updated_at_utc = ts_utc
         l.status = "running"
         l.output_factor = 1.0
         l.current_kw = round(l.base_kw * 0.74, 2)
@@ -1208,6 +1216,9 @@ def _seed_baseline_readings(db: Session, plant_id: str, ts_utc: datetime) -> Non
 
 def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
     """Clear runtime records scoped strictly to plant_id and restore clean synthetic baseline."""
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        raise ValueError("Synthetic data setup requires a synthetic plant.")
     case_ids_stmt = select(IncidentCase.id).where(IncidentCase.plant_id == plant_id)
     session_ids_stmt = select(CopilotSession.id).where(CopilotSession.plant_id == plant_id)
 

@@ -122,6 +122,8 @@ class ProductionLine(Base):
     current_kw: Mapped[float] = mapped_column(Float, default=0.0)
     units_per_hour_actual: Mapped[float] = mapped_column(Float, default=0.0)
     status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    state_observed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     source_updated_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 

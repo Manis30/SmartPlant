@@ -25,6 +25,7 @@ def ingest_production_context_event(
     plant_id: str,
     body: ProductionContextEventRequest,
     actor: ActorContext,
+    synthetic_replay: bool = False,
 ) -> dict[str, Any]:
     plant = db.get(Plant, plant_id)
     if not plant:
@@ -36,6 +37,9 @@ def ingest_production_context_event(
         raise ValueError(f"Line '{body.line_id}' does not belong to plant '{plant_id}'.")
     if not plant.is_synthetic and line.is_synthetic:
         raise ValueError(f"Line '{body.line_id}' is synthetic and cannot accept live MES events.")
+
+    if synthetic_replay and not (plant.is_synthetic and line.is_synthetic and body.source_id == "synthetic_replay"):
+        raise ValueError("Replay observations require a synthetic plant and line.")
 
     order = None
     if body.order_code:
@@ -53,9 +57,9 @@ def ingest_production_context_event(
 
     occurred_at = ensure_utc(body.source_ts_utc or utcnow())
     received_now = utcnow()
-    if occurred_at > received_now + timedelta(seconds=30):
+    if not synthetic_replay and occurred_at > received_now + timedelta(seconds=30):
         raise ValueError("source_ts_utc is too far in the future for a production event.")
-    if occurred_at < received_now - timedelta(hours=24):
+    if not synthetic_replay and occurred_at < received_now - timedelta(hours=24):
         raise ValueError("Production events older than 24 hours must be backfilled through a controlled data import.")
     source_id = body.source_id
     payload = {
@@ -63,7 +67,7 @@ def ingest_production_context_event(
         "source_sequence": body.source_sequence,
         "schema_version": body.schema_version,
         "source_ts_utc": occurred_at.isoformat(),
-        "is_synthetic": bool(plant.is_synthetic and actor.is_synthetic_role_switch) if plant else True,
+        "is_synthetic": bool(plant.is_synthetic),
         "line_id": line.id,
         "status": body.status,
         "units_per_hour_actual": body.units_per_hour_actual,
@@ -113,6 +117,9 @@ def ingest_production_context_event(
         db.commit()
         return {"status": "stale_rejected", "source_event_id": source_event.id, "reason": reason}
 
+    if any(item is not None for item in (body.status, body.output_factor, body.units_per_hour_actual, body.status_reason)):
+        line.state_source = source_id
+        line.state_observed_at_utc = occurred_at
     if body.status is not None:
         line.status = body.status
     if body.units_per_hour_actual is not None:
@@ -169,7 +176,7 @@ def ingest_production_context_event(
     db.commit()
 
     verified_cases: list[dict[str, str]] = []
-    if line.status == "running":
+    if not synthetic_replay and line.status == "running":
         cases = db.scalars(
             select(IncidentCase)
             .where(

@@ -1443,22 +1443,6 @@ def _process_utility_sensor_event_core(
     asset = db.get(UtilityAsset, sensor.asset_id)
     if asset:
         asset.state = "critical" if ut_res.is_critical else "warning"
-    for lid in ut_res.affected_lines:
-        line = db.get(ProductionLine, lid)
-        if line:
-            if ut_res.is_critical:
-                line.status = "stopped"
-                line.output_factor = 0.0
-                line.units_per_hour_actual = 0.0
-                line.current_kw = round(line.base_kw * line.standby_frac, 2)
-                line.status_reason = f"{sensor.asset_id} {ut_res.rule_name} (critical)"
-            else:
-                line.status = "degraded"
-                line.output_factor = 0.75
-                line.units_per_hour_actual = round(line.rated_uph * 0.75, 1)
-                line.current_kw = round(line.base_kw * 0.63, 2)
-                line.status_reason = f"{sensor.asset_id} {ut_res.rule_name} (degraded)"
-
     alarm_count = len(db.scalars(select(Alarm.id)).all()) + 1
     alarm = Alarm(
         id=f"ALM-{1000 + alarm_count}",

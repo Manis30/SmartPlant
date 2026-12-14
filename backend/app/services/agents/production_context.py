@@ -115,12 +115,12 @@ def assess_production_context(
     for l in lines:
         if l.id not in usable_line_ids:
             continue
-        if l.status == "stopped" or (plant.is_synthetic and is_critical):
+        if l.status == "stopped":
             stopped.append(l.id)
             factor_loss = 1.0
         else:
             exposed.append(l.id)
-            factor_loss = max(0.2, 1.0 - l.output_factor)
+            factor_loss = max(0.0, 1.0 - l.output_factor)
         loss_uph += round(l.rated_uph * factor_loss, 1)
 
         ord_rec = order_by_line.get(l.id)

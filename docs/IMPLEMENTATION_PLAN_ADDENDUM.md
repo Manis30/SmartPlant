@@ -26,3 +26,7 @@ Synthetic plants retain seeded demo action policies, including executor defaults
 Backend CI provisions a disposable PostgreSQL database and runs Alembic as the migration owner. The isolation tests connect as the API and worker logins, exercise transaction-local plant scope, and check the database catalog for forced policies on direct and indirect tenant tables.
 
 In a new Alembic revision, call `app.db.rls.force_tenant_rls(op.get_bind(), table, tenant_predicate)` after creating each tenant table. The predicate is SQL authored in the migration. Bind direct ownership to `NULLIF(current_setting('smartplant.plant_id', true), '')` and verify ownership through every tenant foreign key. A nullable link alone cannot establish ownership. See the backend verification section in the README for local test setup.
+
+## WP-02 MES ownership
+
+Accepted MES updates persist their source and observation timestamp with the line. Older line records have unknown provenance until a new observation arrives. A utility breach can identify exposed lines through dependencies. An observed stop or throughput reduction comes from production data. Demo replays publish explicitly synthetic stop and restart observations.
