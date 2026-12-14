@@ -207,6 +207,7 @@ def list_plants(
             "unit_system": p.unit_system,
             "config_version": p.config_version,
             "is_synthetic": p.is_synthetic,
+            "operating_mode": p.operating_mode,
         }
         for p in plants
     ]
@@ -225,6 +226,7 @@ def get_adapter_contracts(
         "advisory_only": True,
         "plant_id": plant_id,
         "plant_is_synthetic": plant.is_synthetic,
+        "operating_mode": plant.operating_mode,
         "synthetic_development_default": True,
         "synthetic_adapters_active": plant.is_synthetic,
         "customer_integration_note": (

@@ -29,6 +29,7 @@ class Plant(Base):
         default="Advisory AI only. Never writes to PLC, SCADA, interlocks, or certified emergency systems.",
     )
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    operating_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="synthetic_development")
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

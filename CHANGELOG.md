@@ -10,6 +10,7 @@
 - Worker health diagnostics now expose bounded queue totals, pending jobs, dead letters, and expired leases.
 - Recovery ranking now uses configurable absolute production, energy, and cost reference values instead of only comparing options within one case.
 - Shift handovers can now be acknowledged once with issuer and subject identity, preserving an auditable receipt.
+- Plants now persist an explicit `operating_mode` (`synthetic_development` or `live_evaluation`) and expose it in plant and adapter status responses.
 
 - **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
 
