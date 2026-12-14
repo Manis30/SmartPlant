@@ -707,10 +707,25 @@ def get_worker_health_summary(db: Session) -> dict[str, Any]:
                 "stopped_at_utc": ensure_utc(r.stopped_at_utc).isoformat() if r.stopped_at_utc else None,
             }
         )
+    queue_row = db.execute(
+        select(
+            func.count(EventIngestJob.id).label("total"),
+            func.coalesce(func.sum(sa_case((EventIngestJob.status.in_(["queued", "retrying"]), 1), else_=0)), 0).label("pending"),
+            func.coalesce(func.sum(sa_case((EventIngestJob.status == "failed_terminal", 1), else_=0)), 0).label("dead_letters"),
+            func.coalesce(func.sum(sa_case((EventIngestJob.status == "processing") & (EventIngestJob.locked_until_utc < now), 1), else_=0)), 0).label("expired_leases"),
+        )
+    ).one()
     return {
         "active_workers": active_count,
         "stale_threshold_seconds": stale_after_s,
         "workers": items,
+        "queue": {
+            "total_jobs": int(queue_row.total or 0),
+            "pending_jobs": int(queue_row.pending or 0),
+            "dead_letters": int(queue_row.dead_letters or 0),
+            "expired_leases": int(queue_row.expired_leases or 0),
+            "observed_at_utc": now.isoformat(),
+        },
     }
 
 

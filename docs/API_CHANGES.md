@@ -63,3 +63,5 @@ Impact responses may now include `production_output_observed` as a measured good
 Energy M&V remains response-compatible. A matched window below `min_detectable_savings_kwh` is returned as `Measured_NoSavings`, not `Verified`.
 
 Service-account creation now requires `expires_at_utc`. Account listings add expiry and last-use timestamps. Existing accounts receive a one-time migration expiry and must be rotated.
+
+`GET /api/v1/events/workers` adds a `queue` object with total, pending, dead-letter, and expired-lease counts plus an observation timestamp. Existing worker fields are unchanged.
