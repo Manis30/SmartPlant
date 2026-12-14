@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-06** evaluates live workforce rest, overtime and certificate expiry against current evidence and checks asset qualifications during approval and execution.
+
 - **WP-05** adds explicit live plant provisioning, rejects missing numeric settings during evaluation, and lists missing configuration in plant readiness.
 
 - **WP-04** adds permanent source key claims, utility burst bounds and server-clock freshness. Replayed utility requests reuse their original result without writing duplicate readings.

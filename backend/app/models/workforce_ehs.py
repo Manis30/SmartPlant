@@ -52,6 +52,9 @@ class Employee(Base):
     gender: Mapped[str | None] = mapped_column(String(16), nullable=True)  # aggregate reporting only; never used in decisions
     ot_week_hours: Mapped[float] = mapped_column(Float, default=0.0)
     hours_since_last_shift: Mapped[float] = mapped_column(Float, default=12.0)
+    last_shift_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rest_hours_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ot_week_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     weekly_off: Mapped[bool] = mapped_column(Boolean, default=False)
     on_leave: Mapped[bool] = mapped_column(Boolean, default=False)
     absent: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -151,6 +154,29 @@ class Certification(Base):
     skill_name: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_on: Mapped[str] = mapped_column(String(20), nullable=False)
     expired: Mapped[bool] = mapped_column(Boolean, default=False)
+    skill_code: Mapped[str | None] = mapped_column(String(64))
+    expires_on_date: Mapped[date | None] = mapped_column(Date)
+
+
+class SkillDefinition(Base):
+    __tablename__ = "skill_definitions"
+    __table_args__ = (UniqueConstraint("plant_id", "code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    requires_certification: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class AssetSkillRequirement(Base):
+    __tablename__ = "asset_skill_requirements"
+    __table_args__ = (UniqueConstraint("plant_id", "asset_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("utility_assets.id"), nullable=False)
+    skill_definition_id: Mapped[int] = mapped_column(ForeignKey("skill_definitions.id"), nullable=False)
+    requires_loto: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
 class WorkforceCandidateEval(Base):

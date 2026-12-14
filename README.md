@@ -257,6 +257,8 @@ After applying migrations, use the `smartplant_migrator` login with `MIGRATION_M
 
 Use `GET /api/v1/data-readiness` to check site evidence and required numeric settings. Live evaluations that require a missing setting report the configuration key. Plan approval and executor policy still need to be configured for the site.
 
+Live workforce decisions require a current observation of each worker’s rest and overtime, a configured skill definition, and a current certificate where the skill or asset requires it. Supply asset skill requirements through the plant master import and review the updated roster CSV contract in the API change log.
+
 ## Verification
 
 Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.

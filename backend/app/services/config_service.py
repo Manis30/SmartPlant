@@ -43,6 +43,8 @@ CONFIG_KEYS = {
     "critical_steam_high", "critical_steam_low", "critical_current_factor",
     "max_overtime_per_week", "overtime_shift_length", "workforce_rest_hours", "min_operators_per_line",
     "min_line_coverage_pct", "vendor_buffer_min_slots", "workforce_max_future_skew_s",
+    "workforce_roster_max_age_seconds", "workforce_overtime_multiplier",
+    *(f"workforce_score_{name}" for name in ("skill", "on_shift", "call_in", "same_line", "overtime_penalty")),
     "recovery_rank_max_evidence_age_seconds", "recovery_rank_max_recovery_minutes",
     *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
 }
@@ -53,6 +55,10 @@ def valid_numeric_config(key: str, value: float | None) -> bool:
         return False
     if key.startswith("recovery_rank_weight_"):
         return value <= 1
+    if key.startswith("workforce_score_"):
+        return value <= 100
+    if key == "workforce_roster_max_age_seconds":
+        return 0 < value <= 86400
     if key == "min_line_coverage_pct":
         return value <= 100
     if key in {"max_overtime_per_week", "max_plan_revisions", "max_verification_retries",

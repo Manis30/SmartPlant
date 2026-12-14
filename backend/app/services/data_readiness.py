@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import desc, func, select
@@ -222,15 +222,25 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
             AuditEvent.kind == "workforce_roster_import",
         ).order_by(desc(AuditEvent.created_at_utc)).limit(1)
     )
-    roster_age = _age_seconds(roster_import_at, now) if roster_import_at else None
-    if active_employees == 0 or shift_count == 0:
-        workforce = _status("blocked", message="A live active roster and at least one shift are required.", active_live_employee_count=active_employees, active_live_vendor_count=active_vendors, shift_count=shift_count, roster_last_import_at_utc=ensure_utc(roster_import_at).isoformat() if roster_import_at else None)
-    elif roster_age is None:
-        workforce = _status("unverified", message="Roster rows exist, but no successful live roster import is recorded in the audit history.", active_live_employee_count=active_employees, active_live_vendor_count=active_vendors, shift_count=shift_count, roster_last_import_at_utc=None)
-    elif roster_age > LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS:
-        workforce = _status("degraded", message="Live roster import is older than the configured 26-hour freshness window.", active_live_employee_count=active_employees, active_live_vendor_count=active_vendors, shift_count=shift_count, roster_last_import_at_utc=ensure_utc(roster_import_at).isoformat(), roster_age_seconds=roster_age, max_roster_age_seconds=LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS)
-    else:
-        workforce = _status("ready", message="Live roster and shift configuration are present and the roster import is current.", active_live_employee_count=active_employees, active_live_vendor_count=active_vendors, shift_count=shift_count, roster_last_import_at_utc=ensure_utc(roster_import_at).isoformat(), roster_age_seconds=roster_age, max_roster_age_seconds=LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS)
+    config = get_threshold_map(db, plant.id)
+    max_age_setting = config.get("workforce_roster_max_age_seconds")
+    max_roster_age = max_age_setting.value_num if max_age_setting else None
+    fresh_employees = 0
+    if valid_numeric_config("workforce_roster_max_age_seconds", max_roster_age):
+        cutoff = now - timedelta(seconds=max_roster_age)
+        fresh_employees = db.scalar(select(func.count(Employee.id)).where(
+            Employee.plant_id == plant.id, Employee.is_active.is_(True), Employee.is_synthetic.is_(False),
+            Employee.rest_hours_as_of_utc.between(cutoff, now), Employee.ot_week_as_of_utc.between(cutoff, now),
+        )) or 0
+    workforce = _status(
+        "blocked" if not fresh_employees or shift_count == 0 else
+        "degraded" if fresh_employees < active_employees else "ready",
+        message="Live eligibility requires current rest and overtime observations for each employee.",
+        active_live_employee_count=active_employees, active_live_vendor_count=active_vendors,
+        employees_with_current_observations=fresh_employees, shift_count=shift_count,
+        roster_last_import_at_utc=ensure_utc(roster_import_at).isoformat() if roster_import_at else None,
+        max_roster_age_seconds=max_roster_age,
+    )
     vendor_import_at = db.scalar(
         select(AuditEvent.created_at_utc).where(
             AuditEvent.plant_id == plant.id,
@@ -280,7 +290,7 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
     domains = {"utilities": utilities, "energy": energy, "production": production, "workforce": workforce, "ehs": ehs}
     statuses = {item["status"] for item in domains.values()}
     overall = "ready" if statuses == {"ready"} else "blocked" if "blocked" in statuses else "degraded" if "degraded" in statuses else "partial"
-    configuration = get_threshold_map(db, plant.id)
+    configuration = config
     required = CONFIG_KEYS - {
         key for key in CONFIG_KEYS if key.startswith("critical_")
     }

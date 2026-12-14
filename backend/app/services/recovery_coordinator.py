@@ -70,7 +70,8 @@ from app.services.agents.workforce_agent import (
     current_shift_for_time,
     evaluate_workforce_candidates,
     recalculate_affected_coverage,
-    skill_for_asset,
+    asset_skill_requirement,
+    canonical_skill_code,
     verify_workforce_coverage_recovery,
 )
 from app.services.config_service import (
@@ -905,6 +906,8 @@ def _create_work_action_once(
     status: str = "Pending Approval",
     auto_executed: bool = False,
     due_utc: datetime | None = None,
+    required_skill_code: str | None = None,
+    requires_loto: bool | None = None,
 ) -> WorkAction:
     """Create a WorkAction idempotently using full target scope so distinct actions never collide."""
     case = db.get(IncidentCase, case_id)
@@ -938,6 +941,8 @@ def _create_work_action_once(
         asset_id=asset_id,
         line_id=line_id,
         employee_id=employee_id,
+        required_skill_code=required_skill_code,
+        requires_loto=requires_loto,
         owner_role=owner_role,
         owner_name=owner_name,
         requested_by_issuer=requester_issuer,
@@ -1017,6 +1022,9 @@ def _action_plan_snapshot_hash(
     if action.assigned_executor_issuer is not None or action.assigned_executor_subject is not None:
         snapshot["assigned_executor_issuer"] = action.assigned_executor_issuer
         snapshot["assigned_executor_subject"] = action.assigned_executor_subject
+    if action.required_skill_code is not None:
+        snapshot["required_skill_code"] = action.required_skill_code
+        snapshot["requires_loto"] = action.requires_loto
     if action.depends_on_action_ids:
         snapshot["depends_on_action_ids"] = list(action.depends_on_action_ids)
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
@@ -1108,21 +1116,23 @@ def _assert_live_action_assignee_eligible(
     now_utc: datetime,
 ) -> None:
     """Re-evaluate live roster, availability, skills, certifications, rest, and OT before authorization."""
-    if case.is_synthetic or not action.employee_id or action.domain not in {"utilities", "workforce"}:
+    if case.is_synthetic or action.domain not in {"utilities", "workforce"}:
+        return
+    if not action.employee_id:
+        if action.action_kind in {"wf_assign", "wf_replace"}:
+            raise ValueError("A verified assignee is required before this action can be authorized.")
         return
     employee = db.get(Employee, action.employee_id)
     if not employee or employee.plant_id != case.plant_id or not employee.is_active:
         raise ValueError("Live action assignee is missing or inactive.")
-    if not db.scalar(select(Shift.id).where(Shift.plant_id == case.plant_id).limit(1)):
-        raise ValueError("Live workforce eligibility cannot be verified because the plant has no configured shifts.")
-    if action.domain == "utilities":
-        if not action.asset_id:
-            raise ValueError("Live maintenance action lacks an asset for skill and LOTO revalidation.")
-        required_skill = skill_for_asset(action.asset_id)
-        need_loto = True
-    else:
-        required_skill = _infer_workforce_skill_for_employee(db, employee, case.plant_id)
-        need_loto = False
+    required_skill, need_loto = action.required_skill_code, action.requires_loto
+    if action.asset_id:
+        current_skill, current_loto = asset_skill_requirement(db, case.plant_id, action.asset_id)
+        if required_skill is not None and (required_skill, need_loto) != (current_skill, current_loto):
+            raise ValueError("Asset qualification requirements changed. Create a new action for approval.")
+        required_skill, need_loto = current_skill, current_loto
+    if not required_skill or need_loto is None:
+        raise ValueError("The workforce requirement was not recorded on this action. Reassess the case.")
     eligible, _excluded = evaluate_workforce_candidates(
         db,
         required_skill=required_skill,
@@ -1474,14 +1484,14 @@ def _process_utility_sensor_event_core(
     )
 
     shift_id = current_shift_for_time(db, now_utc, resolved_plant_id)
-    req_skill = skill_for_asset(sensor.asset_id)
+    req_skill, need_loto = asset_skill_requirement(db, resolved_plant_id, sensor.asset_id)
     eligible_cands, excluded_cands = (
         evaluate_workforce_candidates(
             db,
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=None,
             request_type="MAINT_CREW_REQUIRED",
             persist=False,
@@ -1641,13 +1651,15 @@ def _process_utility_sensor_event_core(
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=case.id,
             request_type="MAINT_CREW_REQUIRED",
             persist=True,
             plant_id=resolved_plant_id,
         )
         chosen_cand = eligibility[0] if eligibility else None
+        roster_max_age = (LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS if plant.is_synthetic else
+                          get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
         roster_import_at = db.scalar(
             select(AuditEvent.created_at_utc)
             .where(AuditEvent.plant_id == resolved_plant_id, AuditEvent.kind == "workforce_roster_import")
@@ -1660,7 +1672,7 @@ def _process_utility_sensor_event_core(
         )
         roster_fresh = plant.is_synthetic or bool(
             roster_age_seconds is not None
-            and -30 <= roster_age_seconds <= LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+            and -30 <= roster_age_seconds <= roster_max_age
         )
         ev_roster = create_evidence(
             db,
@@ -1668,7 +1680,7 @@ def _process_utility_sensor_event_core(
             evidence_type="ROSTER",
             source=f"Workforce Roster ({shift_id})",
             description=(
-                f"{len(eligibility)} eligible, {len(exclusions)} excluded for {req_skill} + LOTO; "
+                f"{len(eligibility)} eligible, {len(exclusions)} excluded for {req_skill}; "
                 f"roster {'fresh' if roster_fresh else 'unverified'}"
             ),
             quality_flag="good" if roster_fresh else "unverified",
@@ -1677,11 +1689,11 @@ def _process_utility_sensor_event_core(
                 "event_ts_utc": ensure_utc(now_utc).isoformat(),
                 "roster_import_at_utc": ensure_utc(roster_import_at).isoformat() if roster_import_at else None,
                 "roster_age_seconds": round(roster_age_seconds, 1) if roster_age_seconds is not None else None,
-                "max_roster_age_seconds": LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS,
+                "max_roster_age_seconds": roster_max_age,
                 "required_skill": req_skill,
                 "shift_id": shift_id,
                 "line_id": ut_res.affected_lines[0] if ut_res.affected_lines else None,
-                "need_loto": True,
+                "need_loto": need_loto,
                 "roster_fresh": roster_fresh,
                 "eligible_count": len(eligibility),
                 "excluded_count": len(exclusions),
@@ -1764,7 +1776,7 @@ def _process_utility_sensor_event_core(
                 summary=(
                     f"Selected {chosen_cand.name} ({chosen_cand.employee_id}) for {req_skill}."
                     if chosen_cand and roster_fresh
-                    else f"No currently verified {req_skill} + LOTO candidate; {len(exclusions)} excluded, roster {'fresh' if roster_fresh else 'stale or unavailable'}."
+                    else f"No currently verified {req_skill} candidate; {len(exclusions)} excluded, roster {'fresh' if roster_fresh else 'stale or unavailable'}."
                 ),
                 severity="Medium",
                 confidence=0.95 if chosen_cand and roster_fresh else 0.5,
@@ -1866,7 +1878,7 @@ def _process_utility_sensor_event_core(
                     "reason": "; ".join(chosen_cand.reasons),
                     "evidence_ids": [ev_roster.evidence_code],
                     "confidence": 0.95,
-                    "expected_benefit": f"Provides eligible {req_skill} + LOTO maintenance coverage (OT estimate {sym}{chosen_cand.est_ot_cost:,.0f}).",
+                    "expected_benefit": f"Provides eligible {req_skill} maintenance coverage (OT estimate {sym}{chosen_cand.est_ot_cost:,.0f}).",
                     "risks_constraints": "Current overtime/reassignment policy and rest/certification checks apply; no HRMS write is performed.",
                     "owner_role": "Workforce Coordinator",
                     "owner_name": _owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
@@ -1885,12 +1897,14 @@ def _process_utility_sensor_event_core(
                     asset_id=sensor.asset_id,
                     line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
                     employee_id=chosen_cand.employee_id,
+                    required_skill_code=req_skill if not plant.is_synthetic else None,
+                    requires_loto=need_loto if not plant.is_synthetic else None,
                     owner_role="Workforce Coordinator",
                     owner_name=_owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
                     requires_approval=True,
                     restricted_action_type=chosen_cand.restricted_action_type,
                     recommendation_id=wf_rec_id,
-                    expected_benefit=f"Provides eligible {req_skill} + LOTO maintenance coverage",
+                    expected_benefit=f"Provides eligible {req_skill} maintenance coverage",
                     risks_constraints="Requires human approval for overtime/reassignment.",
                     confidence=0.95,
                     status="Pending Approval",
@@ -2256,7 +2270,7 @@ def _process_utility_sensor_event_core(
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=case.id,
             request_type="MAINT_CREW_REQUIRED",
             persist=True,
@@ -2267,7 +2281,7 @@ def _process_utility_sensor_event_core(
             case_id=case.id,
             evidence_type="ROSTER",
             source=f"Workforce Roster ({shift_id})",
-            description=f"{len(eligible_cands)} eligible, {len(excluded_cands)} excluded for {req_skill} + LOTO",
+            description=f"{len(eligible_cands)} eligible, {len(excluded_cands)} excluded for {req_skill}",
             payload={"top_candidate": chosen_cand.employee_id if chosen_cand else None},
             at_utc=now_utc,
         )
@@ -2401,12 +2415,14 @@ def _process_utility_sensor_event_core(
             asset_id=sensor.asset_id,
             line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
             employee_id=chosen_cand.employee_id,
+            required_skill_code=req_skill if not plant.is_synthetic else None,
+            requires_loto=need_loto if not plant.is_synthetic else None,
             owner_role="Workforce Coordinator",
             owner_name=_owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
             requires_approval=True,
             restricted_action_type=chosen_cand.restricted_action_type,
             recommendation_id=f"REC-{case_code}-2",
-            expected_benefit=f"Provides LOTO-certified {req_skill} coverage",
+            expected_benefit=f"Provides eligible {req_skill} coverage",
             risks_constraints="Requires human approval for overtime/reassignment",
             confidence=0.95,
             status="Pending Approval",
@@ -3361,6 +3377,8 @@ def _process_workforce_absence_event_core(
             (option for option in staffing_risk.get("recommended_options", []) if option.get("option_type") == "vendor_standby_dispatch"),
             None,
         )
+        roster_max_age = (LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS if plant.is_synthetic else
+                          get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
         roster_import_at = db.scalar(
             select(AuditEvent.created_at_utc)
             .where(AuditEvent.plant_id == plant_id, AuditEvent.kind == "workforce_roster_import")
@@ -3373,7 +3391,7 @@ def _process_workforce_absence_event_core(
         )
         roster_fresh = plant.is_synthetic or bool(
             roster_age_seconds is not None
-            and -30 <= roster_age_seconds <= LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+            and -30 <= roster_age_seconds <= roster_max_age
         )
         selected_employee_id = chosen.employee_id if chosen and roster_fresh else None
         estimated_cover_cost = chosen.est_ot_cost if chosen and roster_fresh else None
@@ -3397,7 +3415,7 @@ def _process_workforce_absence_event_core(
                 "event_ts_utc": ensure_utc(now_utc).isoformat(),
                 "roster_import_at_utc": ensure_utc(roster_import_at).isoformat() if roster_import_at else None,
                 "roster_age_seconds": round(roster_age_seconds, 1) if roster_age_seconds is not None else None,
-                "max_roster_age_seconds": LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS,
+                "max_roster_age_seconds": roster_max_age,
                 "required_skill": skill,
                 "eligible_count": len(eligible),
                 "excluded_count": len(excluded),
@@ -3499,6 +3517,8 @@ def _process_workforce_absence_event_core(
                 ),
                 line_id=emp.line_id,
                 employee_id=selected_employee_id,
+                required_skill_code=skill if selected_employee_id and not plant.is_synthetic else None,
+                requires_loto=False if selected_employee_id and not plant.is_synthetic else None,
                 owner_role="Workforce Coordinator",
                 owner_name=_owner_name_for_role(db, "Workforce Coordinator", plant_id),
                 requires_approval=action_requires_approval,
@@ -3870,6 +3890,8 @@ def _process_workforce_absence_event_core(
         description=case.recommendations[0]["reason"],
         line_id=emp.line_id,
         employee_id=chosen.employee_id if chosen else None,
+        required_skill_code=skill if chosen and not plant.is_synthetic else None,
+        requires_loto=False if chosen and not plant.is_synthetic else None,
         owner_role=owner_role,
         owner_name=owner_name,
         requires_approval=True,
@@ -3974,9 +3996,11 @@ def _process_workforce_absence_event_core(
 
 def _infer_workforce_skill_for_employee(db: Session, emp: Employee, plant_id: str) -> str:
     emp_skill_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id == emp.id)).all()
-    primary = next((s.skill_name for s in emp_skill_rows if s.skill_name != "LOTO"), None)
+    primary = next((canonical_skill_code(s.skill_name) for s in emp_skill_rows if canonical_skill_code(s.skill_name) != "LOTO"), None)
     if primary:
         return primary
+    if not get_plant(db, plant_id).is_synthetic:
+        raise MissingPlantConfiguration(plant_id, f"employee_skill:{emp.id}")
     if emp.line_id == "LN-A":
         return "CNC Operation"
     if emp.line_id == "LN-B":
@@ -5127,9 +5151,15 @@ def _process_workforce_change_event_core(
     eff_skill = (
         _infer_workforce_skill_for_employee(db, emp, plant_id)
         if emp is not None
-        else ("Press Operation" if plant_id == "PL-02" else "CNC Operation")
+        else (
+            ("Press Operation" if plant_id == "PL-02" else "CNC Operation")
+            if plant.is_synthetic
+            else canonical_skill_code(vendor.specialty or "") if vendor is not None else ""
+        )
     )
-    need_loto = eff_skill in {"Compressor Maintenance", "Electrical", "Electrical Diagnostics", "LOTO"}
+    if not eff_skill:
+        raise MissingPlantConfiguration(plant_id, "workforce_vendor_coverage_skill")
+    need_loto = plant.is_synthetic and eff_skill in {"Compressor Maintenance", "Electrical", "Electrical Diagnostics", "LOTO"}
     eligible, excluded = evaluate_workforce_candidates(
         db,
         required_skill=eff_skill,
@@ -5510,6 +5540,8 @@ def _process_workforce_change_event_core(
         description=case.recommendations[0]["reason"],
         line_id=primary_line,
         employee_id=chosen.employee_id if chosen else None,
+        required_skill_code=eff_skill if chosen and not plant.is_synthetic else None,
+        requires_loto=need_loto if chosen and not plant.is_synthetic else None,
         owner_role=owner_role,
         owner_name=owner_name,
         requires_approval=True,
@@ -7327,6 +7359,8 @@ def _run_recovery_verification_core(
                     restricted_action_type=last_act.restricted_action_type,
                     status="Pending Approval" if last_act.requires_approval else "Assigned",
                     retry_count=last_act.retry_count + 1,
+                    required_skill_code=last_act.required_skill_code,
+                    requires_loto=last_act.requires_loto,
                     created_at_utc=ensure_utc(now_utc),
                 )
             db.add(retry)

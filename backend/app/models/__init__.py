@@ -60,6 +60,8 @@ from app.models.telemetry import (
     WorkerHeartbeat,
 )
 from app.models.workforce_ehs import (
+    AssetSkillRequirement,
+    SkillDefinition,
     Certification,
     EhsPanelHeartbeat,
     EhsIncident,
@@ -75,6 +77,8 @@ from app.models.workforce_ehs import (
 )
 
 __all__ = [
+    "AssetSkillRequirement",
+    "SkillDefinition",
     "Plant",
     "PlantActionPolicy",
     "PlantConnector",
