@@ -57,3 +57,5 @@ Previously the probe returned a numeric `seeded_plants` count and HTTP 503 when 
 ### WP-11 production context observations
 
 `ProductionContextEventRequest` accepts optional `good_units_total`, `scrap_units_total`, `planned_stop`, and `stop_reason_code` fields. Existing requests remain compatible. Accepted observations are persisted as immutable line transitions and are used for measured downtime only when a same-line unplanned stop has a later running observation.
+
+Impact responses may now include `production_output_observed` as a measured good-unit counter delta. This is additive and is not a production-loss or savings claim.

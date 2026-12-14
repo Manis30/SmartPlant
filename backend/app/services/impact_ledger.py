@@ -315,6 +315,47 @@ def recalculate_case_impact_ledger(
         bi_loss_uph = float(bi.get("output_loss_uph") or 0.0)
         line_ids_used = [l.id for l in lines]
 
+        # Preserve measured MES output separately from estimated lost capacity.
+        # Counters are usable only when each line is monotonic and the observations
+        # belong to this case. A reset or decrease makes the measurement unavailable.
+        measured_good = 0
+        measured_scrap = 0
+        measured_sources: list[str] = []
+        measured_valid = True
+        for line_id in line_ids_used:
+            rows = [t for t in line_transitions if t.line_id == line_id]
+            good_values = [t.good_units_total for t in rows if t.good_units_total is not None]
+            scrap_values = [t.scrap_units_total for t in rows if t.scrap_units_total is not None]
+            if len(good_values) >= 2:
+                if any(b < a for a, b in zip(good_values, good_values[1:])):
+                    measured_valid = False
+                else:
+                    measured_good += good_values[-1] - good_values[0]
+            if len(scrap_values) >= 2:
+                if any(b < a for a, b in zip(scrap_values, scrap_values[1:])):
+                    measured_valid = False
+                else:
+                    measured_scrap += scrap_values[-1] - scrap_values[0]
+            measured_sources.extend(t.source_event_id for t in rows)
+        if measured_valid and measured_good + measured_scrap > 0:
+            desired["production_output_observed"] = {
+                "domain": "production",
+                "label": "Observed MES Production Output",
+                "value_stage": "measured",
+                "status": "measured",
+                "value_num": float(measured_good),
+                "unit": "good_units",
+                "financial_value": None,
+                "currency_code": None,
+                "cost_basis": None,
+                "calculation_method": "Monotonic MES good-unit counter delta across case-linked line observations",
+                "window_start_utc": min((t.observed_at_utc for t in line_transitions), default=None),
+                "window_end_utc": max((t.observed_at_utc for t in line_transitions), default=None),
+                "source_timestamps": {"scrap_units_observed": measured_scrap},
+                "source_record_ids": sorted(set(measured_sources)),
+                "unavailable_reason": None,
+            }
+
         prod_timestamps: dict[str, Any] = {
             "production_stop_ts_utc": stop_ts.isoformat() if stop_ts else None,
             "production_resume_ts_utc": resume_ts.isoformat() if resume_ts else None,
