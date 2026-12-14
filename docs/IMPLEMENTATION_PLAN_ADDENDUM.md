@@ -44,3 +44,9 @@ Source keys are allocated per plant and domain. The migration gives the earliest
 Open cases remain eligible for correlation while physically related, accepted evidence falls within the configured window. Activity timestamps move forward only and preserve synthetic or live provenance. The migration backfills activity from accepted source events. Cases without usable historical evidence use their opening time until a new event is linked.
 
 A new case can link to the latest closed case for the same triggering asset within `reopen_window`. The foreign key requires that both cases belong to the same plant.
+
+## WP-08 EHS authority and panel connectivity
+
+The worker scans registered live panel heartbeats in bounded batches. A reported fault or a gap over five minutes produces one notification per outage. A connected pulse resets eligibility for a later outage. A site still needs to verify inventory completeness and operate its certified safety procedures.
+
+The clearance route selects the action for the specific EHS report and checks the current approval and evidence. For live incidents it compares OIDC issuer and subject against the recorded reporter, approval decision, start and completion identities.

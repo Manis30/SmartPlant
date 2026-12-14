@@ -128,6 +128,8 @@ class EventIngestJob(Base):
     request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     actor_role: Mapped[str] = mapped_column(String(64), nullable=False)
     actor_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    actor_issuer: Mapped[str | None] = mapped_column(String(255))
+    actor_subject: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)  # queued, processing, retrying, succeeded, failed_terminal, conflict_rejected
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3)

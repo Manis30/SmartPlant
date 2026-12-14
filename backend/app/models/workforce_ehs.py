@@ -277,3 +277,4 @@ class EhsPanelHeartbeat(Base):
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
     source_ts_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    connectivity_alerted_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

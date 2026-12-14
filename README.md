@@ -261,6 +261,8 @@ Live workforce decisions require a current observation of each worker’s rest a
 
 Case correlation uses the most recent accepted evidence within the plant's correlation window. The separate `reopen_window` controls when a new case can reference a closed case for the same asset.
 
+Live EHS clearance requires a verified human identity distinct from the reporter, approver and recorded executors. A read-only panel communication fault or a heartbeat gap raises a connectivity notification. The notification requests site verification and does not represent hazard clearance.
+
 ## Verification
 
 Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.

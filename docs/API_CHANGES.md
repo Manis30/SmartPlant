@@ -11,6 +11,10 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-08 · POST /api/v1/ehs/incidents/{ehs_id}/clear
+
+The clearance endpoint checks the completed action for that individual report. A live caller who reported, approved, started or completed the action receives HTTP 403. An incomplete identity trail or existing clearance returns HTTP 409. These are stricter preconditions with the same success shape. Use a separate authorized OIDC session and reassess legacy actions with incomplete identity evidence.
+
 ## WP-07 · GET /api/v1/cases and GET /api/v1/cases/{case_id}
 
 Responses add nullable `last_event_at_utc` and `repeat_of_case_id`. Previously case responses only exposed opening and closing times. The last event is the newest accepted, good-quality source observation linked to the case. The repeat link identifies a closed predecessor with evidence for the same triggering asset. This is additive. Consumers can display the new fields when present.
