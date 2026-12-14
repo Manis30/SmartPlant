@@ -36,7 +36,7 @@ RECOVERY_WEIGHT_KEYS = ("production_impact", "recovery_time", "energy_impact", "
                         "cost", "confidence", "urgency")
 PRIORITY_WEIGHT_KEYS = ("safety", "production_impact", "order_urgency", "downtime", "cost", "confidence")
 CONFIG_KEYS = {
-    "correlation_window", "sla_ownership_ack", "sla_supervisor_approval", "sla_manager_approval",
+    "correlation_window", "reopen_window", "sla_ownership_ack", "sla_supervisor_approval", "sla_manager_approval",
     "sla_execution", "max_plan_revisions", "max_verification_retries",
     "alarm_persistence", "utilities_stable_period", "min_mv_samples",
     "critical_air_pressure", "critical_temp_factor", "critical_vibration", "critical_flow_factor",

@@ -570,21 +570,27 @@ def _find_correlatable_case(
     line_ids: list[str],
     now_utc: datetime,
     corr_window_s: int,
+    is_synthetic: bool,
     source_domain: str | None = None,
     zone_id: str | None = None,
     exact_zone_only: bool = False,
 ) -> tuple[IncidentCase | None, str]:
     # Serialize concurrent case lookup/creation per plant so simultaneous bursts correlate cleanly
     _acquire_xact_lock(db, "case_correlate", plant_id)
-    cutoff = ensure_utc(now_utc) - timedelta(seconds=corr_window_s)
+    event_at = ensure_utc(now_utc)
+    window = timedelta(seconds=corr_window_s)
+    last_activity = func.coalesce(IncidentCase.last_event_at_utc, IncidentCase.opened_at_utc)
     open_cases = db.scalars(
         select(IncidentCase)
         .where(
             IncidentCase.plant_id == plant_id,
             IncidentCase.status != "Closed",
-            IncidentCase.opened_at_utc >= cutoff,
+            IncidentCase.is_synthetic == is_synthetic,
+            IncidentCase.opened_at_utc <= event_at,
+            last_activity.between(event_at - window, event_at + window),
         )
-        .order_by(desc(IncidentCase.opened_at_utc))
+        .order_by(desc(last_activity), IncidentCase.id)
+        .with_for_update()
     ).all()
 
     case_source_domains: dict[str, set[str]] = {}
@@ -593,6 +599,10 @@ def _find_correlatable_case(
         source_rows = db.execute(
             select(SourceEvent.case_id, SourceEvent.source_domain).where(
                 SourceEvent.case_id.in_(case_ids),
+                SourceEvent.plant_id == plant_id,
+                SourceEvent.is_synthetic == is_synthetic,
+                SourceEvent.quality_status == "good",
+                SourceEvent.occurred_at_utc.between(event_at - window, event_at + window),
                 SourceEvent.dedupe_status == "accepted",
             )
         ).all()
@@ -610,13 +620,13 @@ def _find_correlatable_case(
     for c in open_cases:
         known_zones = set(c.affected_zones or [])
         zone_conflicts = bool(zone_id and known_zones and zone_id not in known_zones)
-        if zone_id and zone_id in (c.affected_zones or []):
+        if not exact_zone_only and asset_id and asset_id in (c.affected_assets or []) and not zone_conflicts:
+            matches.append((3, c, f"Same plant asset '{asset_id}' within {corr_window_s}s correlation window"))
+            continue
+        if zone_id and zone_id in known_zones:
             matches.append((2, c, f"Same plant zone '{zone_id}' within {corr_window_s}s correlation window"))
             continue
         if exact_zone_only:
-            continue
-        if asset_id and asset_id in (c.affected_assets or []) and not zone_conflicts:
-            matches.append((3, c, f"Same plant asset '{asset_id}' within {corr_window_s}s correlation window"))
             continue
 
         shared_lines = [line for line in line_ids if line in (c.affected_lines or [])]
@@ -631,11 +641,42 @@ def _find_correlatable_case(
             matches.append((1, c, f"Shared plant line(s) {shared_lines} with related source-domain context within {corr_window_s}s window"))
 
     if matches:
-        # Prefer the strongest physical relationship, then the most recently opened matching case.
-        matches.sort(key=lambda item: (item[0], ensure_utc(item[1].opened_at_utc)), reverse=True)
+        # Prefer the strongest physical relationship, then the case with the most recent accepted evidence.
+        matches.sort(key=lambda item: (item[0], ensure_utc(item[1].last_event_at_utc or item[1].opened_at_utc)), reverse=True)
         _score, matched_case, reason = matches[0]
         return matched_case, reason
     return None, "No open case matched asset, zone, or compatible line/domain evidence within window"
+
+
+def _link_case_source_event(case: IncidentCase, event: SourceEvent) -> None:
+    if case.plant_id != event.plant_id or case.is_synthetic != event.is_synthetic:
+        raise ValueError("Case and source event must share plant and data provenance.")
+    event.case_id = case.id
+    if event.dedupe_status != "accepted" or event.quality_status != "good":
+        return
+    observed = ensure_utc(event.occurred_at_utc)
+    if case.last_event_at_utc is None or observed > ensure_utc(case.last_event_at_utc):
+        case.last_event_at_utc = observed
+
+
+def _find_recent_closed_case_for_asset(db: Session, *, event: SourceEvent, tmap) -> str | None:
+    if not event.asset_id:
+        return None
+    # Use the triggering asset, rather than downstream assets listed on a case.
+    prior_ids = select(SourceEvent.case_id).where(
+        SourceEvent.plant_id == event.plant_id, SourceEvent.is_synthetic == event.is_synthetic,
+        SourceEvent.asset_id == event.asset_id, SourceEvent.dedupe_status == "accepted",
+        SourceEvent.quality_status == "good",
+    )
+    closed = db.scalar(select(IncidentCase).where(
+        IncidentCase.id.in_(prior_ids), IncidentCase.plant_id == event.plant_id,
+        IncidentCase.is_synthetic == event.is_synthetic, IncidentCase.status == "Closed",
+        IncidentCase.closed_at_utc <= event.occurred_at_utc,
+    ).order_by(desc(IncidentCase.closed_at_utc), IncidentCase.id).limit(1))
+    if closed is None:
+        return None
+    seconds = get_num_config(tmap, "reopen_window", 86400)
+    return closed.id if event.occurred_at_utc - closed.closed_at_utc <= timedelta(seconds=seconds) else None
 
 
 def _emit_owner_notification_once(
@@ -1509,6 +1550,7 @@ def _process_utility_sensor_event_core(
         line_ids=ut_res.affected_lines,
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="utilities",
         zone_id=sensor.zone_id,
     )
@@ -1554,7 +1596,7 @@ def _process_utility_sensor_event_core(
             case.priority_score = prio_score
             case.priority_rank_label = prio_label
             case.priority_breakdown = prio_breakdown
-        src_ev.case_id = case.id
+        _link_case_source_event(case, src_ev)
         alarm.case_id = case.id
 
         latest_reading = db.scalar(
@@ -2113,6 +2155,7 @@ def _process_utility_sensor_event_core(
     }
 
     case = IncidentCase(
+        repeat_of_case_id=_find_recent_closed_case_for_asset(db, event=src_ev, tmap=tmap),
         id=case_id,
         case_code=case_code,
         plant_id=resolved_plant_id,
@@ -2143,7 +2186,7 @@ def _process_utility_sensor_event_core(
     db.add(case)
     db.flush()
 
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     alarm.case_id = case.id
 
     ev_sensor = create_evidence(
@@ -2702,11 +2745,12 @@ def _process_energy_event_core(
         line_ids=[line_id] if line_id else [],
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="energy",
         zone_id=line.zone_id if line else (asset.zone_id if asset else None),
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         if "energy" not in (existing_case.domains_involved or []):
             existing_case.domains_involved = (existing_case.domains_involved or []) + ["energy"]
         corr_action_kind = f"en_{measure_type}"
@@ -2943,6 +2987,7 @@ def _process_energy_event_core(
     )
 
     case = IncidentCase(
+        repeat_of_case_id=_find_recent_closed_case_for_asset(db, event=src_ev, tmap=tmap),
         id=case_id,
         case_code=case_code,
         plant_id=plant_id,
@@ -2979,7 +3024,7 @@ def _process_energy_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
 
     ev = create_evidence(
         db,
@@ -3343,11 +3388,12 @@ def _process_workforce_absence_event_core(
         line_ids=[emp.line_id] if emp.line_id else [],
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="workforce",
         zone_id=line.zone_id if line else None,
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         abs_rec.case_id = existing_case.id
         existing_case.domains_involved = list(dict.fromkeys([*(existing_case.domains_involved or []), "workforce"]))
         existing_case.affected_zones = list(dict.fromkeys([*(existing_case.affected_zones or []), *([line.zone_id] if line else [])]))
@@ -3776,7 +3822,7 @@ def _process_workforce_absence_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     abs_rec.case_id = case.id
 
     staffing_risk = assess_workforce_staffing_risk(
@@ -5199,11 +5245,12 @@ def _process_workforce_change_event_core(
         line_ids=affected_lines,
         now_utc=event_ts,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="workforce",
         zone_id=correlation_zone_id,
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         if abs_rec is not None:
             abs_rec.case_id = existing_case.id
         if "workforce" not in (existing_case.domains_involved or []):
@@ -5364,7 +5411,7 @@ def _process_workforce_change_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     if abs_rec is not None:
         abs_rec.case_id = case.id
 
@@ -5773,6 +5820,7 @@ def _open_ehs_human_case_core(
         exact_zone_only=True,
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="ehs",
     )
     is_correlated = case is not None
@@ -5854,7 +5902,7 @@ def _open_ehs_human_case_core(
         case.confidence = max(case.confidence or 0.0, 0.95)
     db.flush()
     if src_ev:
-        src_ev.case_id = case.id
+        _link_case_source_event(case, src_ev)
 
     inc, ev = create_human_reported_ehs_incident(
         db,
@@ -6939,7 +6987,7 @@ def _run_recovery_verification_core(
     source_event_id: str | None = None,
     run_started_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    case = db.get(IncidentCase, case_id)
+    case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id).with_for_update())
     if not case or (plant_id and case.plant_id != plant_id):
         raise ValueError("Case not found")
 
