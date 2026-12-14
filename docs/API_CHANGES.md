@@ -54,3 +54,6 @@ The utility endpoint returns the existing job with HTTP 202 when the key is alre
 ## WP-01 · GET /api/v1/ready
 
 Previously the probe returned a numeric `seeded_plants` count and HTTP 503 when the count was zero. Under the API login an unauthenticated probe has no plant scope. The probe now checks connectivity and schema access, and returns `null` for `seeded_plants`. This is a breaking change for clients that require a number. Use the HTTP status for readiness and the authenticated plants endpoint for the caller's visible plants.
+### WP-11 production context observations
+
+`ProductionContextEventRequest` accepts optional `good_units_total`, `scrap_units_total`, `planned_stop`, and `stop_reason_code` fields. Existing requests remain compatible. Accepted observations are persisted as immutable line transitions and are used for measured downtime only when a same-line unplanned stop has a later running observation.
