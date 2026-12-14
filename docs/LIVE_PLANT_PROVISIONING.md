@@ -31,3 +31,5 @@ Use a private JSON file that has this shape. The values below illustrate the for
 3. Inspect `GET /api/v1/data-readiness` and fill the reported numeric settings through `PUT /api/v1/config/thresholds`. Import configured production, workforce and meter sources, then reevaluate readiness.
 
 The initial permission example allows plant configuration. A site supplies explicit approval and execution capabilities and action policies if required. The provision command creates a live plant and never loads synthetic fixtures.
+
+For workforce coverage, configure the eligibility thresholds and ranking values reported in readiness, including `workforce_roster_max_age_seconds` and `workforce_overtime_multiplier`. Add skill definitions and asset requirements before assigning maintenance actions. Use matching skill codes in roster uploads. Existing open staffing actions that lack a recorded requirement need reassessment before authorization.

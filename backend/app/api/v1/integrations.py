@@ -3,10 +3,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import uuid
 import os
 import secrets
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -34,6 +35,8 @@ from app.models import (
     CmmsWorkRequestDraft,
     Employee,
     EmployeeSkill,
+    SkillDefinition,
+    AssetSkillRequirement,
     IncidentCase,
     IntegrationServiceAccount,
     Plant,
@@ -65,6 +68,7 @@ from app.schemas.api import (
     TeamsNotificationRouteUpdateRequest,
     WorkforceChangeEventRequest,
 )
+from app.services.agents.workforce_agent import canonical_skill_code
 from app.services.config_service import get_plant
 from app.services.event_ingest_queue import enqueue_event_job
 from app.services.event_bus import live_bus
@@ -200,6 +204,17 @@ class _BaselineMaster(_MasterRow):
     target_sec: float = Field(gt=0, le=1_000_000)
 
 
+class _SkillMaster(_MasterRow):
+    code: str = Field(min_length=1, max_length=64)
+    requires_certification: bool
+
+
+class _AssetSkillMaster(_MasterRow):
+    asset_id: str = Field(min_length=1, max_length=32)
+    skill_code: str = Field(min_length=1, max_length=64)
+    requires_loto: bool
+
+
 class PlantMasterDataRequest(_MasterRow):
     zones: list[_ZoneMaster] = Field(default_factory=list, max_length=100)
     shifts: list[_ShiftMaster] = Field(default_factory=list, max_length=24)
@@ -211,6 +226,8 @@ class PlantMasterDataRequest(_MasterRow):
     meters: list[_MeterMaster] = Field(default_factory=list, max_length=500)
     tariffs: list[_TariffMaster] = Field(default_factory=list, max_length=100)
     line_baselines: list[_BaselineMaster] = Field(default_factory=list, max_length=100)
+    skills: list[_SkillMaster] = Field(default_factory=list, max_length=300)
+    asset_skills: list[_AssetSkillMaster] = Field(default_factory=list, max_length=300)
 
 
 class ServiceAccountCreateRequest(_MasterRow):
@@ -736,7 +753,7 @@ async def upsert_plant_master_data(
     raw = await request.body()
     if not raw or len(raw) > 2 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Master-data payload must be between 1 byte and 2 MiB.")
-    if not any((body.zones, body.shifts, body.lines, body.assets, body.dependencies, body.sensors, body.orders, body.meters, body.tariffs, body.line_baselines)):
+    if not any((body.zones, body.shifts, body.lines, body.assets, body.dependencies, body.sensors, body.orders, body.meters, body.tariffs, body.line_baselines, body.skills, body.asset_skills)):
         raise HTTPException(status_code=422, detail="At least one master-data collection must contain rows.")
     data = body.model_dump(mode="python")
     collections = {
@@ -772,6 +789,20 @@ async def upsert_plant_master_data(
     synthetic_line_ids = {line.id for line in existing_lines if line.is_synthetic}
     known_lines -= synthetic_line_ids - incoming["lines"]
     known_assets = owned_ids(UtilityAsset, incoming["assets"] | {r["asset_id"] for r in data["sensors"]} | {r["upstream_asset_id"] for r in data["dependencies"]} | {r["downstream_asset_id"] for r in data["dependencies"] if r["downstream_asset_id"]} | {r["asset_id"] for r in data["meters"] if r["asset_id"]})
+    from app.services.recovery_coordinator import _acquire_xact_lock
+
+    _acquire_xact_lock(db, "skill_master", plant_id)
+    skills_by_code = {row.code: row for row in db.scalars(select(SkillDefinition).where(
+        SkillDefinition.plant_id == plant_id,
+    ))}
+    skill_codes = [canonical_skill_code(row["code"]) for row in data["skills"]]
+    requirement_assets = [row["asset_id"] for row in data["asset_skills"]]
+    if len(skill_codes) != len(set(skill_codes)) or len(requirement_assets) != len(set(requirement_assets)):
+        raise HTTPException(status_code=422, detail="Duplicate skill codes or asset requirements.")
+    available_assets = known_assets | owned_ids(UtilityAsset, set(requirement_assets))
+    for item in data["asset_skills"]:
+        if item["asset_id"] not in available_assets or canonical_skill_code(item["skill_code"]) not in set(skill_codes) | skills_by_code.keys():
+            raise HTTPException(status_code=422, detail="Asset skill requirements must reference known plant assets and skills.")
     ref_errors: list[str] = []
     for row in data["lines"]:
         if row["zone_id"] not in known_zones:
@@ -856,6 +887,31 @@ async def upsert_plant_master_data(
                 pass
         # Flush parent rows before their dependants; ORM mappings have no relationships.
         db.flush()
+    counts["skills"] = {"inserted": 0, "updated": 0}
+    for item, code in zip(data["skills"], skill_codes, strict=True):
+        skill = skills_by_code.get(code)
+        if skill is None:
+            skill = SkillDefinition(plant_id=plant_id, code=code)
+            skills_by_code[code] = skill
+            db.add(skill)
+            counts["skills"]["inserted"] += 1
+        else:
+            counts["skills"]["updated"] += 1
+        skill.requires_certification = item["requires_certification"]
+    db.flush()
+    counts["asset_skills"] = {"inserted": 0, "updated": 0}
+    for item in data["asset_skills"]:
+        requirement = db.scalar(select(AssetSkillRequirement).where(
+            AssetSkillRequirement.plant_id == plant_id, AssetSkillRequirement.asset_id == item["asset_id"],
+        ))
+        if requirement is None:
+            requirement = AssetSkillRequirement(plant_id=plant_id, asset_id=item["asset_id"])
+            db.add(requirement)
+            counts["asset_skills"]["inserted"] += 1
+        else:
+            counts["asset_skills"]["updated"] += 1
+        requirement.skill_definition_id = skills_by_code[canonical_skill_code(item["skill_code"])].id
+        requirement.requires_loto = item["requires_loto"]
     counts["line_baselines"] = {"inserted": 0, "updated": 0}
     for row in data["line_baselines"]:
         current = db.scalar(select(LineBaselineSec).where(LineBaselineSec.plant_id == plant_id, LineBaselineSec.line_id == row["line_id"]))
@@ -894,7 +950,10 @@ async def upsert_plant_master_data(
             counts["dependencies"]["updated"] += 1
     plant.config_version += 1
     digest = hashlib.sha256(raw).hexdigest()
-    log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name, kind="plant_master_data_upsert", message="Plant master data provisioned for live operational connectors.", details={"counts": counts, "sha256": digest, "source_mode": "live", "omitted_rows_deleted": False}, at_utc=now)
+    log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
+              actor_issuer=actor.issuer, actor_subject=actor.subject, kind="plant_master_data_upsert",
+              message="Plant master data provisioned for live operational connectors.",
+              details={"counts": counts, "sha256": digest, "source_mode": "live", "omitted_rows_deleted": False}, at_utc=now)
     live_bus.emit_durable(db, event_type="plant_master_data_updated", data={"plant_id": plant_id, "config_version": plant.config_version, "counts": counts}, plant_id=plant_id)
     db.commit()
     return {"plant_id": plant_id, "config_version": plant.config_version, "counts": counts, "omitted_rows_deleted": False, "sha256": digest}
@@ -927,10 +986,12 @@ async def import_workforce_roster_csv(
     except (UnicodeDecodeError, csv.Error) as exc:
         raise HTTPException(status_code=400, detail="Roster CSV must be valid UTF-8 CSV.") from exc
 
-    required = {"employee_id", "role", "department", "shift_id", "employment_type"}
+    required = {"employee_id", "role", "department", "shift_id", "employment_type",
+                "ot_week_hours", "rest_hours_as_of_utc", "ot_week_as_of_utc", "active", "weekly_off"}
     optional = {
         "line_id", "vendor_id", "active", "weekly_off", "ot_week_hours",
-        "hours_since_last_shift", "skills", "loto_valid_until",
+        "hours_since_last_shift", "skills", "loto_valid_until", "certifications",
+        "last_shift_end_utc", "rest_hours_as_of_utc", "ot_week_as_of_utc",
     }
     if len(headers) != len(set(headers)) or not required.issubset(headers) or set(headers) - required - optional:
         raise HTTPException(
@@ -941,6 +1002,17 @@ async def import_workforce_roster_csv(
                 "optional_headers": sorted(optional),
             },
         )
+
+    received = utcnow()
+
+    def timestamp(row, field):
+        raw_time = (row.get(field) or "").strip()
+        if not raw_time:
+            return None
+        value = datetime.fromisoformat(raw_time)
+        if value.tzinfo is None or not received - timedelta(days=1) <= value <= received:
+            raise ValueError(f"{field} must be timezone-aware and within the past 24 hours")
+        return value
 
     def parse_bool(value: str | None, *, default: bool) -> bool:
         normalized = (value or "").strip().lower()
@@ -982,17 +1054,32 @@ async def import_workforce_roster_csv(
                 department = (row.get("department") or "").strip()
                 if not role or len(role) > 64 or not department or len(department) > 64:
                     raise ValueError("role and department must contain 1-64 characters")
-                ot_hours = float((row.get("ot_week_hours") or "0").strip() or 0)
-                rest_hours = float((row.get("hours_since_last_shift") or "12").strip() or 12)
-                if not 0 <= ot_hours <= 168 or not 0 <= rest_hours <= 336:
-                    raise ValueError("work/rest hours are outside allowed bounds")
-                skills = sorted({s.strip()[:64] for s in (row.get("skills") or "").split(";") if s.strip()})
+                ot_hours = float(row.get("ot_week_hours") or "")
+                shift_end_text = (row.get("last_shift_end_utc") or "").strip()
+                shift_end = datetime.fromisoformat(shift_end_text) if shift_end_text else None
+                if shift_end is not None and (shift_end.tzinfo is None or shift_end > received):
+                    raise ValueError("last_shift_end_utc must be a timezone-aware past timestamp")
+                rest_as_of = timestamp(row, "rest_hours_as_of_utc")
+                ot_as_of = timestamp(row, "ot_week_as_of_utc")
+                rest_hours = float(row.get("hours_since_last_shift") or "") if shift_end is None else (
+                    (rest_as_of - shift_end).total_seconds() / 3600 if rest_as_of else -1
+                )
+                if rest_as_of is None or ot_as_of is None or not 0 <= ot_hours <= 168 or not 0 <= rest_hours <= 336:
+                    raise ValueError("Rest and overtime values require bounded, timezone-aware observation times")
+                skills = sorted({canonical_skill_code(s)[:64] for s in (row.get("skills") or "").split(";") if s.strip()})
                 if len(skills) > 30:
                     raise ValueError("at most 30 skills are allowed per employee")
-                cert_until = (row.get("loto_valid_until") or "").strip() or None
+                cert_map = json.loads(row.get("certifications") or "{}")
+                if not isinstance(cert_map, dict) or len(cert_map) > 30:
+                    raise ValueError("certifications must be an object with up to 30 skill codes")
+                certs = {canonical_skill_code(code): date.fromisoformat(expiry) for code, expiry in cert_map.items()}
+                if any(not code or len(code) > 64 for code in certs):
+                    raise ValueError("Certification skill codes must contain 1–64 characters")
+                cert_until = (row.get("loto_valid_until") or "").strip()
                 if cert_until:
-                    from datetime import date
-                    date.fromisoformat(cert_until)
+                    certs["LOTO"] = date.fromisoformat(cert_until)
+                if not (row.get("active") or "").strip() or not (row.get("weekly_off") or "").strip():
+                    raise ValueError("active and weekly_off require explicit flags")
                 rows.append({
                     "id": employee_id,
                     "role": role,
@@ -1006,7 +1093,10 @@ async def import_workforce_roster_csv(
                     "ot_week_hours": ot_hours,
                     "hours_since_last_shift": rest_hours,
                     "skills": skills,
-                    "loto_valid_until": cert_until,
+                    "certificates": certs,
+                    "last_shift_end_utc": shift_end,
+                    "rest_hours_as_of_utc": rest_as_of,
+                    "ot_week_as_of_utc": ot_as_of,
                 })
                 seen_ids.add(employee_id)
             except (ValueError, TypeError) as exc:
@@ -1051,27 +1141,22 @@ async def import_workforce_roster_csv(
                 # Do not carry seeded absence state into the first live roster snapshot.
                 employee.on_leave = False
                 employee.absent = False
-        for field in ("role", "department", "shift_id", "line_id", "employment_type", "vendor_id", "is_active", "weekly_off", "ot_week_hours", "hours_since_last_shift"):
+        for field in ("role", "department", "shift_id", "line_id", "employment_type", "vendor_id", "is_active", "weekly_off", "ot_week_hours", "hours_since_last_shift", "last_shift_end_utc", "rest_hours_as_of_utc", "ot_week_as_of_utc"):
             setattr(employee, field, item[field])
         employee.is_synthetic = False
         db.flush()
         if "skills" in headers:
             db.query(EmployeeSkill).filter(EmployeeSkill.employee_id == employee.id).delete(synchronize_session=False)
             db.add_all([EmployeeSkill(employee_id=employee.id, skill_name=skill, level=1) for skill in item["skills"]])
-        if "loto_valid_until" in headers:
-            db.query(Certification).filter(
-                Certification.employee_id == employee.id,
-                Certification.skill_name == "Lockout/Tagout",
-            ).delete(synchronize_session=False)
-            if item["loto_valid_until"]:
-                from datetime import date
-                expired = date.fromisoformat(item["loto_valid_until"]) < date.today()
+        if "certifications" in headers or "loto_valid_until" in headers:
+            existing_certs = db.scalars(select(Certification).where(Certification.employee_id == employee.id)).all()
+            for cert in existing_certs:
+                if "certifications" in headers or canonical_skill_code(cert.skill_code or cert.skill_name) == "LOTO":
+                    db.delete(cert)
+            for code, expiry in item["certificates"].items():
                 db.add(Certification(
-                    employee_id=employee.id,
-                    cert_name="Lockout/Tagout",
-                    skill_name="Lockout/Tagout",
-                    expires_on=item["loto_valid_until"],
-                    expired=expired,
+                    employee_id=employee.id, cert_name=code, skill_name=code, skill_code=code,
+                    expires_on=expiry.isoformat(), expires_on_date=expiry, expired=False,
                 ))
 
     digest = hashlib.sha256(raw).hexdigest()
@@ -1080,6 +1165,8 @@ async def import_workforce_roster_csv(
         plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
+        actor_issuer=actor.issuer,
+        actor_subject=actor.subject,
         kind="workforce_roster_import",
         message=f"Imported {len(rows)} workforce roster rows from {source_system}; inserted {inserted}, updated {updated}.",
         details={"source_system": source_system, "row_count": len(rows), "inserted": inserted, "updated": updated, "sha256": digest, "missing_employees_deactivated": False},

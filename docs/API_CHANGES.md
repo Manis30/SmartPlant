@@ -11,6 +11,14 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-06 · POST /api/v1/integrations/imports/workforce-roster-csv
+
+Live CSV uploads previously accepted blank rest or overtime fields. Provide `active`, `weekly_off`, `ot_week_hours`, `ot_week_as_of_utc` and `rest_hours_as_of_utc` for each row, plus either `hours_since_last_shift` or `last_shift_end_utc`. Both observation timestamps must be timezone aware and within 24 hours of receipt. Plant policy can require a shorter window for eligibility. Blank or invalid evidence rejects the upload. Reimport existing rosters to provide observed times.
+
+`loto_valid_until` accepts a date. The optional `certifications` column accepts a JSON object of skill codes mapped to expiry dates and replaces that employee's certificate snapshot. `LOTO` and `Lockout/Tagout` map to the same credential. Readiness adds `employees_with_current_observations` to the Workforce domain result.
+
+The live plant master import now accepts `skills` with `code` and `requires_certification`, and `asset_skills` with `asset_id`, `skill_code`, and `requires_loto`. Both collections are optional in the request. Live maintenance eligibility requires a configured mapping. The response adds counts for the new collections.
+
 ## WP-05 · GET /api/v1/data-readiness and live configuration endpoints
 
 Live readiness adds `missing_configuration_keys`, a list of missing or invalid numeric settings, and can return a blocked state while configuration is incomplete. A live evaluation that depends on a missing setting can return HTTP 409 with `status: configuration_required` and `missing_key`. Previously some evaluations used defaults. Use readiness and the named key to complete site configuration before retrying.

@@ -162,6 +162,8 @@ class WorkAction(Base):
     asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     line_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     employee_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    required_skill_code: Mapped[str | None] = mapped_column(String(64))
+    requires_loto: Mapped[bool | None] = mapped_column(Boolean)
     owner_role: Mapped[str] = mapped_column(String(64), nullable=False)
     owner_name: Mapped[str] = mapped_column(String(120), nullable=False)
     requested_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
