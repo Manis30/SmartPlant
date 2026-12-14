@@ -363,6 +363,7 @@ def _seed_second_plant(db: Session) -> None:
         ("utilities_stable_period", "sla", 20.0, None, "s", "Utilities stable period"),
         ("critical_air_pressure", "rule", 5.2, None, "bar", "Critical air pressure"),
         ("min_mv_samples", "energy", 3.0, None, "count", "Minimum valid comparable samples for M&V"),
+        ("min_detectable_savings_kwh", "energy", 0.0, None, "kWh", "Minimum detectable positive M&V savings"),
     ]
     for k, cat, vn, vt, u, desc in thresholds:
         db.add(RuleThreshold(plant_id="PL-02", key=k, category=cat, value_num=vn, value_text=vt, unit=u, description=desc))

@@ -38,7 +38,7 @@ PRIORITY_WEIGHT_KEYS = ("safety", "production_impact", "order_urgency", "downtim
 CONFIG_KEYS = {
     "correlation_window", "reopen_window", "sla_ownership_ack", "sla_supervisor_approval", "sla_manager_approval",
     "sla_execution", "max_plan_revisions", "max_verification_retries",
-    "alarm_persistence", "utilities_stable_period", "min_mv_samples",
+    "alarm_persistence", "utilities_stable_period", "min_mv_samples", "min_detectable_savings_kwh",
     "critical_air_pressure", "critical_temp_factor", "critical_vibration", "critical_flow_factor",
     "critical_steam_high", "critical_steam_low", "critical_current_factor",
     "max_overtime_per_week", "overtime_shift_length", "workforce_rest_hours", "min_operators_per_line",

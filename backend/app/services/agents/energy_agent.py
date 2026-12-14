@@ -321,6 +321,7 @@ def _evaluate_energy_mv_core(
 
     tmap = get_threshold_map(db, plant_id)
     min_samples = int(get_num_config(tmap, "min_mv_samples", 3.0))
+    min_detectable_savings_kwh = get_num_config(tmap, "min_detectable_savings_kwh", 0.0)
 
     mb = get_meter_boundary(db, plant_id=plant_id, asset_id=mv.asset_id, line_id=mv.line_id)
     if not mb or not mb.supports_mv:
@@ -456,12 +457,18 @@ def _evaluate_energy_mv_core(
         mv.boundary_supported = True
         # A matched window with zero or negative savings is measured evidence,
         # not a verified benefit claim.
-        mv.status = "Verified" if savings_kwh > 0 else "Measured_NoSavings"
-        mv.rejection_reason = "No positive savings observed under matched conditions." if savings_kwh <= 0 else None
+        detectable = savings_kwh > max(0.0, float(min_detectable_savings_kwh))
+        mv.status = "Verified" if detectable else "Measured_NoSavings"
+        mv.rejection_reason = (
+            "Measured savings did not exceed the configured minimum detectable threshold."
+            if not detectable else None
+        )
         mv.methodology = (
             "Same-condition SEC comparison: (baseline meter kWh / baseline produced units) x "
             "post-action produced units - post-action meter kWh; product, shift, rate band, meter boundary, "
-            "line, window duration, and chronology matched. Monetary value omitted without matched tariff evidence."
+            "line, window duration, and chronology matched. "
+            f"Minimum detectable savings threshold: {float(min_detectable_savings_kwh):.3f} kWh. "
+            "Monetary value omitted without matched tariff evidence."
         )
         mv.evaluated_at_utc = ensure_utc(now_utc)
         return _trace_mv_result(None, "matched_window_savings_verified" if savings_kwh > 0 else "matched_window_no_savings")

@@ -5,6 +5,7 @@
 - WP-11: record immutable, plant-scoped MES line transitions with optional good-unit, scrap, planned-stop, and stop-reason observations. Impact calculations use only attributable same-line stop/resume evidence.
 - M&V with non-positive measured savings now records `Measured_NoSavings` instead of claiming verified benefit.
 - Production impact now records monotonic MES good-unit output separately from estimated lost capacity; counter resets block the measured output value.
+- Energy M&V now requires savings to exceed the configured `min_detectable_savings_kwh` threshold before reporting verified savings; live plants without this setting fail closed.
 
 - **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
 
