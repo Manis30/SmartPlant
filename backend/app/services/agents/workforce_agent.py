@@ -91,7 +91,7 @@ def evaluate_workforce_candidates(
     max_ot_week = get_num_config(tmap, "max_overtime_per_week", 20.0)
     ot_shift_len = get_num_config(tmap, "overtime_shift_length", 8.0)
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)
-    ot_rate = plant.overtime_hourly_rate or 380.0
+    ot_rate = plant.overtime_hourly_rate
 
     employee_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
     if not plant.is_synthetic:

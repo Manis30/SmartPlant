@@ -11,6 +11,14 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-05 · GET /api/v1/data-readiness and live configuration endpoints
+
+Live readiness adds `missing_configuration_keys`, a list of missing or invalid numeric settings, and can return a blocked state while configuration is incomplete. A live evaluation that depends on a missing setting can return HTTP 409 with `status: configuration_required` and `missing_key`. Previously some evaluations used defaults. Use readiness and the named key to complete site configuration before retrying.
+
+`PUT /api/v1/config/thresholds` can create a supported numeric setting for a live plant. Previously an absent row returned HTTP 404. Invalid supported numeric values receive 422. The existing success shape is unchanged.
+
+Plant master imports now require each line's `unit_name`. Previously it defaulted to `units`. Sensors can optionally specify a `rule_code`; configured rules require the applicable alarm limits. Update line imports to send the customer unit explicitly.
+
 ## WP-04 · POST /api/v1/events/utility and related intake routes
 
 Utility intake now accepts 1–300 finite readings and an age offset from 0 to 86400 seconds. Live requests require `source_ts_utc` and `idempotency_key`. Previously these fields were optional and burst size was unrestricted. Timestamp validation can return HTTP 422 for utility, Energy triggers and EHS panel intake. A new request can be at most 30 seconds ahead of server receipt. The backfill window is 24 hours for utility and Energy and five minutes for panel alarms.

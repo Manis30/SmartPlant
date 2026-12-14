@@ -251,6 +251,12 @@ DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic
 
 Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions. Authorized operations roles can request a case-bound plan review with `POST /api/v1/cases/{case_id}/plan-review`; the output is persisted in case context and the agent trace, and requires human review. In synthetic development or without Domo credentials, the same endpoint returns a deterministic sequence based on stored action prerequisites.
 
+## Provision a live plant
+
+After applying migrations, use the `smartplant_migrator` login with `MIGRATION_MODE=true` and run `python -m app.seed.provision_live_plant /path/to/site-profile.json` from `backend/`. The profile supplies the site's timezone, units, currency, overtime rate, priority weights, first Plant Manager's OIDC identity, and explicit permissions for the personas authorized at the site. Keep the profile outside source control. See the [live plant profile format](docs/LIVE_PLANT_PROVISIONING.md) for an example.
+
+Use `GET /api/v1/data-readiness` to check site evidence and required numeric settings. Live evaluations that require a missing setting report the configuration key. Plan approval and executor policy still need to be configured for the site.
+
 ## Verification
 
 Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.

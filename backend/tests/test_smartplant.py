@@ -204,6 +204,32 @@ def test_live_utility_freshness_uses_intake_clock(worker_sessions):
             db.commit()
 
 
+def test_live_configuration_exposes_missing_threshold_and_tariff(worker_sessions):
+    from app.core.time_utils import utcnow
+    from app.models import Plant
+    from app.services.config_service import (
+        MissingPlantConfiguration, current_tariff_rate, get_num_config, get_threshold_map,
+    )
+    from app.services.data_readiness import assess_plant_data_readiness
+
+    with worker_sessions() as db:
+        plant = Plant(
+            id="LIVE-TEST", name="Example live plant", short_name="Example", manufacturing_type="Assembly",
+            timezone="Etc/UTC", currency_code="EUR", currency_symbol="€", unit_system="metric",
+            overtime_hourly_rate=0, is_synthetic=False,
+        )
+        db.add(plant)
+        db.flush()
+        with pytest.raises(MissingPlantConfiguration, match="critical_air_pressure"):
+            get_num_config(get_threshold_map(db, plant.id), "critical_air_pressure", 5.0)
+        with pytest.raises(MissingPlantConfiguration, match="tariff_schedule"):
+            current_tariff_rate(db, 10, plant.id)
+        readiness = assess_plant_data_readiness(db, plant=plant, now_utc=utcnow())
+        assert readiness["overall_status"] == "blocked"
+        assert "alarm_persistence" in readiness["missing_configuration_keys"]
+        assert "priority_weights" in readiness["missing_configuration_keys"]
+
+
 def test_two_plants_can_raise_their_first_alarm(client):
     for plant, sensor in (("PL-01", "S-AC-01-press"), ("PL-02", "S-P2-AC-01-press")):
         response = client.post("/api/v1/events/utility", headers={

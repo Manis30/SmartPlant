@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.time_utils import ensure_utc
 from app.models import ApprovalRecord, EhsIncident, Employee, EvidenceRef, IncidentCase, ProductionLine, UtilityAsset, Vendor, WorkAction
 from app.services.agents.workforce_agent import evaluate_workforce_candidates
-from app.services.config_service import get_action_policy, get_num_config, get_threshold_map
+from app.services.config_service import MissingPlantConfiguration, ThresholdMap, get_action_policy, get_num_config, get_threshold_map
 
 
 RANKER_VERSION = "recovery-options-v1"
@@ -41,6 +41,8 @@ def _weights(tmap: dict[str, Any]) -> dict[str, float]:
         configured[name] = min(1.0, max(0.0, value)) if math.isfinite(value) else default
     total = sum(configured.values())
     if total <= 0:
+        if isinstance(tmap, ThresholdMap) and not tmap.is_synthetic:
+            raise MissingPlantConfiguration(tmap.plant_id, "recovery_rank_weights")
         return dict(DEFAULT_WEIGHTS)
     return {name: value / total for name, value in configured.items()}
 

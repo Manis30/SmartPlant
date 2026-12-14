@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -23,15 +25,61 @@ def get_action_policy(db: Session, plant_id: str, action_kind: str) -> PlantActi
     )
 
 
-def get_threshold_map(db: Session, plant_id: str = "PL-01") -> dict[str, RuleThreshold]:
+class MissingPlantConfiguration(RuntimeError):
+    def __init__(self, plant_id: str, key: str):
+        self.plant_id = plant_id
+        self.key = key
+        super().__init__(f"Plant '{plant_id}' requires valid configuration for '{key}'.")
+
+
+RECOVERY_WEIGHT_KEYS = ("production_impact", "recovery_time", "energy_impact", "workforce_feasibility",
+                        "cost", "confidence", "urgency")
+PRIORITY_WEIGHT_KEYS = ("safety", "production_impact", "order_urgency", "downtime", "cost", "confidence")
+CONFIG_KEYS = {
+    "correlation_window", "sla_ownership_ack", "sla_supervisor_approval", "sla_manager_approval",
+    "sla_execution", "max_plan_revisions", "max_verification_retries",
+    "alarm_persistence", "utilities_stable_period", "min_mv_samples",
+    "critical_air_pressure", "critical_temp_factor", "critical_vibration", "critical_flow_factor",
+    "critical_steam_high", "critical_steam_low", "critical_current_factor",
+    "max_overtime_per_week", "overtime_shift_length", "workforce_rest_hours", "min_operators_per_line",
+    "min_line_coverage_pct", "vendor_buffer_min_slots", "workforce_max_future_skew_s",
+    "recovery_rank_max_evidence_age_seconds", "recovery_rank_max_recovery_minutes",
+    *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
+}
+
+
+def valid_numeric_config(key: str, value: float | None) -> bool:
+    if value is None or not math.isfinite(value) or value < 0:
+        return False
+    if key.startswith("recovery_rank_weight_"):
+        return value <= 1
+    if key == "min_line_coverage_pct":
+        return value <= 100
+    if key in {"max_overtime_per_week", "max_plan_revisions", "max_verification_retries",
+               "vendor_buffer_min_slots", "workforce_max_future_skew_s"}:
+        return True
+    return value > 0
+
+
+class ThresholdMap(dict[str, RuleThreshold]):
+    def __init__(self, plant: Plant, rows):
+        super().__init__((row.key, row) for row in rows)
+        self.plant_id = plant.id
+        self.is_synthetic = plant.is_synthetic
+
+
+def get_threshold_map(db: Session, plant_id: str = "PL-01") -> ThresholdMap:
     rows = db.scalars(select(RuleThreshold).where(RuleThreshold.plant_id == plant_id)).all()
-    return {r.key: r for r in rows}
+    return ThresholdMap(get_plant(db, plant_id), rows)
 
 
 def get_num_config(tmap: dict[str, RuleThreshold], key: str, default: float) -> float:
     row = tmap.get(key)
-    if row is not None and row.value_num is not None:
+    live = isinstance(tmap, ThresholdMap) and not tmap.is_synthetic
+    if row is not None and row.value_num is not None and (not live or valid_numeric_config(key, row.value_num)):
         return float(row.value_num)
+    if live:
+        raise MissingPlantConfiguration(tmap.plant_id, key)
     return default
 
 
@@ -75,6 +123,8 @@ def current_tariff_rate(db: Session, hour_local: int, plant_id: str = "PL-01") -
         else:
             if t.from_hour <= hour_local < t.to_hour:
                 return t.name, float(t.rate_per_kwh)
+    if not get_plant(db, plant_id).is_synthetic:
+        raise MissingPlantConfiguration(plant_id, "tariff_schedule")
     return "Normal", 7.9
 
 
