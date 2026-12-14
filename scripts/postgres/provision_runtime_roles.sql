@@ -95,7 +95,8 @@ BEGIN
 END
 $$;
 
-GRANT CONNECT ON DATABASE smartplant TO smartplant_migrator, smartplant_api, smartplant_worker;
+SELECT format('GRANT CONNECT ON DATABASE %I TO smartplant_migrator, smartplant_api, smartplant_worker', current_database())
+\gexec
 SELECT format('GRANT smartplant_migrator TO %I', current_user)
 WHERE NOT (SELECT had_migrator_membership FROM _smartplant_role_setup_state)
 \gexec

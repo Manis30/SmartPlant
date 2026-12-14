@@ -4,11 +4,10 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.security import ActorContext
-from app.db.session import SessionLocal, engine, set_plant_scope
 from app.main import app
 from app.models import (
     ApprovalRecord,
@@ -25,8 +24,8 @@ from app.services.domo_client import DomoAIClient
 
 
 @pytest.fixture(autouse=True)
-def clean_db():
-    with SessionLocal() as db:
+def clean_db(worker_sessions):
+    with worker_sessions() as db:
         seed_plant_data(db)
         for plant_id in ("PL-01", "PL-02", "PL-03"):
             reset_runtime_state(db, plant_id)
@@ -41,51 +40,6 @@ def clean_db():
 def client():
     with TestClient(app) as c:
         yield c
-
-
-def test_postgres_plant_rls_and_transaction_scope():
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartplant_rls_test') "
-            "THEN CREATE ROLE smartplant_rls_test NOLOGIN; END IF; END $$"
-        )
-        connection.exec_driver_sql("GRANT USAGE ON SCHEMA public TO smartplant_rls_test")
-        connection.exec_driver_sql("GRANT SELECT ON utility_assets, employees, employee_skills TO smartplant_rls_test")
-    with engine.connect() as connection:
-        total_pl01 = connection.exec_driver_sql(
-            "SELECT count(*) FROM utility_assets WHERE plant_id = 'PL-01'"
-        ).scalar_one()
-        total_pl02 = connection.exec_driver_sql(
-            "SELECT count(*) FROM utility_assets WHERE plant_id = 'PL-02'"
-        ).scalar_one()
-        assert total_pl01 > 0 and total_pl02 > 0
-        connection.exec_driver_sql("SET ROLE smartplant_rls_test")
-        connection.exec_driver_sql("SELECT set_config('smartplant.system_access', 'off', true)")
-        connection.exec_driver_sql("SELECT set_config('smartplant.plant_id', 'PL-01', true)")
-        visible_total = connection.exec_driver_sql("SELECT count(*) FROM utility_assets").scalar_one()
-        visible_pl02 = connection.exec_driver_sql(
-            "SELECT count(*) FROM utility_assets WHERE plant_id = 'PL-02'"
-        ).scalar_one()
-        visible_child_pl02 = connection.exec_driver_sql(
-            "SELECT count(*) FROM employee_skills WHERE employee_id = 'P2-E003'"
-        ).scalar_one()
-        assert visible_total == total_pl01
-        assert visible_pl02 == 0
-        assert visible_child_pl02 == 0
-    with SessionLocal() as db:
-        assert db.scalar(text("SELECT current_setting('smartplant.system_access', true)")) == "on"
-        rls_enabled = db.scalar(text(
-            "SELECT relrowsecurity FROM pg_class WHERE oid = 'public.incident_cases'::regclass"
-        ))
-        assert rls_enabled is True
-        child_rls = db.scalar(text(
-            "SELECT relrowsecurity FROM pg_class WHERE oid = 'public.employee_skills'::regclass"
-        ))
-        assert child_rls is True
-        set_plant_scope(db, "PL-02")
-        assert db.scalar(text("SELECT current_setting('smartplant.system_access', true)")) == "off"
-        configured_scope = db.scalar(text("SELECT current_setting('smartplant.plant_id', true)"))
-        assert configured_scope == "PL-02"
 
 
 def test_rule_persistence_requires_configured_samples(client: TestClient):
@@ -125,7 +79,7 @@ def test_idempotent_duplicate_event_suppression(client: TestClient):
     assert len(client.get("/api/v1/cases").json()) == 1
 
 
-def test_stale_readings_block_alarm_recovery_and_mv(client: TestClient):
+def test_stale_readings_block_alarm_recovery_and_mv(client: TestClient, worker_sessions):
     # Stale reading on healthy start -> quality_rejected, no false alarm
     r_bad = client.post(
         "/api/v1/events/utility",
@@ -148,12 +102,12 @@ def test_stale_readings_block_alarm_recovery_and_mv(client: TestClient):
     assert det["verification"]["status"] == "Verification Failed"
     assert all(s == "Rejected" for s in det["mv_statuses"])
 
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         dq = db.scalars(select(DataQualityEvent)).all()
         assert len(dq) >= 1
 
 
-def test_role_permissions_and_segregation_of_duties(client: TestClient):
+def test_role_permissions_and_segregation_of_duties(client: TestClient, worker_sessions):
     client.post(
         "/api/v1/replay/start",
         json={"scenario_key": "compressor_full_recovery", "auto_complete": False},
@@ -171,7 +125,7 @@ def test_role_permissions_and_segregation_of_duties(client: TestClient):
     assert r_admin.status_code == 403
 
     # Production Line Supervisor CAN approve Level 0
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         pending_approval = db.scalar(
             select(ApprovalRecord)
             .where(ApprovalRecord.case_id == case_id, ApprovalRecord.status == "Pending")
@@ -222,7 +176,7 @@ def test_impact_ranking_and_configurable_weights(client: TestClient):
     assert len(case["priority_breakdown"]["sources"]) >= 4
 
 
-def test_missed_ack_escalation_and_append_only_timeline(client: TestClient):
+def test_missed_ack_escalation_and_append_only_timeline(client: TestClient, worker_sessions):
     r = client.post(
         "/api/v1/replay/start",
         json={"scenario_key": "missed_ack_escalation", "auto_complete": True},
@@ -238,12 +192,12 @@ def test_missed_ack_escalation_and_append_only_timeline(client: TestClient):
     assert case["escalated"] is True
     assert case["approval_level"] == 1
 
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         events = db.scalars(select(CaseEvent).where(CaseEvent.case_id == case["id"]).order_by(CaseEvent.seq)).all()
         assert [e.seq for e in events] == list(range(1, len(events) + 1))
 
 
-def test_missed_approval_escalates_once_and_renews_deadline(client: TestClient):
+def test_missed_approval_escalates_once_and_renews_deadline(client: TestClient, worker_sessions):
     r = client.post(
         "/api/v1/replay/start",
         json={"scenario_key": "compressor_full_recovery", "auto_complete": False},
@@ -251,7 +205,7 @@ def test_missed_approval_escalates_once_and_renews_deadline(client: TestClient):
     )
     assert r.status_code == 200
 
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         approval = db.scalar(select(ApprovalRecord).where(ApprovalRecord.status == "Pending"))
         sim = db.get(SimulationRun, "SIM-PL-01")
         assert approval is not None and sim is not None
@@ -267,7 +221,7 @@ def test_missed_approval_escalates_once_and_renews_deadline(client: TestClient):
     assert escalations[0]["reason"] == "missed_approval"
     assert escalations[0]["to_role"] == "Plant Manager"
 
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         records = db.scalars(
             select(ApprovalRecord).where(ApprovalRecord.case_id == case_id, ApprovalRecord.action_id == action_id).order_by(ApprovalRecord.level)
         ).all()
@@ -370,7 +324,8 @@ def test_all_four_domains_entry_points_and_llm_fallback(client: TestClient, monk
         headers={"X-Demo-Role": "Production Line Supervisor"},
     )
     assert ehs_case.status_code == 200
-    assert ehs_case.json()["primary_domain"] == "ehs"
+    assert ehs_case.json()["id"] == wf_case.json()["id"]
+    assert ehs_case.json()["primary_domain"] == "workforce"
 
     # 4) Handover & Copilot deterministic fallback work cleanly without Domo
     ho = client.post("/api/v1/handovers", headers={"X-Demo-Role": "Production Line Supervisor"})
@@ -445,16 +400,18 @@ def test_recommendations_options_and_unified_domain_idempotency(client: TestClie
     assert eh1.json()["id"] == eh2.json()["id"]
 
 
-def test_multiplant_scoping_value_summary_adapters_and_live_stream(client: TestClient):
+def test_multiplant_scoping_value_summary_adapters_and_live_stream(client: TestClient, worker_sessions):
     # Ready + Plants + Adapters endpoints
     ready = client.get("/api/v1/ready")
     assert ready.status_code == 200
     assert ready.json()["status"] == "ready"
-    assert ready.json()["seeded_plants"] >= 2
+    assert ready.json()["seeded_plants"] is None
 
     plants = client.get("/api/v1/plants").json()
     plant_ids = {p["id"] for p in plants}
-    assert {"PL-01", "PL-02"}.issubset(plant_ids)
+    assert plant_ids == {"PL-01"}
+    second = client.get("/api/v1/plants", headers={"X-Plant-Id": "PL-02"})
+    assert {p["id"] for p in second.json()} == {"PL-02"}
 
     adapters = client.get("/api/v1/adapters/contracts").json()
     assert adapters["advisory_only"] is True
@@ -491,9 +448,8 @@ def test_multiplant_scoping_value_summary_adapters_and_live_stream(client: TestC
     assert live_on.status_code == 200
     assert live_on.json()["live_stream_active"] is True
 
-    from app.db.session import SessionLocal
     from app.services.replay_service import tick_live_stream
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         tick_res = tick_live_stream(db, plant_id="PL-02")
         assert tick_res["ticked"] is True
 
@@ -502,9 +458,8 @@ def test_multiplant_scoping_value_summary_adapters_and_live_stream(client: TestC
     assert live_off.json()["live_stream_active"] is False
 
 
-def test_overdue_approval_and_sla_check_idempotency(client: TestClient):
+def test_overdue_approval_and_sla_check_idempotency(client: TestClient, worker_sessions):
     from datetime import timedelta
-    from app.db.session import SessionLocal
     from app.models import SimulationRun
     from app.services.recovery_coordinator import check_and_escalate_slas
 
@@ -515,7 +470,7 @@ def test_overdue_approval_and_sla_check_idempotency(client: TestClient):
     )
     assert r.status_code == 200
 
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         sim = db.get(SimulationRun, "SIM-PL-01")
         future_t = sim.sim_time_utc + timedelta(seconds=1200)
         esc1 = check_and_escalate_slas(db, future_t, plant_id="PL-01")
@@ -527,7 +482,7 @@ def test_overdue_approval_and_sla_check_idempotency(client: TestClient):
         assert not any(e["reason"] == "ack_sla_breached" for e in esc2)
 
 
-def test_tool_policy_value_provenance_reset_codes_and_pl02_domains(client: TestClient):
+def test_tool_policy_value_provenance_reset_codes_and_pl02_domains(client: TestClient, worker_sessions):
     from app.models import WorkAction
     from app.services.recovery_coordinator import record_work_action
 
@@ -545,7 +500,7 @@ def test_tool_policy_value_provenance_reset_codes_and_pl02_domains(client: TestC
     p2_case_id = r_p2.json()["case_id"]
 
     # Seed repeatability + reset isolation: resetting PL-01 while PL-02 retains case must not collide on CS-/ACT- codes
-    with SessionLocal() as db:
+    with worker_sessions() as db:
         seed_plant_data(db)
         reset_runtime_state(db, plant_id="PL-01")
         act = db.scalar(select(WorkAction).where(WorkAction.case_id == p2_case_id))

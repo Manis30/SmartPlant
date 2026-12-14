@@ -187,7 +187,7 @@ async def lifespan(_app: FastAPI):
         raise RuntimeError(
             "FastAPI cannot start with PROCESS_ROLE=worker; use PROCESS_ROLE=web or all, or run 'python -m app.worker'."
         )
-    if settings.app_env != "production":
+    if settings.app_env != "production" and settings.process_role == "all":
         with SessionLocal() as db:
             seed_plant_data(db)
 
