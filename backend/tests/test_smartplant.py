@@ -42,6 +42,35 @@ def client():
         yield c
 
 
+@pytest.mark.parametrize("values", [[5.8] * 3, [4.6] * 3])
+def test_utility_alarm_preserves_mes_line_observation(client, worker_sessions, values):
+    from app.core.time_utils import utcnow
+
+    observed = utcnow()
+    headers = {"X-Demo-Role": "Production Line Supervisor"}
+    result = client.post("/api/v1/events/production", headers=headers, json={
+        "source_id": "test-mes", "source_ts_utc": observed.isoformat(),
+        "line_id": "LN-A", "status": "degraded", "output_factor": 0.61,
+        "units_per_hour_actual": 27, "status_reason": "Material shortage",
+        "idempotency_key": "line-observation",
+    })
+    assert result.status_code == 200, result.text
+    with worker_sessions() as db:
+        original_kw = db.get(ProductionLine, "LN-A").current_kw
+    result = client.post("/api/v1/events/utility", headers=headers, json={
+        "sensor_id": "S-AC-01-press", "values": values, "idempotency_key": "utility-alarm",
+    })
+    assert result.json()["case_id"]
+    with worker_sessions() as db:
+        line = db.get(ProductionLine, "LN-A")
+        assert (line.status, line.output_factor, line.units_per_hour_actual, line.current_kw) == (
+            "degraded", 0.61, 27, original_kw,
+        )
+        assert (line.status_reason, line.state_source, line.state_observed_at_utc) == (
+            "Material shortage", "test-mes", observed,
+        )
+
+
 def test_rule_persistence_requires_configured_samples(client: TestClient):
     # Single 1s dip below 6.0 bar should NOT trigger alarm/case (persistence=3)
     r = client.post(
