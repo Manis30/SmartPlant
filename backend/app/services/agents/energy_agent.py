@@ -454,8 +454,10 @@ def _evaluate_energy_mv_core(
         })
         mv.quality_passed = True
         mv.boundary_supported = True
-        mv.status = "Verified"
-        mv.rejection_reason = "No savings observed under matched conditions." if savings_kwh <= 0 else None
+        # A matched window with zero or negative savings is measured evidence,
+        # not a verified benefit claim.
+        mv.status = "Verified" if savings_kwh > 0 else "Measured_NoSavings"
+        mv.rejection_reason = "No positive savings observed under matched conditions." if savings_kwh <= 0 else None
         mv.methodology = (
             "Same-condition SEC comparison: (baseline meter kWh / baseline produced units) x "
             "post-action produced units - post-action meter kWh; product, shift, rate band, meter boundary, "

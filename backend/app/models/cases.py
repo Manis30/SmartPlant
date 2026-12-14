@@ -301,7 +301,7 @@ class EnergyBaselineMv(Base):
     window_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     quality_passed: Mapped[bool] = mapped_column(Boolean, default=False)
     boundary_supported: Mapped[bool] = mapped_column(Boolean, default=True)
-    status: Mapped[str] = mapped_column(String(32), default="Pending", index=True)  # Pending, Verified, Rejected
+    status: Mapped[str] = mapped_column(String(32), default="Pending", index=True)  # Pending, Verified, Measured_NoSavings, Rejected
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     methodology: Mapped[str] = mapped_column(
         Text,
