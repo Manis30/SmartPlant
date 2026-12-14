@@ -88,7 +88,6 @@ def ingest_production_context_event(
         zone_id=None,
         employee_id=None,
         now_utc=occurred_at,
-        dedupe_s=86400,
         config_version=plant.config_version if plant else 1,
         payload=payload,
     )

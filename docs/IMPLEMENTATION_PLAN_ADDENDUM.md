@@ -34,3 +34,7 @@ Accepted MES updates persist their source and observation timestamp with the lin
 ## WP-03 global codes
 
 The migration initializes each sequence above the largest existing numeric suffix across all plants, with the original minimum for an empty table. It holds an exclusive lock on each affected table until commit and restores forced RLS before releasing those locks. The API and worker allocate codes with `nextval`; they need sequence usage privileges. Codes retain their existing prefixes and may contain gaps after a rollback.
+
+## WP-04 event intake
+
+Source keys are allocated per plant and domain. The migration gives the earliest accepted or stale-rejected historical row the claim and retains all other historical rows. Historical requests that cannot be matched to their retained payload digest return a conflict. Existing queued telemetry jobs retain their original pre-staged readings. New jobs persist readings during assessment after the key check.

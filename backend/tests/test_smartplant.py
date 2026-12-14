@@ -108,6 +108,102 @@ def test_idempotent_duplicate_event_suppression(client: TestClient):
     assert len(client.get("/api/v1/cases").json()) == 1
 
 
+def test_utility_replays_keep_original_result_and_do_not_write_telemetry(client, worker_sessions):
+    from sqlalchemy import func
+    from app.models import SimulationRun, SourceEvent, TelemetryReading
+
+    endpoint = "/api/v1/events/utility"
+    body = {"sensor_id": "S-AC-01-press", "values": [4.6] * 3, "idempotency_key": "permanent"}
+    first = client.post(endpoint, json=body)
+    assert first.status_code == 200, first.text
+    with worker_sessions() as db:
+        count = db.scalar(select(func.count(TelemetryReading.id)))
+        sim = db.get(SimulationRun, "SIM-PL-01")
+        sim.sim_time_utc += timedelta(days=2)
+        db.commit()
+    for suffix in ("", "?async_mode=true"):
+        replay = client.post(endpoint + suffix, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["original_result"] == first.json()
+        conflict = client.post(endpoint + suffix, json={**body, "values": [7.2] * 3})
+        assert conflict.status_code == 409
+    with worker_sessions() as db:
+        assert db.scalar(select(func.count(TelemetryReading.id))) == count
+        assert db.scalar(select(func.count(SourceEvent.id)).where(
+            SourceEvent.plant_id == "PL-01", SourceEvent.source_domain == "utilities",
+            SourceEvent.idempotency_key == "permanent",
+        )) == 1
+    energy = client.post("/api/v1/energy/trigger", json={
+        "idempotency_key": "permanent", "measure_type": "tou_shift", "line_id": "LN-C",
+    })
+    assert energy.status_code == 200
+
+
+def test_utility_async_reserves_key_before_recording_telemetry(client, worker_sessions):
+    from sqlalchemy import func
+    from app.models import EventIngestJob, TelemetryReading
+    from app.services.event_ingest_queue import _execute_domain_job
+
+    endpoint = "/api/v1/events/utility"
+    body = {"sensor_id": "S-AC-01-press", "values": [4.6] * 3, "idempotency_key": "queued-burst"}
+    with worker_sessions() as db:
+        count = db.scalar(select(func.count(TelemetryReading.id)))
+    queued = client.post(endpoint + "?async_mode=true", json=body)
+    assert queued.status_code == 202
+    assert client.post(endpoint, json=body).json()["job_id"] == queued.json()["job_id"]
+    assert client.post(endpoint, json={**body, "values": [7.2] * 3}).status_code == 409
+    with worker_sessions() as db:
+        assert db.scalar(select(func.count(TelemetryReading.id))) == count
+        result = _execute_domain_job(db, db.get(EventIngestJob, queued.json()["job_id"]))
+        assert result["status"] == "case_opened"
+        assert db.scalar(select(func.count(TelemetryReading.id))) == count + 3
+    assert client.post(endpoint, json=body).json()["original_result"] == result
+
+
+def test_utility_invalid_bursts_and_sender_timestamps_are_rejected(client):
+    from app.core.time_utils import utcnow
+
+    endpoint = "/api/v1/events/utility"
+    assert client.post(endpoint, json={"values": []}).status_code == 422
+    assert client.post(endpoint, json={"values": [4.6] * 301}).status_code == 422
+    assert client.post(endpoint, json={"age_offset_s": -1}).status_code == 422
+    too_future = (utcnow() + timedelta(minutes=2)).isoformat()
+    assert client.post(endpoint, json={"source_ts_utc": too_future}).status_code == 422
+    assert client.post("/api/v1/energy/trigger", json={
+        "measure_type": "tou_shift", "line_id": "LN-C", "source_ts_utc": too_future,
+    }).status_code == 422
+
+
+def test_live_utility_freshness_uses_intake_clock(worker_sessions):
+    from app.core.time_utils import utcnow
+    from app.models import Plant
+    from app.services.recovery_coordinator import process_utility_sensor_event
+
+    received = utcnow()
+    claimed = received - timedelta(minutes=5)
+    with worker_sessions() as db:
+        plant = db.get(Plant, "PL-01")
+        plant.is_synthetic = False
+        db.flush()
+        try:
+            result = process_utility_sensor_event(
+                db, sensor_id="S-AC-01-press", idempotency_key="stale-live-burst",
+                now_utc=claimed, actor=ActorContext("Production Line Supervisor", "Test", "PL-01"),
+                plant_id="PL-01",
+                source_metadata={
+                    "source_ts_utc": claimed.isoformat(), "is_synthetic": False,
+                    "server_received_at_utc": received.isoformat(),
+                },
+                telemetry={"values": [4.6] * 3, "quality_flag": "good", "age_offset_s": 0},
+            )
+            assert result["status"] == "quality_rejected"
+            assert result["quality_flag"] == "stale"
+        finally:
+            db.rollback()
+            plant.is_synthetic = True
+            db.commit()
+
+
 def test_two_plants_can_raise_their_first_alarm(client):
     for plant, sensor in (("PL-01", "S-AC-01-press"), ("PL-02", "S-P2-AC-01-press")):
         response = client.post("/api/v1/events/utility", headers={

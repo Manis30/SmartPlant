@@ -11,6 +11,12 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-04 · POST /api/v1/events/utility and related intake routes
+
+Utility intake now accepts 1–300 finite readings and an age offset from 0 to 86400 seconds. Live requests require `source_ts_utc` and `idempotency_key`. Previously these fields were optional and burst size was unrestricted. Timestamp validation can return HTTP 422 for utility, Energy triggers and EHS panel intake. A new request can be at most 30 seconds ahead of server receipt. The backfill window is 24 hours for utility and Energy and five minutes for panel alarms.
+
+The utility endpoint returns the existing job with HTTP 202 when the key is already queued and returns HTTP 200 with `status: suppressed_duplicate` and `original_result` when processing has completed. This applies across sync and async requests. Changed payloads can return HTTP 409. Clients should keep the original key and payload on retries, poll the returned job ID when queued, and generate a new key for each distinct event.
+
 ## WP-01 · GET /api/v1/ready
 
 Previously the probe returned a numeric `seeded_plants` count and HTTP 503 when the count was zero. Under the API login an unauthenticated probe has no plant scope. The probe now checks connectivity and schema access, and returns `null` for `seeded_plants`. This is a breaking change for clients that require a number. Use the HTTP status for readiness and the authenticated plants endpoint for the caller's visible plants.
