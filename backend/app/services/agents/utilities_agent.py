@@ -113,9 +113,11 @@ def check_reading_quality(
     return True, "good", None
 
 
-def is_value_breaching(sensor: TagMapping, value: float) -> bool:
+def is_value_breaching(sensor: TagMapping, value: float, tmap: dict[str, Any] | None = None) -> bool:
     if sensor.rule_code == "R7":
-        return value < 0.5
+        # Power-factor limits are plant configuration, not a universal alarm rule.
+        # Synthetic plants retain the development fallback through get_num_config.
+        return value < get_num_config(tmap or {}, "power_factor_limit", 0.92)
     if sensor.lo_limit is not None and value < sensor.lo_limit:
         return True
     if sensor.hi_limit is not None and value > sensor.hi_limit:
@@ -225,7 +227,7 @@ def evaluate_sensor_event(
         observed = ensure_utc(reading.ts_utc)
         if breached_at and (breached_at[-1] - observed).total_seconds() > sensor.stale_after_s:
             break
-        if not is_value_breaching(sensor, float(reading.value)):
+        if not is_value_breaching(sensor, float(reading.value), tmap):
             break
         if not breached_at or observed != breached_at[-1]:
             breached_at.append(observed)
