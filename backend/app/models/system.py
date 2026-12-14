@@ -103,6 +103,9 @@ class Notification(Base):
     channel: Mapped[str] = mapped_column(String(64), default="In-app (synthetic)")
     read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    acknowledged_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    acknowledged_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class PlantNotificationRoute(Base):

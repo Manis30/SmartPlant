@@ -1817,6 +1817,7 @@ def list_handovers(
             "readiness_notes": h.readiness_notes,
             "draft_summary": h.draft_summary,
             "summary_source": h.summary_source,
+            "acknowledged_at_utc": h.acknowledged_at_utc.isoformat() if h.acknowledged_at_utc else None,
             "created_at_local": to_plant_local_iso(h.created_at_utc, tz),
         }
         for h in rows
@@ -1843,5 +1844,29 @@ def create_handover(
         "unresolved_cases": ho.unresolved_cases,
         "pending_mv_records": ho.pending_mv_records,
         "open_ehs_items": ho.open_ehs_items,
+        "acknowledged_at_utc": None,
         "created_at_local": to_plant_local_iso(ho.created_at_utc, plant.timezone),
     }
+
+
+@router.post("/handovers/{handover_code}/acknowledge")
+def acknowledge_handover(
+    handover_code: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    handover = db.scalar(select(ShiftHandover).where(ShiftHandover.handover_code == handover_code, ShiftHandover.plant_id == plant_id).with_for_update())
+    if not handover:
+        raise HTTPException(status_code=404, detail="Shift handover not found for plant.")
+    if handover.acknowledged_at_utc is None:
+        handover.acknowledged_at_utc = utcnow()
+        handover.acknowledged_by_issuer = actor.issuer
+        handover.acknowledged_by_subject = actor.subject
+        log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
+                  kind="handover_acknowledged", message=f"Acknowledged shift handover {handover.handover_code}.",
+                  at_utc=handover.acknowledged_at_utc,
+                  details={"handover_code": handover.handover_code, "issuer": actor.issuer, "subject": actor.subject})
+        db.commit()
+    return {"handover_code": handover.handover_code, "acknowledged_at_utc": handover.acknowledged_at_utc.isoformat(),
+            "acknowledged_by_issuer": handover.acknowledged_by_issuer, "acknowledged_by_subject": handover.acknowledged_by_subject}
