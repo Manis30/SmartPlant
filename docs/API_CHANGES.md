@@ -71,3 +71,5 @@ Recovery-plan score components remain additive. Ranker v2 uses plant-configured 
 Added `POST /api/v1/handovers/{handover_code}/acknowledge`. It is idempotent and records the authenticated issuer and subject.
 
 Plant and adapter status responses add `operating_mode`. This is additive; `is_synthetic` remains available for compatibility.
+
+Added `POST /api/v1/manual-issues` for authenticated advisory issue reports. Reports are plant-scoped, identity-stamped, auditable, and never treated as executed work.

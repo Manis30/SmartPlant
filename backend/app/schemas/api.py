@@ -152,6 +152,14 @@ class ProductionContextEventRequest(SourceEnvelope):
         return self
 
 
+class ManualIssueReportRequest(BaseModel):
+    location: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(..., min_length=3, max_length=2000)
+    severity: Literal["Low", "Medium", "High", "Critical"] = "Medium"
+    line_id: str | None = Field(default=None, max_length=32)
+    asset_id: str | None = Field(default=None, max_length=32)
+
+
 class EhsReportRequest(SourceEnvelope):
     zone_id: str = "Z01"
     incident_type: str = Field(default="Slip / Coolant Spill Hazard", max_length=120)

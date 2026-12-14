@@ -36,6 +36,7 @@ from app.models import (
     EvidenceRef,
     EventIngestJob,
     IncidentCase,
+    ManualIssueReport,
     PlantCmmsRoute,
     ProductionOrder,
     ProductionLine,
@@ -61,6 +62,7 @@ from app.schemas.api import (
     UtilityInjectRequest,
     WorkforceAbsenceRequest,
     WorkforceChangeEventRequest,
+    ManualIssueReportRequest,
 )
 from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
 from app.services.event_ingest_queue import (
@@ -97,6 +99,30 @@ from app.services.serializers import serialize_case_detail
 from app.services.plant_clock import plant_now_utc
 
 router = APIRouter()
+
+
+@router.post("/manual-issues")
+def report_manual_issue(
+    body: ManualIssueReportRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    plant = get_plant(db, plant_id)
+    if not plant:
+        raise HTTPException(status_code=404, detail="Plant not found")
+    row = ManualIssueReport(
+        id=str(uuid.uuid4()), plant_id=plant_id, location=body.location,
+        description=body.description, severity=body.severity, line_id=body.line_id,
+        asset_id=body.asset_id, reported_by_issuer=actor.issuer,
+        reported_by_subject=actor.subject, is_synthetic=plant.is_synthetic,
+    )
+    db.add(row)
+    log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
+              kind="manual_issue_reported", message=f"Manual issue reported at {body.location}.",
+              at_utc=utcnow(), details={"report_id": row.id, "severity": body.severity})
+    db.commit()
+    return {"id": row.id, "status": row.status, "plant_id": plant_id, "reported_at_utc": row.reported_at_utc.isoformat(), "is_synthetic": row.is_synthetic}
 
 
 def _sim_now(db: Session, plant_id: str = "PL-01"):

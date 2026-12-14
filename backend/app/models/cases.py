@@ -424,3 +424,20 @@ class RecoveryVerificationWindow(Base):
     ended_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     max_gap_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     checks: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+
+
+class ManualIssueReport(Base):
+    __tablename__ = "manual_issue_reports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    location: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    line_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reported_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reported_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="reported")
+    reported_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

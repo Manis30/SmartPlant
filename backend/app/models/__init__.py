@@ -12,6 +12,7 @@ from app.models.cases import (
     IncidentCase,
     VerificationRecord,
     RecoveryVerificationWindow,
+    ManualIssueReport,
     WorkAction,
 )
 from app.models.plant import (
@@ -98,6 +99,7 @@ __all__ = [
     "SafetyHistorySeed",
     "TelemetryReading",
     "LineStateTransition",
+    "ManualIssueReport",
     "DataQualityEvent",
     "Alarm",
     "SourceEvent",
