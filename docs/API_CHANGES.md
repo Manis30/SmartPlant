@@ -11,6 +11,10 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-07 · GET /api/v1/cases and GET /api/v1/cases/{case_id}
+
+Responses add nullable `last_event_at_utc` and `repeat_of_case_id`. Previously case responses only exposed opening and closing times. The last event is the newest accepted, good-quality source observation linked to the case. The repeat link identifies a closed predecessor with evidence for the same triggering asset. This is additive. Consumers can display the new fields when present.
+
 ## WP-06 · POST /api/v1/integrations/imports/workforce-roster-csv
 
 Live CSV uploads previously accepted blank rest or overtime fields. Provide `active`, `weekly_off`, `ot_week_hours`, `ot_week_as_of_utc` and `rest_hours_as_of_utc` for each row, plus either `hours_since_last_shift` or `last_shift_end_utc`. Both observation timestamps must be timezone aware and within 24 hours of receipt. Plant policy can require a shorter window for eligibility. Blank or invalid evidence rejects the upload. Reimport existing rosters to provide observed times.

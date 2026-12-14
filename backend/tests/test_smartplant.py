@@ -239,6 +239,47 @@ def test_two_plants_can_raise_their_first_alarm(client):
         assert response.json()["case_id"]
 
 
+def test_recent_case_evidence_extends_correlation_and_closed_case_gets_repeat(client, worker_sessions):
+    endpoint = "/api/v1/events/utility"
+
+    def raise_alarm(key):
+        response = client.post(endpoint, json={
+            "sensor_id": "S-AC-01-press", "values": [4.6] * 3, "idempotency_key": key,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()["case_id"]
+
+    def advance():
+        with worker_sessions() as db:
+            sim = db.get(SimulationRun, "SIM-PL-01")
+            sim.sim_time_utc += timedelta(seconds=1200)
+            db.commit()
+
+    first_id = raise_alarm("correlation-1")
+    with worker_sessions() as db:
+        case = db.get(IncidentCase, first_id)
+        opened = case.opened_at_utc
+        case.status = "In Execution"
+        db.commit()
+    advance()
+    assert raise_alarm("correlation-2") == first_id
+    advance()
+    assert raise_alarm("correlation-3") == first_id
+
+    with worker_sessions() as db:
+        case = db.get(IncidentCase, first_id)
+        assert case.status == "In Execution"
+        assert case.last_event_at_utc - opened == timedelta(seconds=2400)
+        case.status = "Closed"
+        case.closed_at_utc = case.last_event_at_utc + timedelta(seconds=1)
+        db.commit()
+    advance()
+    repeat = raise_alarm("correlation-repeat")
+    assert repeat != first_id
+    assert client.get(f"/api/v1/cases/{repeat}").json()["repeat_of_case_id"] == first_id
+    assert client.get(f"/api/v1/cases/{first_id}").json()["status"] == "Closed"
+
+
 def test_case_code_allocation_accounts_for_other_plants(client):
     from app.db.session import SessionLocal, set_plant_scope
     from app.services.recovery_coordinator import _next_case_code

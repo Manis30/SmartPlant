@@ -259,6 +259,8 @@ Use `GET /api/v1/data-readiness` to check site evidence and required numeric set
 
 Live workforce decisions require a current observation of each worker’s rest and overtime, a configured skill definition, and a current certificate where the skill or asset requires it. Supply asset skill requirements through the plant master import and review the updated roster CSV contract in the API change log.
 
+Case correlation uses the most recent accepted evidence within the plant's correlation window. The separate `reopen_window` controls when a new case can reference a closed case for the same asset.
+
 ## Verification
 
 Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.

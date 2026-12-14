@@ -70,6 +70,8 @@ def serialize_case_summary(
         "next_investigation": c.next_investigation,
         "is_emergency": c.is_emergency,
         "opened_at_utc": c.opened_at_utc.isoformat(),
+        "last_event_at_utc": c.last_event_at_utc.isoformat() if c.last_event_at_utc else None,
+        "repeat_of_case_id": c.repeat_of_case_id,
         "opened_at_local": to_plant_local_iso(c.opened_at_utc, tz),
         "closed_at_local": to_plant_local_iso(c.closed_at_utc, tz),
         "config_version": c.config_version,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-07** correlates cases by recent accepted evidence. A repeat on the same asset can link to a closed predecessor.
+
 - **WP-06** evaluates live workforce rest, overtime and certificate expiry against current evidence and checks asset qualifications during approval and execution.
 
 - **WP-05** adds explicit live plant provisioning, rejects missing numeric settings during evaluation, and lists missing configuration in plant readiness.

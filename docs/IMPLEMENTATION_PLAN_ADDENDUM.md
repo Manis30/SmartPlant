@@ -38,3 +38,9 @@ The migration initializes each sequence above the largest existing numeric suffi
 ## WP-04 event intake
 
 Source keys are allocated per plant and domain. The migration gives the earliest accepted or stale-rejected historical row the claim and retains all other historical rows. Historical requests that cannot be matched to their retained payload digest return a conflict. Existing queued telemetry jobs retain their original pre-staged readings. New jobs persist readings during assessment after the key check.
+
+## WP-07 case history
+
+Open cases remain eligible for correlation while physically related, accepted evidence falls within the configured window. Activity timestamps move forward only and preserve synthetic or live provenance. The migration backfills activity from accepted source events. Cases without usable historical evidence use their opening time until a new event is linked.
+
+A new case can link to the latest closed case for the same triggering asset within `reopen_window`. The foreign key requires that both cases belong to the same plant.

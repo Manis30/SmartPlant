@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,9 +11,19 @@ from app.db.base import Base
 
 class IncidentCase(Base):
     __tablename__ = "incident_cases"
+    __table_args__ = (
+        UniqueConstraint("plant_id", "id", name="uq_incident_cases_plant_id_id"),
+        ForeignKeyConstraint(
+            ["plant_id", "repeat_of_case_id"], ["incident_cases.plant_id", "incident_cases.id"],
+            name="fk_incident_cases_repeat_same_plant",
+        ),
+        Index("ix_incident_cases_plant_last_event", "plant_id", "last_event_at_utc"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     case_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    last_event_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    repeat_of_case_id: Mapped[str | None] = mapped_column(String(36))
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     cause: Mapped[str] = mapped_column(Text, default="Under deterministic investigation")
