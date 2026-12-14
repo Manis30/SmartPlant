@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-08** binds EHS clearance to the specific report and requires an independent live clearer. The worker alerts once per panel connectivity outage.
+
 - **WP-07** correlates cases by recent accepted evidence. A repeat on the same asset can link to a closed predecessor.
 
 - **WP-06** evaluates live workforce rest, overtime and certificate expiry against current evidence and checks asset qualifications during approval and execution.

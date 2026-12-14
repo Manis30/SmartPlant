@@ -390,6 +390,81 @@ def test_impact_ranking_and_configurable_weights(client: TestClient):
     assert len(case["priority_breakdown"]["sources"]) >= 4
 
 
+def test_concurrent_approval_requests_record_one_decision(client, worker_sessions):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.models import AuditEvent
+
+    response = client.post("/api/v1/replay/start", json={
+        "scenario_key": "compressor_full_recovery", "auto_complete": False,
+    }, headers={"X-Demo-Role": "Production Line Supervisor"})
+    assert response.status_code == 200
+    case_id = client.get("/api/v1/cases").json()[0]["id"]
+    with worker_sessions() as db:
+        approval_id = db.scalar(select(ApprovalRecord.id).where(
+            ApprovalRecord.case_id == case_id, ApprovalRecord.status == "Pending",
+        ).order_by(ApprovalRecord.created_at_utc, ApprovalRecord.id).limit(1))
+    assert approval_id
+    barrier = Barrier(2, timeout=10)
+
+    def approve():
+        barrier.wait()
+        return client.post(f"/api/v1/cases/{case_id}/approve", json={
+            "decision": "approve", "approval_id": approval_id, "comment": "Concurrent review",
+        }, headers={"X-Demo-Role": "Production Line Supervisor"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [future.result() for future in (pool.submit(approve), pool.submit(approve))]
+    assert sorted(result.status_code for result in results) == [200, 400]
+    with worker_sessions() as db:
+        assert db.get(ApprovalRecord, approval_id).status == "Approved"
+        assert len(db.scalars(select(AuditEvent).where(
+            AuditEvent.case_id == case_id, AuditEvent.kind == "approval",
+        )).all()) == 1
+
+
+def test_correlated_ehs_reports_cannot_share_a_clearance_action(client, worker_sessions):
+    from app.models import EhsIncident, WorkAction
+    from app.services.recovery_coordinator import decide_approval, record_work_action
+
+    headers = {"X-Demo-Role": "Production Line Supervisor"}
+    for index in (1, 2):
+        response = client.post("/api/v1/ehs/incidents", headers=headers, json={
+            "zone_id": "Z01", "incident_type": f"Test hazard {index}", "severity": "High",
+            "description": "Synthetic EHS action binding check", "idempotency_key": f"ehs-bind-{index}",
+        })
+        assert response.status_code == 200, response.text
+    with worker_sessions() as db:
+        incidents = {row.incident_type: row for row in db.scalars(
+            select(EhsIncident).where(EhsIncident.plant_id == "PL-01")
+        )}
+        first, second = (incidents[f"Test hazard {index}"] for index in (1, 2))
+        assert first.case_id == second.case_id
+        case = db.get(IncidentCase, first.case_id)
+        action = db.scalar(select(WorkAction).where(
+            WorkAction.case_id == case.id,
+            WorkAction.recommendation_id == f"REC-{case.case_code}-EHS-{second.ehs_code}",
+        ))
+        approval = db.scalar(select(ApprovalRecord).where(ApprovalRecord.action_id == action.id))
+        now = second.reported_at_utc + timedelta(seconds=10)
+        decide_approval(
+            db, case_id=case.id, approval_id=approval.id, decision="approve", comment="Demo approval",
+            actor=ActorContext("Production Line Supervisor", "Fixture Approver"), now_utc=now, plant_id="PL-01",
+        )
+        for operation in ("start", "complete"):
+            record_work_action(
+                db, action_id=action.id, operation=operation, note="Synthetic work log",
+                actor=ActorContext("Production Line Supervisor", "Fixture Executor"), now_utc=now,
+                evidence_desc="Fixture CAPA-22", plant_id="PL-01",
+            )
+        first_id, second_id = first.id, second.id
+        body = {"capa_reference": "Fixture CAPA-22", "reinspection_reference": action.evidence_ids[-1]}
+    blocked = client.post(f"/api/v1/ehs/incidents/{first_id}/clear", headers=headers, json=body)
+    assert blocked.status_code == 409
+    success = client.post(f"/api/v1/ehs/incidents/{second_id}/clear", headers=headers, json=body)
+    assert success.status_code == 200, success.text
+
+
 def test_missed_ack_escalation_and_append_only_timeline(client: TestClient, worker_sessions):
     r = client.post(
         "/api/v1/replay/start",

@@ -29,6 +29,7 @@ from app.services.config_service import CONFIG_KEYS, PRIORITY_WEIGHT_KEYS, get_t
 
 LIVE_PRODUCTION_STATE_MAX_AGE_SECONDS = 300
 LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS = 26 * 60 * 60
+EHS_PANEL_HEARTBEAT_MAX_AGE_SECONDS = 300
 
 
 def _age_seconds(timestamp: datetime | None, now_utc: datetime) -> int | None:
@@ -264,7 +265,10 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
         )
     )
     panel_heartbeats = db.scalars(select(EhsPanelHeartbeat).where(EhsPanelHeartbeat.plant_id == plant.id)).all()
-    stale_panels = [panel.panel_id for panel in panel_heartbeats if (now - ensure_utc(panel.last_seen_at_utc)).total_seconds() > 300]
+    stale_panels = [
+        panel.panel_id for panel in panel_heartbeats
+        if (now - ensure_utc(panel.last_seen_at_utc)).total_seconds() > EHS_PANEL_HEARTBEAT_MAX_AGE_SECONDS
+    ]
     fault_panels = [panel.panel_id for panel in panel_heartbeats if panel.reported_state != "connected"]
     ehs_status = "unverified" if not panel_heartbeats or not stale_panels and not fault_panels else "degraded"
     ehs = _status(
@@ -280,7 +284,7 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
         stale_panel_ids=sorted(stale_panels),
         communication_fault_panel_ids=sorted(fault_panels),
         connected_panel_count=sum(1 for panel in panel_heartbeats if panel.reported_state == "connected" and panel.panel_id not in stale_panels),
-        max_heartbeat_age_seconds=300,
+        max_heartbeat_age_seconds=EHS_PANEL_HEARTBEAT_MAX_AGE_SECONDS,
         latest_incident_event_at_utc=ensure_utc(latest_ehs_event).isoformat() if latest_ehs_event else None,
         site_panel_inventory_complete=False,
         heartbeat_proves_hazard_clearance=False,

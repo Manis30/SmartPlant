@@ -9,8 +9,9 @@ from sqlalchemy import desc, or_, select, text
 from app.core.security import ActorContext
 from app.core.time_utils import utcnow
 from app.db.session import SessionLocal
-from app.models import ActionCommitment, DataQualityEvent, EventIngestJob, IncidentCase, Plant, ScheduledJob, TagMapping, TelemetryReading, WorkAction
+from app.models import ActionCommitment, DataQualityEvent, EhsPanelHeartbeat, EventIngestJob, IncidentCase, Plant, ScheduledJob, TagMapping, TelemetryReading, WorkAction
 from app.services.agent_observability import record_agent_run
+from app.services.data_readiness import EHS_PANEL_HEARTBEAT_MAX_AGE_SECONDS
 from app.services.recovery_coordinator import _emit_owner_notification_once, append_case_event, check_and_escalate_slas, run_recovery_verification
 
 logger = logging.getLogger("smartplant.followthrough")
@@ -208,6 +209,27 @@ def assess_source_health(db, *, plant_id: str, now_utc: datetime) -> int:
     return changed
 
 
+def alert_on_panel_connectivity(db, *, plant_id: str, now_utc: datetime) -> int:
+    cutoff = now_utc - timedelta(seconds=EHS_PANEL_HEARTBEAT_MAX_AGE_SECONDS)
+    panels = db.scalars(select(EhsPanelHeartbeat).join(Plant, Plant.id == EhsPanelHeartbeat.plant_id).where(
+        EhsPanelHeartbeat.plant_id == plant_id,
+        Plant.is_synthetic.is_(False),
+        EhsPanelHeartbeat.connectivity_alerted_at_utc.is_(None),
+        or_(EhsPanelHeartbeat.last_seen_at_utc < cutoff, EhsPanelHeartbeat.reported_state == "communication_fault"),
+    ).order_by(EhsPanelHeartbeat.last_seen_at_utc, EhsPanelHeartbeat.id)
+        .limit(100).with_for_update(of=EhsPanelHeartbeat, skip_locked=True)).all()
+    for panel in panels:
+        reason = "reported a communication fault" if panel.reported_state == "communication_fault" else "missed its heartbeat window"
+        _emit_owner_notification_once(
+            db, plant_id=plant_id, case_id=None, target_roles=["Production Line Supervisor", "Plant Manager"],
+            severity="critical", subject=f"EHS panel connectivity: {panel.panel_id} ({panel.last_seen_at_utc.isoformat()})",
+            body=f"Read-only EHS panel {panel.panel_id} {reason}. Confirm site status through approved safety procedures.",
+            now_utc=now_utc,
+        )
+        panel.connectivity_alerted_at_utc = now_utc
+    return len(panels)
+
+
 def run_followthrough_sweep(now_utc: datetime | None = None) -> int:
     """Run one cluster-safe SLA sweep for each plant using wall-clock time."""
     sweep_time = now_utc or utcnow()
@@ -223,7 +245,10 @@ def run_followthrough_sweep(now_utc: datetime | None = None) -> int:
             if not acquired:
                 db.rollback()
                 continue
-            trust_changes = assess_source_health(db, plant_id=plant_id, now_utc=sweep_time)
+            trust_changes = (
+                assess_source_health(db, plant_id=plant_id, now_utc=sweep_time)
+                + alert_on_panel_connectivity(db, plant_id=plant_id, now_utc=sweep_time)
+            )
             if trust_changes:
                 record_agent_run(
                     db,

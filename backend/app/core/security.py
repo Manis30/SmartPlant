@@ -671,6 +671,7 @@ def resolve_ingestion_actor(
         plant_id=account.plant_id,
         is_synthetic_role_switch=False,
         auth_mode="service_account",
+        issuer="urn:smartplant:service-account",
         subject=account.id,
         allowed_plant_ids=(account.plant_id,),
         service_scope=account.source_domain,
@@ -736,32 +737,31 @@ def assert_can_execute(
     action_kind: str | None = None,
 ) -> None:
     """Enforce plant capability plus the canonical persona's separation of duties."""
+    if not action_kind or db is None or not plant_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Plant and action policy are required.")
     actor_role = canonical_role(actor_role) or actor_role
     if actor_role not in VALID_ROLES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid role.")
     permission = _get_role_permission(db, plant_id, actor_role)
-    if db is not None and plant_id and permission is None:
+    if permission is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role '{actor_role}' has no execution permission configured for this plant.",
         )
-    if permission is not None and not permission.can_execute_actions:
+    if not permission.can_execute_actions:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role '{actor_role}' is not authorized to execute operational actions at this plant.",
         )
-    if action_kind is not None:
-        if db is None or not plant_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Plant action policy is required.")
-        from app.services.config_service import get_action_policy
+    from app.services.config_service import get_action_policy
 
-        policy = get_action_policy(db, plant_id, action_kind)
-        allowed_roles = {canonical_role(role) or role for role in (policy.executor_roles or [])} if policy else set()
-        if actor_role not in allowed_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"No current executor policy authorizes role '{actor_role}' for action '{action_kind}'.",
-            )
+    policy = get_action_policy(db, plant_id, action_kind)
+    allowed_roles = {canonical_role(role) or role for role in (policy.executor_roles or [])} if policy else set()
+    if actor_role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"No current executor policy authorizes role '{actor_role}' for action '{action_kind}'.",
+        )
 
 
 def assert_can_edit_config(

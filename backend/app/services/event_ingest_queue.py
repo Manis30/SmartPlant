@@ -153,6 +153,8 @@ def enqueue_event_job(
         request_payload=request_payload,
         actor_role=actor.role,
         actor_name=actor.actor_name,
+        actor_issuer=actor.issuer,
+        actor_subject=actor.subject,
         status="queued",
         attempts=0,
         max_attempts=max(1, resolved_max),
@@ -312,6 +314,8 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
         job.plant_id,
         is_synthetic_role_switch=job.is_synthetic,
         auth_mode="demo" if job.is_synthetic else "integration",
+        issuer=job.actor_issuer,
+        subject=job.actor_subject,
         allowed_plant_ids=(job.plant_id,),
     )
     p = job.request_payload or {}

@@ -1615,12 +1615,16 @@ def ingest_read_only_ehs_panel_heartbeat(
         current.idempotency_key = body.idempotency_key
         current.source_ts_utc = source_ts
         current.last_seen_at_utc = received_at
+        if body.reported_state == "connected":
+            current.connectivity_alerted_at_utc = None
     if state_changed:
         log_audit(
             db,
             plant_id=plant_id,
             actor_role=actor.role,
             actor_name=actor.actor_name,
+            actor_issuer=actor.issuer,
+            actor_subject=actor.subject,
             kind="ehs_panel_connectivity_change",
             message=f"Read-only panel {body.panel_id} connectivity state is {body.reported_state}.",
             details={"panel_id": body.panel_id, "zone_id": body.zone_id, "reported_state": body.reported_state, "source_id": body.source_id},
@@ -1642,6 +1646,22 @@ def ingest_read_only_ehs_panel_heartbeat(
         "safety_clearance_asserted": False,
         "hazard_clearance_performed": False,
     }
+
+
+def _assert_independent_clearer(actor: ActorContext, action: WorkAction, approval: ApprovalRecord) -> None:
+    identity = (actor.issuer, actor.subject)
+    if actor.auth_mode != "oidc" or not all(identity):
+        raise HTTPException(status_code=403, detail="Live clearance requires a verified human identity.")
+    prior_identities = {
+        (action.requested_by_issuer, action.requested_by_subject),
+        (action.started_by_issuer, action.started_by_subject),
+        (action.completed_by_issuer, action.completed_by_subject),
+        (approval.decided_by_issuer, approval.decided_by_subject),
+    }
+    if any(not all(pair) for pair in prior_identities):
+        raise HTTPException(status_code=409, detail="Reporter, executor and approver identities must be recorded.")
+    if identity in prior_identities:
+        raise HTTPException(status_code=403, detail="The clearer must be independent of the reporter, executor and approver.")
 
 
 @router.post("/ehs/incidents/{ehs_id}/clear")
@@ -1667,9 +1687,18 @@ def clear_ehs_incident(
         raise HTTPException(status_code=403, detail="EHS clearance requires a role authorized by the current clearance policy.")
     if not inc.case_id:
         raise HTTPException(status_code=409, detail="EHS incident has no approval-bound case.")
+    case = db.scalar(select(IncidentCase).where(
+        IncidentCase.id == inc.case_id, IncidentCase.plant_id == plant_id,
+    ).with_for_update())
+    if not case:
+        raise HTTPException(status_code=409, detail="EHS incident has no approval-bound case.")
+    db.refresh(inc, with_for_update=True)
+    if inc.hazard_cleared:
+        raise HTTPException(status_code=409, detail="This incident already has a recorded clearance.")
     action = db.scalar(select(WorkAction).where(
         WorkAction.case_id == inc.case_id,
         WorkAction.domain == "ehs",
+        WorkAction.recommendation_id == f"REC-{case.case_code}-EHS-{inc.ehs_code}",
         WorkAction.restricted_action_type == "ehs_hazard_clearance",
         WorkAction.requires_approval.is_(True),
         WorkAction.status == "Completed",
@@ -1689,6 +1718,8 @@ def clear_ehs_incident(
         )
     ):
         raise HTTPException(status_code=409, detail="A current action-bound human approval is required before EHS clearance.")
+    if not inc.is_synthetic:
+        _assert_independent_clearer(actor, action, approval)
     commitment = db.scalar(select(ActionCommitment).where(ActionCommitment.work_action_id == action.id))
     if (
         not commitment

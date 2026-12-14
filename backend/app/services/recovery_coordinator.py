@@ -697,7 +697,7 @@ def _emit_owner_notification_once(
     existing = db.scalar(existing_query)
     if existing:
         return False
-    case = db.get(IncidentCase, case_id)
+    case = db.get(IncidentCase, case_id) if case_id else None
     route = db.get(PlantNotificationRoute, plant_id)
     external_enabled = bool(route and route.enabled and get_settings().enable_external_notifications)
     notification = Notification(
@@ -6819,6 +6819,8 @@ def record_work_action(
         _assert_live_action_assignee_eligible(db, action=action, case=case, now_utc=now_utc)
         action.status = "In Progress"
         action.started_at_utc = action.started_at_utc or ensure_utc(now_utc)
+        action.started_by_issuer = actor.issuer
+        action.started_by_subject = actor.subject
         notes = list(action.notes or [])
         notes.append({"ts_utc": ensure_utc(now_utc).isoformat(), "role": actor.role, "text": note or "Work started under LOTO."})
         action.notes = notes
@@ -6849,6 +6851,8 @@ def record_work_action(
             raise ValueError(f"Cannot complete action in status '{action.status}'; start it first.")
         action.status = "Completed"
         action.completed_at_utc = ensure_utc(now_utc)
+        action.completed_by_issuer = actor.issuer
+        action.completed_by_subject = actor.subject
         commitment = db.scalar(
             select(ActionCommitment).where(ActionCommitment.work_action_id == action.id)
         )
