@@ -1,0 +1,22 @@
+# SmartPlant implementation plan addendum
+
+## High-priority deployment finding: PostgreSQL RLS runtime-role bypass
+
+**Finding:** PostgreSQL row-level security policies existed, but the checked-in Compose defaults used the `postgres` account for both API and worker connections. A superuser bypasses RLS, and a table owner bypasses it unless the table uses `FORCE ROW LEVEL SECURITY`. Migration `d4a81f6c2e90` now forces RLS on covered tenant tables, limits scoped access to the named SmartPlant database roles, and gates cross-plant system access on both the `smartplant_worker` database identity and its transaction-local flag. Production startup requires distinct API/worker process roles and matching database logins; production Alembic runs use an explicit migration-only mode that API and worker startup reject. The provisioning script separates migration ownership from runtime roles and stops for review when it finds `PUBLIC` privileges rather than revoking them silently. The actual deployed API and worker roles remain unverified because deployment secrets/manifests are not present in this checkout.
+
+**Priority:** High (separate deployment-hardening phase; do not treat application predicates as proof that RLS is active).
+
+### Deployment-hardening phase
+
+1. Inspect the actual deployment manifests, secrets, and PostgreSQL role attributes used by API, worker, and migration processes. Record `rolsuper`, `rolbypassrls`, table ownership, grants, and connection targets for each.
+2. Run tenant-isolation checks while connected as the actual API and worker runtime roles. Confirm neither runtime role is a superuser, table owner, or `BYPASSRLS` role.
+3. Review migration `d4a81f6c2e90` against every tenant-owned table and ownership path in the deployed schema; document deliberate exclusions and check that no other permissive policy grants cross-plant access.
+4. Run `scripts/postgres/provision_runtime_roles.sql` through the approved database-administration path, resolve any `PUBLIC` grants it reports, then verify migration ownership, grants, and `rolsuper`/`rolbypassrls` for all three roles.
+5. Isolate API and worker credentials and verify the worker's transaction-local system-access path cannot be reached by API requests or leak between transactions.
+6. Run tenant-isolation checks while connected as the actual production API and worker roles, then record evidence and repeat after rollout changes.
+
+The directory tables `plants`, `identity_plant_entitlements`, and `integration_service_accounts` receive special RLS predicates for plant-ID, verified OIDC issuer/subject, and presented service-token prefix/digest lookups. Verify those predicates and grants to named external roles against the deployed schema.
+
+## Synthetic and live evaluation configuration
+
+Synthetic plants retain seeded demo action policies, including executor defaults. Live plants receive no synthetic policy defaults. Evaluation and execution paths must fail closed when a required live-plant action policy, approver role, executor role, or current approval binding is missing or stale.

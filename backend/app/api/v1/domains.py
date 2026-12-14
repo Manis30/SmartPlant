@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -26,17 +26,20 @@ from app.core.security import (
 from app.core.time_utils import ensure_utc, to_plant_local_iso, utcnow
 from app.db.session import get_db
 from app.models import (
+    ActionCommitment,
     ApprovalRecord,
     CmmsWorkRequestDraft,
     EhsIncident,
     PermitToWorkStatus,
     EhsPanelHeartbeat,
     Employee,
+    EvidenceRef,
     EventIngestJob,
     IncidentCase,
     PlantCmmsRoute,
     ProductionOrder,
     ProductionLine,
+    PlantActionPolicy,
     Shift,
     ShiftHandover,
     ScheduledJob,
@@ -50,6 +53,7 @@ from app.models import (
 )
 from app.schemas.api import (
     EhsReportRequest,
+    EhsClearanceRequest,
     EnergyTriggerRequest,
     CmmsResubmissionRequest,
     EhsPanelEventRequest,
@@ -70,6 +74,7 @@ from app.services.agents.workforce_agent import (
     evaluate_workforce_candidates,
 )
 from app.services.config_service import get_plant
+from app.services.agents.ehs_agent import PERMIT_STATUS_MAX_AGE_SECONDS
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     append_case_event,
@@ -405,7 +410,7 @@ def prepare_cmms_work_request_draft(
     case = db.get(IncidentCase, action.case_id) if action else None
     if not action or not case or case.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
-    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id, action_kind=action.restricted_action_type or action.action_kind)
     if action.status != "Assigned":
         raise HTTPException(status_code=409, detail="Only approved and assigned actions can be prepared for CMMS.")
     approval = db.scalar(
@@ -484,7 +489,7 @@ def request_cmms_work_request_submission(
     case = db.get(IncidentCase, action.case_id) if action else None
     if not action or not case or case.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
-    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id, action_kind=action.restricted_action_type or action.action_kind)
     draft = db.scalar(select(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.work_action_id == action.id))
     if not draft:
         raise HTTPException(status_code=404, detail="Prepare the approved CMMS draft before requesting submission.")
@@ -585,7 +590,7 @@ def retry_known_failed_cmms_submission(
     case = db.get(IncidentCase, action.case_id) if action else None
     if not action or not case or case.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="Work action not found for selected plant.")
-    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id)
+    assert_can_execute(actor.role, action.domain, db=db, plant_id=plant_id, action_kind=action.restricted_action_type or action.action_kind)
     if case.is_synthetic or action.is_synthetic:
         raise HTTPException(status_code=409, detail="Synthetic development actions cannot be submitted to an external CMMS.")
     draft = db.scalar(select(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.work_action_id == action.id))
@@ -1656,20 +1661,105 @@ def ingest_read_only_ehs_panel_heartbeat(
 @router.post("/ehs/incidents/{ehs_id}/clear")
 def clear_ehs_incident(
     ehs_id: str,
-    capa_notes: str = "Hazard clearance and CAPA completion attested by an authorized person.",
+    body: EhsClearanceRequest,
     plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    assert_can_execute(actor.role, "ehs", db=db, plant_id=plant_id)
     inc = db.get(EhsIncident, ehs_id)
     if not inc or inc.plant_id != plant_id:
         raise HTTPException(status_code=404, detail="EHS incident not found for plant")
+    policy = db.scalar(select(PlantActionPolicy).where(
+        PlantActionPolicy.plant_id == plant_id,
+        PlantActionPolicy.action_kind == "ehs_hazard_clearance",
+        PlantActionPolicy.is_current.is_(True),
+    ))
+    if not policy or policy.tier != 4 or not policy.approver_roles or not policy.executor_roles:
+        raise HTTPException(status_code=409, detail="Current tier-4 EHS clearance policy with approver and executor roles is required.")
+    assert_can_execute(actor.role, "ehs", db=db, plant_id=plant_id, action_kind="ehs_hazard_clearance")
+    if actor.role not in set(policy.approver_roles):
+        raise HTTPException(status_code=403, detail="EHS clearance requires a role authorized by the current clearance policy.")
+    if not inc.case_id:
+        raise HTTPException(status_code=409, detail="EHS incident has no approval-bound case.")
+    action = db.scalar(select(WorkAction).where(
+        WorkAction.case_id == inc.case_id,
+        WorkAction.domain == "ehs",
+        WorkAction.restricted_action_type == "ehs_hazard_clearance",
+        WorkAction.requires_approval.is_(True),
+        WorkAction.status == "Completed",
+    ).order_by(desc(WorkAction.created_at_utc)))
+    approval = None
+    if action:
+        approval = db.scalar(select(ApprovalRecord).where(
+            ApprovalRecord.action_id == action.id,
+            ApprovalRecord.status == "Approved",
+            ApprovalRecord.restricted_action_type == "ehs_hazard_clearance",
+            ApprovalRecord.policy_version == policy.version,
+        ).order_by(desc(ApprovalRecord.decided_at_utc)))
+    if (
+        not action or not approval or not approval.plan_snapshot_hash
+        or approval.plan_snapshot_hash != _action_plan_snapshot_hash(
+            action, exclude_evidence_ids={body.reinspection_reference}
+        )
+    ):
+        raise HTTPException(status_code=409, detail="A current action-bound human approval is required before EHS clearance.")
+    commitment = db.scalar(select(ActionCommitment).where(ActionCommitment.work_action_id == action.id))
+    if (
+        not commitment
+        or commitment.status != "Completed"
+        or (commitment.completion_evidence or "").strip().casefold() != body.capa_reference.strip().casefold()
+    ):
+        raise HTTPException(status_code=409, detail="CAPA reference must match the completed action's recorded completion evidence.")
+    reinspection = db.scalar(select(EvidenceRef).where(
+        EvidenceRef.evidence_code == body.reinspection_reference,
+        EvidenceRef.case_id == inc.case_id,
+        EvidenceRef.evidence_type == "WORK_LOG",
+        EvidenceRef.quality_flag == "good",
+    ))
+    if (
+        not reinspection
+        or body.reinspection_reference not in (action.evidence_ids or [])
+        or (not inc.is_synthetic and reinspection.is_synthetic)
+        or body.capa_reference.strip().casefold() not in (reinspection.description or "").casefold()
+    ):
+        raise HTTPException(status_code=409, detail="Reinspection reference must identify good-quality, live work evidence attached to this completed action.")
+    permit_scope = [PermitToWorkStatus.case_id == inc.case_id, PermitToWorkStatus.zone_id == inc.zone_id]
+    if inc.line_id:
+        permit_scope.append(PermitToWorkStatus.line_id == inc.line_id)
+    permits = db.scalars(select(PermitToWorkStatus).where(
+        PermitToWorkStatus.plant_id == plant_id,
+        or_(*permit_scope),
+    )).all()
+    if permits and not body.permit_reference:
+        raise HTTPException(status_code=409, detail="A correlated site permit exists; provide its permit_id for clearance validation.")
+    if body.permit_reference:
+        matching_permit = next((row for row in permits if row.permit_id == body.permit_reference), None)
+        if not matching_permit:
+            raise HTTPException(status_code=409, detail="Permit reference is not correlated to this incident.")
+    for permit in permits:
+        permit_age = (ensure_utc(utcnow()) - ensure_utc(permit.source_updated_at_utc)).total_seconds()
+        if (
+            permit.status not in {"closed", "cancelled"}
+            or not -30 <= permit_age <= PERMIT_STATUS_MAX_AGE_SECONDS
+            or (not inc.is_synthetic and permit.is_synthetic)
+        ):
+            raise HTTPException(status_code=409, detail="A correlated permit is active, stale, future-dated, or synthetic for a live incident.")
     now = _sim_now(db, plant_id)
     inc.hazard_cleared = True
     inc.capa_status = "Closed"
-    inc.capa_notes = capa_notes
+    inc.capa_notes = body.notes or f"CAPA {body.capa_reference}; reinspection {body.reinspection_reference}."
+    inc.clearance_capa_reference = body.capa_reference
+    inc.reinspection_evidence_reference = body.reinspection_reference
+    inc.permit_reference = body.permit_reference
+    inc.cleared_by_issuer = actor.issuer
+    inc.cleared_by_subject = actor.subject
     inc.cleared_at_utc = ensure_utc(now)
+    inc.evidence_ids = list(dict.fromkeys([*(inc.evidence_ids or []), body.reinspection_reference]))
+    log_audit(db, plant_id=plant_id, case_id=inc.case_id, actor_role=actor.role, actor_name=actor.actor_name,
+              actor_issuer=actor.issuer, actor_subject=actor.subject, kind="ehs_clearance",
+              message=f"EHS incident {inc.ehs_code} cleared with CAPA and reinspection evidence references.",
+              details={"capa_reference": body.capa_reference, "reinspection_reference": body.reinspection_reference,
+                       "permit_reference": body.permit_reference})
     live_bus.emit_durable(
         db,
         event_type="ehs_cleared",
@@ -1678,7 +1768,9 @@ def clear_ehs_incident(
         case_id=inc.case_id,
     )
     db.commit()
-    return {"ehs_code": inc.ehs_code, "hazard_cleared": True, "capa_status": "Closed"}
+    return {"ehs_code": inc.ehs_code, "hazard_cleared": True, "capa_status": "Closed",
+            "capa_reference": inc.clearance_capa_reference,
+            "reinspection_reference": inc.reinspection_evidence_reference}
 
 
 @router.get("/handovers")

@@ -260,6 +260,8 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
             "status": a.status,
             "decided_by_role": a.decided_by_role,
             "decided_by_name": a.decided_by_name,
+            "decided_by_issuer": a.decided_by_issuer,
+            "decided_by_subject": a.decided_by_subject,
             "decision_comment": a.decision_comment,
             "due_local": to_plant_local_iso(a.due_utc, tz),
             "decided_at_local": to_plant_local_iso(a.decided_at_utc, tz),

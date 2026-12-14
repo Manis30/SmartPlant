@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.db.session import get_db, set_plant_scope
+from app.db.session import get_db, set_oidc_identity_scope, set_plant_scope, set_service_account_scope
 from app.models.plant import Plant
 from app.models.system import AppRolePermission, IdentityPlantEntitlement, IntegrationServiceAccount
 
@@ -77,6 +77,7 @@ class ActorContext:
     auth_mode: str = "demo"
     subject: str | None = None
     issuer: str | None = None
+    employee_id: str | None = None
     allowed_plant_ids: tuple[str, ...] = ()
     token_exp_utc: datetime | None = None
     service_scope: str | None = None
@@ -426,6 +427,7 @@ def resolve_oidc_actor_from_claims(
         )
     issuer = str(claims.get("iss") or settings.oidc_issuer).strip()
 
+    set_oidc_identity_scope(db, issuer, subject)
     db_rows = db.scalars(
         select(IdentityPlantEntitlement).where(
             IdentityPlantEntitlement.issuer == issuer,
@@ -434,6 +436,7 @@ def resolve_oidc_actor_from_claims(
         )
     ).all()
     db_plant_roles: dict[str, str | None] = {row.plant_id: row.role for row in db_rows}
+    db_employee_ids: dict[str, str | None] = {row.plant_id: row.employee_id for row in db_rows}
     db_display_name = next((r.display_name for r in db_rows if r.display_name), None)
 
     has_plants_claim, token_plants = _extract_string_list_claim(claims, settings.oidc_plants_claim)
@@ -443,6 +446,12 @@ def resolve_oidc_actor_from_claims(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Token contains invalid plant_id entitlement.",
             )
+
+    if not db_rows:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An active server-side plant entitlement is required.",
+        )
 
     if has_plants_claim and db_rows:
         allowed_plants = sorted(set(token_plants) & set(db_plant_roles.keys()))
@@ -473,6 +482,20 @@ def resolve_oidc_actor_from_claims(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Multiple plant entitlements exist for this identity; specify plant_id explicitly.",
         )
+
+    # The server-side entitlement above authorizes the target before any
+    # plant-owned employee row is read under PostgreSQL RLS.
+    set_plant_scope(db, target_plant_id)
+    employee_id = db_employee_ids.get(target_plant_id)
+    if employee_id:
+        from app.models.workforce_ehs import Employee
+
+        employee = db.get(Employee, employee_id)
+        if not employee or employee.plant_id != target_plant_id or not employee.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Identity employee mapping is inactive or does not belong to the entitled plant.",
+            )
 
     raw_roles = _extract_role_claims(claims, settings)
     token_valid_roles = _map_token_roles(raw_roles, settings)
@@ -523,6 +546,7 @@ def resolve_oidc_actor_from_claims(
         auth_mode="oidc",
         subject=subject,
         issuer=issuer,
+        employee_id=employee_id,
         allowed_plant_ids=tuple(allowed_plants),
         token_exp_utc=exp_dt,
     )
@@ -549,6 +573,7 @@ def resolve_actor(
                 detail=f"Unknown role '{role}'. Allowed roles: {sorted(VALID_ROLES)}",
             )
         resolved_plant = requested_pid or "PL-01"
+        set_plant_scope(db, resolved_plant)
         selected_plant = db.get(Plant, resolved_plant)
         if not selected_plant:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Plant '{resolved_plant}' was not found.")
@@ -557,7 +582,6 @@ def resolve_actor(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Demo authentication is restricted to synthetic development plants.",
             )
-        set_plant_scope(db, resolved_plant)
         return ActorContext(
             role=role,
             actor_name=(x_demo_actor or role).strip()[:120],
@@ -617,13 +641,14 @@ def resolve_ingestion_actor(
         prefix, secret = service_token.split(".", 1)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid service credential.") from exc
+    candidate_hash = hashlib.sha256(service_token.encode("utf-8")).hexdigest()
+    set_service_account_scope(db, prefix, candidate_hash)
     account = db.scalar(
         select(IntegrationServiceAccount).where(
             IntegrationServiceAccount.token_prefix == prefix,
             IntegrationServiceAccount.is_active.is_(True),
         )
     )
-    candidate_hash = hashlib.sha256(service_token.encode("utf-8")).hexdigest()
     if not account or not hmac.compare_digest(account.token_hash, candidate_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -633,13 +658,13 @@ def resolve_ingestion_actor(
     requested_plant = _resolve_requested_plant_selector(plant_id, x_plant_id)
     if requested_plant and requested_plant != account.plant_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credential is bound to another plant.")
+    set_plant_scope(db, account.plant_id)
     plant = db.get(Plant, account.plant_id)
     if not plant or plant.is_synthetic:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credentials are restricted to live plants.")
     role = _SERVICE_SCOPE_ROLE.get(account.source_domain)
     if not role:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credential has an unsupported scope.")
-    set_plant_scope(db, account.plant_id)
     return ActorContext(
         role=role,
         actor_name=f"service:{account.name}"[:120],
@@ -678,6 +703,11 @@ def assert_can_approve(
     actor_role = canonical_role(actor_role) or actor_role
     req_set = {canonical_role(role) or role for role in required_roles}
     permission = _get_role_permission(db, plant_id, actor_role)
+    if db is not None and plant_id and permission is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{actor_role}' has no approval permission configured for this plant.",
+        )
     if permission is not None and (
         not permission.can_approve or permission.approval_level < case_level
     ):
@@ -703,17 +733,35 @@ def assert_can_execute(
     *,
     db: Session | None = None,
     plant_id: str | None = None,
+    action_kind: str | None = None,
 ) -> None:
     """Enforce plant capability plus the canonical persona's separation of duties."""
     actor_role = canonical_role(actor_role) or actor_role
     if actor_role not in VALID_ROLES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid role.")
     permission = _get_role_permission(db, plant_id, actor_role)
+    if db is not None and plant_id and permission is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{actor_role}' has no execution permission configured for this plant.",
+        )
     if permission is not None and not permission.can_execute_actions:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role '{actor_role}' is not authorized to execute operational actions at this plant.",
         )
+    if action_kind is not None:
+        if db is None or not plant_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Plant action policy is required.")
+        from app.services.config_service import get_action_policy
+
+        policy = get_action_policy(db, plant_id, action_kind)
+        allowed_roles = {canonical_role(role) or role for role in (policy.executor_roles or [])} if policy else set()
+        if actor_role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"No current executor policy authorizes role '{actor_role}' for action '{action_kind}'.",
+            )
 
 
 def assert_can_edit_config(

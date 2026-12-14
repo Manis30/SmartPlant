@@ -83,6 +83,7 @@ DEFAULT_ACTION_POLICIES = [
     ("record_evidence", 0, [], 0),
     ("create_pending_mv_record", 0, [], 0),
     ("schedule_recheck", 0, [], 0),
+    ("prod_restart_check", 0, [], 0),
     ("tag_data_quality", 0, [], 0),
     ("reassign_followup", 1, [], 300),
     ("equipment_isolation", 3, ["Plant Manager", "Production Line Supervisor"], 0),
@@ -94,23 +95,63 @@ DEFAULT_ACTION_POLICIES = [
     ("repair_execution", 3, ["Plant Manager", "Production Line Supervisor"], 0),
     ("ehs_clearance", 4, ["Production Line Supervisor"], 0),
     ("ehs_hazard_clearance", 4, ["Production Line Supervisor"], 0),
+    # Operational work-action kinds use the same policy gate as their synthetic demo workflows.
+    ("ut_restore", 3, ["Plant Manager", "Production Line Supervisor"], 0),
+    ("wf_assign", 2, ["Production Line Supervisor", "Workforce Coordinator"], 0),
+    ("wf_replace", 2, ["Production Line Supervisor", "Workforce Coordinator"], 0),
+    ("ehs_capa", 4, ["Production Line Supervisor"], 0),
+    ("en_standby_cut", 2, ["Production Line Supervisor"], 0),
+    ("en_air_leak_repair", 2, ["Production Line Supervisor"], 0),
+    ("en_tou_shift", 2, ["Production Line Supervisor"], 0),
+    ("en_pf_correction", 2, ["Production Line Supervisor"], 0),
     ("plc_write", 4, [], 0),
     ("scada_control", 4, [], 0),
     ("interlock_override", 4, [], 0),
 ]
 
+_SYNTHETIC_EXECUTOR_ROLES = {
+    "equipment_isolation": ["Production Line Supervisor"],
+    "overtime": ["Workforce Coordinator"],
+    "reassignment": ["Workforce Coordinator"],
+    "schedule_change": ["Production Line Supervisor"],
+    "vendor_dispatch": ["Workforce Coordinator"],
+    "repair_downtime": ["Production Line Supervisor"],
+    "repair_execution": ["Production Line Supervisor"],
+    "ehs_clearance": ["Production Line Supervisor"],
+    "ehs_hazard_clearance": ["Production Line Supervisor"],
+    "ut_restore": ["Production Line Supervisor"],
+    "wf_assign": ["Workforce Coordinator"],
+    "wf_replace": ["Workforce Coordinator"],
+    "ehs_capa": ["Production Line Supervisor"],
+    "en_standby_cut": ["Production Line Supervisor"],
+    "en_air_leak_repair": ["Production Line Supervisor"],
+    "en_tou_shift": ["Production Line Supervisor"],
+    "en_pf_correction": ["Production Line Supervisor"],
+    "reassign_followup": ["Workforce Coordinator"],
+    "prod_restart_check": ["Production Line Supervisor"],
+}
+
 
 def _seed_action_policies(db: Session, plant_id: str) -> None:
-    existing = set(db.scalars(select(PlantActionPolicy.action_kind).where(
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        return
+    current_policies = db.scalars(select(PlantActionPolicy).where(
         PlantActionPolicy.plant_id == plant_id,
         PlantActionPolicy.is_current.is_(True),
-    )).all())
+    )).all()
+    existing = {policy.action_kind for policy in current_policies}
+    for policy in current_policies:
+        demo_roles = _SYNTHETIC_EXECUTOR_ROLES.get(policy.action_kind)
+        if demo_roles and not policy.executor_roles:
+            policy.executor_roles = list(demo_roles)
     for action_kind, tier, approver_roles, undo_window in DEFAULT_ACTION_POLICIES:
         if action_kind in existing:
             continue
         db.add(PlantActionPolicy(
             id=str(uuid.uuid4()), plant_id=plant_id, action_kind=action_kind,
             tier=tier, approver_roles=approver_roles, undo_window_seconds=undo_window,
+            executor_roles=_SYNTHETIC_EXECUTOR_ROLES.get(action_kind, []),
             version=1, is_current=True, changed_by_role="System", changed_by_name="Synthetic plant seed",
             change_reason="Initial synthetic development policy using canonical personas.",
         ))

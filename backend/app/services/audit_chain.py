@@ -17,13 +17,15 @@ def canonical_audit_payload(
     case_id: str | None,
     actor_role: str,
     actor_name: str,
+    actor_issuer: str | None = None,
+    actor_subject: str | None = None,
     kind: str,
     message: str,
     details: dict[str, Any] | None,
     created_at_utc: datetime,
     previous_hash: str,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "event_id": event_id,
         "plant_id": plant_id,
         "case_id": case_id,
@@ -35,6 +37,11 @@ def canonical_audit_payload(
         "created_at_utc": ensure_utc(created_at_utc).isoformat(),
         "previous_hash": previous_hash,
     }
+    # Keep hashes for historic entries stable; include stable identity for new entries.
+    if actor_issuer is not None or actor_subject is not None:
+        payload["actor_issuer"] = actor_issuer
+        payload["actor_subject"] = actor_subject
+    return payload
 
 
 def compute_audit_hash(**fields: Any) -> str:
@@ -50,6 +57,8 @@ def calculate_event_hash(event: Any) -> str:
         case_id=event.case_id,
         actor_role=event.actor_role,
         actor_name=event.actor_name,
+        actor_issuer=getattr(event, "actor_issuer", None),
+        actor_subject=getattr(event, "actor_subject", None),
         kind=event.kind,
         message=event.message,
         details=event.details,

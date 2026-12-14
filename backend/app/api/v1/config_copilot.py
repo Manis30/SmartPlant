@@ -6,7 +6,7 @@ from datetime import timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import ActorContext, VALID_ROLES, assert_can_edit_config, resolve_actor, resolve_plant_id
@@ -39,6 +39,16 @@ from app.services.domo_client import domo_client
 from app.services.recovery_coordinator import log_audit
 
 router = APIRouter()
+
+ACTION_POLICY_KINDS = {
+    "notify_owner", "open_or_correlate_case", "record_evidence", "create_pending_mv_record",
+    "schedule_recheck", "prod_restart_check", "tag_data_quality", "reassign_followup", "equipment_isolation",
+    "overtime", "reassignment", "schedule_change", "vendor_dispatch", "repair_downtime",
+    "repair_execution", "ehs_clearance", "ehs_hazard_clearance", "ut_restore", "wf_assign",
+    "wf_replace", "ehs_capa", "en_standby_cut", "en_air_leak_repair", "en_tou_shift",
+    "en_pf_correction", "plc_write", "scada_control", "interlock_override",
+}
+NEVER_EXECUTABLE_ACTION_KINDS = {"plc_write", "scada_control", "interlock_override"}
 
 
 @router.get("/config/action-policies/autonomy-review")
@@ -229,6 +239,7 @@ def get_plant_config(
                 "action_kind": policy.action_kind,
                 "tier": policy.tier,
                 "approver_roles": policy.approver_roles,
+                "executor_roles": policy.executor_roles,
                 "undo_window_seconds": policy.undo_window_seconds,
                 "version": policy.version,
                 "changed_by_role": policy.changed_by_role,
@@ -390,6 +401,11 @@ def update_action_policy(
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
+    if action_kind not in ACTION_POLICY_KINDS:
+        raise HTTPException(status_code=400, detail=f"Unknown action policy kind '{action_kind}'")
+    plant = db.scalar(select(Plant).where(Plant.id == plant_id).with_for_update())
+    if not plant:
+        raise HTTPException(status_code=404, detail="Plant not found")
     hard_locked = {"plc_write", "scada_control", "interlock_override", "ehs_clearance", "ehs_hazard_clearance"}
     current = db.scalar(
         select(PlantActionPolicy).where(
@@ -398,24 +414,46 @@ def update_action_policy(
             PlantActionPolicy.is_current.is_(True),
         )
     )
-    if not current:
-        raise HTTPException(status_code=404, detail=f"Action policy '{action_kind}' not found for this plant")
-    if any(role not in VALID_ROLES for role in body.approver_roles):
-        raise HTTPException(status_code=400, detail="Policy contains an unknown approver role")
+    creating = current is None
+    if creating and body.executor_roles is None:
+        raise HTTPException(status_code=422, detail="Provisioning a missing policy requires explicit executor_roles (use an empty list only for permanently blocked controls).")
+    executor_roles = (
+        body.executor_roles if body.executor_roles is not None
+        else list(current.executor_roles or []) if current else []
+    )
+    if any(role not in VALID_ROLES for role in body.approver_roles + executor_roles):
+        raise HTTPException(status_code=400, detail="Policy contains an unknown approver or executor role")
     if action_kind in hard_locked and body.tier != 4:
         raise HTTPException(status_code=400, detail=f"Action '{action_kind}' is permanently human-only at tier 4")
-    approval_required = {"equipment_isolation", "overtime", "reassignment", "schedule_change", "vendor_dispatch", "repair_downtime", "repair_execution"}
+    if creating and action_kind in NEVER_EXECUTABLE_ACTION_KINDS and executor_roles:
+        raise HTTPException(status_code=400, detail=f"Action '{action_kind}' must remain non-executable.")
+    if creating and action_kind not in NEVER_EXECUTABLE_ACTION_KINDS and not executor_roles:
+        raise HTTPException(status_code=400, detail="A new operational policy requires at least one explicit executor role.")
+    approval_required = {
+        "equipment_isolation", "overtime", "reassignment", "schedule_change", "vendor_dispatch",
+        "repair_downtime", "repair_execution", "ehs_clearance", "ehs_hazard_clearance",
+    }
     if action_kind in approval_required and body.tier < 2:
         raise HTTPException(status_code=400, detail=f"Action '{action_kind}' requires at least tier 2 human approval")
-    current.is_current = False
+    if body.tier >= 2 and action_kind not in NEVER_EXECUTABLE_ACTION_KINDS and not body.approver_roles:
+        raise HTTPException(status_code=400, detail="Tier-2+ policies require at least one explicit approver role.")
+    if action_kind in NEVER_EXECUTABLE_ACTION_KINDS and executor_roles:
+        raise HTTPException(status_code=400, detail=f"Action '{action_kind}' must remain non-executable.")
+    if current:
+        current.is_current = False
+    latest_version = db.scalar(select(func.max(PlantActionPolicy.version)).where(
+        PlantActionPolicy.plant_id == plant_id,
+        PlantActionPolicy.action_kind == action_kind,
+    )) or 0
     next_policy = PlantActionPolicy(
         id=str(uuid.uuid4()),
         plant_id=plant_id,
         action_kind=action_kind,
         tier=body.tier,
         approver_roles=body.approver_roles,
+        executor_roles=executor_roles,
         undo_window_seconds=body.undo_window_seconds,
-        version=current.version + 1,
+        version=int(latest_version) + 1,
         is_current=True,
         changed_by_role=actor.role,
         changed_by_name=actor.actor_name,
@@ -423,22 +461,23 @@ def update_action_policy(
         created_at_utc=utcnow(),
     )
     db.add(next_policy)
-    plant = db.get(Plant, plant_id)
-    if plant:
-        plant.config_version += 1
+    plant.config_version += 1
     log_audit(
         db,
         plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
+        actor_issuer=actor.issuer,
+        actor_subject=actor.subject,
         kind="action_policy",
-        message=f"Updated action policy '{action_kind}' to tier {body.tier}, version {next_policy.version}: {body.change_reason}",
+        message=f"{'Provisioned' if creating else 'Updated'} action policy '{action_kind}' to tier {body.tier}, version {next_policy.version}: {body.change_reason}",
     )
     db.commit()
     return {
         "action_kind": next_policy.action_kind,
         "tier": next_policy.tier,
         "approver_roles": next_policy.approver_roles,
+        "executor_roles": next_policy.executor_roles,
         "undo_window_seconds": next_policy.undo_window_seconds,
         "version": next_policy.version,
     }

@@ -9,7 +9,7 @@ from sqlalchemy import case as sa_case, desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc, to_plant_local_iso, utcnow
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, set_plant_scope
 from app.models import AgentExecutionRun, AuditEvent, CaseEvent, IncidentCase, Plant, SourceEvent
 
 ALLOWED_RUN_STATUSES = {"succeeded", "partial", "failed"}
@@ -158,6 +158,7 @@ def record_failed_agent_run_isolated(
     """Persist a failed agent execution trace in an independent transaction so rolled-back errors stay durable."""
     try:
         with SessionLocal() as err_db:
+            set_plant_scope(err_db, plant_id)
             if not err_db.get(Plant, plant_id):
                 return
             valid_case = case_id if (case_id and err_db.get(IncidentCase, case_id)) else None

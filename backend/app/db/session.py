@@ -39,6 +39,46 @@ def set_plant_scope(db: Session, plant_id: str) -> None:
         )
 
 
+def set_oidc_identity_scope(db: Session, issuer: str, subject: str) -> None:
+    """Expose only the verified OIDC principal's entitlement rows to this transaction."""
+    identity = (issuer.strip(), subject.strip())
+    if not all(identity):
+        raise ValueError("A non-empty verified OIDC issuer and subject are required for database scope.")
+    existing = db.info.get("oidc_identity_scope")
+    if existing is not None and existing != identity:
+        raise RuntimeError("A database session cannot be rebound to another OIDC identity.")
+    db.info["oidc_identity_scope"] = identity
+    db.info["system_database_session"] = False
+    if db.in_transaction():
+        db.connection().exec_driver_sql("SELECT set_config('smartplant.system_access', 'off', true)")
+        db.connection().exec_driver_sql(
+            "SELECT set_config('smartplant.oidc_issuer', %s, true)", (identity[0],)
+        )
+        db.connection().exec_driver_sql(
+            "SELECT set_config('smartplant.oidc_subject', %s, true)", (identity[1],)
+        )
+
+
+def set_service_account_scope(db: Session, token_prefix: str, token_hash: str) -> None:
+    """Expose one presented service credential row for pre-tenant authentication."""
+    credential = (token_prefix.strip(), token_hash.strip())
+    if not all(credential):
+        raise ValueError("A service token prefix and digest are required for database scope.")
+    existing = db.info.get("service_account_scope")
+    if existing is not None and existing != credential:
+        raise RuntimeError("A database session cannot be rebound to another service credential.")
+    db.info["service_account_scope"] = credential
+    db.info["system_database_session"] = False
+    if db.in_transaction():
+        db.connection().exec_driver_sql("SELECT set_config('smartplant.system_access', 'off', true)")
+        db.connection().exec_driver_sql(
+            "SELECT set_config('smartplant.service_prefix', %s, true)", (credential[0],)
+        )
+        db.connection().exec_driver_sql(
+            "SELECT set_config('smartplant.service_hash', %s, true)", (credential[1],)
+        )
+
+
 @event.listens_for(Session, "after_begin")
 def _set_database_plant_scope(db: Session, _transaction, connection) -> None:
     system_access = "on" if db.info.get("system_database_session", False) else "off"
@@ -52,6 +92,14 @@ def _set_database_plant_scope(db: Session, _transaction, connection) -> None:
             "SELECT set_config('smartplant.plant_id', %s, true)",
             (plant_id,),
         )
+    identity = db.info.get("oidc_identity_scope")
+    if identity:
+        connection.exec_driver_sql("SELECT set_config('smartplant.oidc_issuer', %s, true)", (identity[0],))
+        connection.exec_driver_sql("SELECT set_config('smartplant.oidc_subject', %s, true)", (identity[1],))
+    credential = db.info.get("service_account_scope")
+    if credential:
+        connection.exec_driver_sql("SELECT set_config('smartplant.service_prefix', %s, true)", (credential[0],))
+        connection.exec_driver_sql("SELECT set_config('smartplant.service_hash', %s, true)", (credential[1],))
 
 
 @event.listens_for(Session, "do_orm_execute")

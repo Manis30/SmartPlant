@@ -252,6 +252,7 @@ def _fetch_live_batch_sync(
     limit: int = 100,
 ) -> tuple[list[tuple[int, str]], dict[str, Any] | None]:
     with SessionLocal() as stream_db:
+        set_plant_scope(stream_db, plant_id)
         plant = stream_db.get(Plant, plant_id)
         bounds = get_outbox_cursor_bounds(stream_db, plant_id=plant_id)
         if is_cursor_expired(bounds, requested_cursor=after_id):
@@ -347,6 +348,7 @@ async def live_stream(
 
     def _init_stream_sync() -> tuple[bool, int, dict[str, Any] | None, dict[str, Any]]:
         with SessionLocal() as init_db:
+            set_plant_scope(init_db, plant_id)
             plant = init_db.get(Plant, plant_id)
             if not plant:
                 return False, 0, None, {}

@@ -71,7 +71,7 @@ d:\smartplant\
 - **Live Telemetry Ticker (Demo Single-Worker Boundary)**: The background asyncio ticker (`_live_stream_loop` in `backend/app/main.py`) runs in FastAPI only when `PROCESS_ROLE=all` (default) or `PROCESS_ROLE=web` with `ENABLE_LIVE_TICKER=true` on a single web instance. It never runs in `app.worker` (`PROCESS_ROLE=worker`), and uses a PostgreSQL transaction-level advisory lock (`pg_try_advisory_xact_lock`) to avoid duplicate concurrent ticks.
 - **Process Separation & Role Matrix**:
   - `PROCESS_ROLE=all` (default local/demo mode): FastAPI runs with both the in-process `EventIngestJob` worker and live ticker enabled unless overridden.
-  - `PROCESS_ROLE=web`: FastAPI disables the in-process worker and live ticker by default unless explicitly enabled via `ENABLE_IN_PROCESS_INGEST_WORKER=true` or `ENABLE_LIVE_TICKER=true`.
+  - `PROCESS_ROLE=web`: FastAPI disables the in-process worker and live ticker by default unless explicitly enabled via `ENABLE_IN_PROCESS_INGEST_WORKER=true` or `ENABLE_LIVE_TICKER=true`; production rejects these overrides so cross-plant jobs remain on the worker database role and the synthetic ticker stays disabled.
   - `PROCESS_ROLE=worker`: Runs only the dedicated `python -m app.worker` queue consumer (`SELECT ... FOR UPDATE SKIP LOCKED`) and never starts FastAPI or the live ticker. `ENABLE_IN_PROCESS_INGEST_WORKER` applies only to FastAPI, so setting `ENABLE_IN_PROCESS_INGEST_WORKER=false` alongside `PROCESS_ROLE=worker` is valid. Setting `PROCESS_ROLE=worker` with `ENABLE_LIVE_TICKER=true` is rejected as contradictory.
 - **Advisory-Only Control Boundary**: Never writes to PLC, SCADA, safety interlocks, or certified emergency systems.
 - **Value Summary Provenance**: `GET /api/v1/operations/value-summary` separates M&V-verified savings from pending estimates and includes calculation formulas, tariff basis, and evidence counts (`provenance.roi_claimed = false`).
@@ -274,4 +274,49 @@ GitHub Actions runs both checks on pushes and pull requests to `main`, with a di
 
 This repository provides a synthetic-default development environment and generic live-data integration paths; it is not a site-certified production deployment. Real deployments still need customer-specific OT/IT connector mapping (such as historian, MES, CMMS, HRMS/VMS, and EHS), identity bootstrap and credentials, plant data validation, monitoring and retention policies, and site safety review. Keep production actions behind the customer's approved control systems and human procedures.
 
-PostgreSQL tenant row policies are enabled by Alembic migrations for plant-owned rows and records owned through a plant case, employee, or copilot session. Production migrations must run with a schema-owner role; set the API/worker `DATABASE_URL` afterward to a runtime role that does not own these tables and does not have `BYPASSRLS`. HTTP database sessions start tenant-scoped from the authenticated plant entitlement. Trusted internal worker sessions set a transaction-local system-access flag. Local development commonly uses the schema owner and therefore bypasses PostgreSQL RLS; application-level plant scoping remains active in that mode.
+PostgreSQL tenant row policies are enabled by Alembic migrations for plant-owned rows and records owned through a plant case, employee, or copilot session. Revision `d4a81f6c2e90` forces RLS on covered tables. The tenant-scoped policy path is limited to `smartplant_api`, `smartplant_worker`, and `smartplant_migrator` with a matching transaction-local plant scope; cross-plant worker access additionally requires both the `smartplant_worker` login and the transaction-local system-access flag. The no-op merge revision `e2b7c9041af3` joins that branch with the P0 schema changes. API connections cannot gain the worker path by setting a custom PostgreSQL variable. Production requires separate `PROCESS_ROLE=web`/`smartplant_api` and `PROCESS_ROLE=worker`/`smartplant_worker` processes; the production settings validator rejects the shared `all` process and mismatched database logins. Neither runtime role may be a superuser, table owner, or `BYPASSRLS` role. The migration login is `smartplant_migrator`, separate from both runtime logins. For production Alembic only, set `MIGRATION_MODE=true` and `DATABASE_URL` to the migration login in that command's environment; API and worker startup explicitly refuse migration mode. Local synthetic development keeps its existing `postgres` defaults and is not an RLS deployment proof.
+
+### PostgreSQL role setup and upgrade path
+
+For a new or existing database, create three distinct credentials in the deployment secret manager. Connect as a PostgreSQL administrator to the `smartplant` database and run `scripts/postgres/provision_runtime_roles.sql`, passing `migration_password`, `api_password`, and `worker_password` as protected `psql -v` variables. This provisions the fixed roles, removes superuser/`BYPASSRLS`/role-creation attributes, transfers existing non-extension public tables and sequences to `smartplant_migrator`, and grants runtime access on those objects plus default privileges for future Alembic objects. It intentionally does not change passwords for roles that already exist; rotate those through the database secret-management process. The script runs in a transaction and stops if it finds `PUBLIC CREATE` on the public schema. It also stops by default when `PUBLIC` has table/sequence privileges on non-extension relations. Inspect the affected grants and consumers; revoke grants that are no longer required, or pass `allow_existing_public_grants=true` only after reviewing and accepting the remaining access. The script does not automatically revoke any `PUBLIC` or named external grants, and it excludes extension-owned objects from ownership transfer and runtime grants. Review named-role ACLs separately, especially on the authentication directory tables (`plants`, `identity_plant_entitlements`, and `integration_service_accounts`).
+
+For an existing installation, take and verify a database backup first, run the role-provisioning script while connected to that same database as an administrator/owner, then run Alembic with `MIGRATION_MODE=true` and `DATABASE_URL` set to the `smartplant_migrator` login. Set these only for the Alembic process, not in a shared application `.env`. After the reviewed migration reaches head, configure the API and worker with their distinct URLs. For Compose, use `SMARTPLANT_API_DATABASE_URL` and `SMARTPLANT_WORKER_DATABASE_URL`; leave them unset for the unchanged synthetic/demo defaults. Do not set the legacy shared `SMARTPLANT_DOCKER_DATABASE_URL` in production. Run migration commands separately from application startup; the migration owner is not an API/worker credential.
+
+The tightening migration is deliberately irreversible through Alembic downgrade. Migrations that update tenant rows must set the intended plant scope in each transaction; the migration owner is subject to `FORCE ROW LEVEL SECURITY`. `plants` is scoped by its `id`; `identity_plant_entitlements` has a pre-scope verified issuer/subject lookup plus plant scope; `integration_service_accounts` has a pre-scope presented-token-prefix/digest lookup plus plant scope. These directory policies still require review of grants to named external roles. For deployment verification, query role flags, table ownership/RLS flags, and live connection identities, then run read-only isolation queries as each actual runtime login:
+
+```sql
+SELECT rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb
+FROM pg_roles
+WHERE rolname IN ('smartplant_api', 'smartplant_worker', 'smartplant_migrator');
+
+SELECT member.rolname, granted.rolname, pg_has_role(member.oid, granted.oid, 'MEMBER') AS can_assume_role
+FROM pg_roles AS member CROSS JOIN pg_roles AS granted
+WHERE member.rolname IN ('smartplant_api', 'smartplant_worker', 'smartplant_migrator')
+  AND member.rolname <> granted.rolname
+  AND pg_has_role(member.oid, granted.oid, 'MEMBER')
+ORDER BY member.rolname, granted.rolname;
+
+SELECT n.nspname AS schema_name, c.relname AS table_name,
+       pg_get_userbyid(c.relowner) AS owner, c.relrowsecurity, c.relforcerowsecurity
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+ORDER BY c.relname;
+
+SELECT grantee, table_name, privilege_type
+FROM information_schema.role_table_grants
+WHERE table_schema = 'public'
+  AND grantee IN ('smartplant_api', 'smartplant_worker', 'smartplant_migrator', 'PUBLIC')
+ORDER BY grantee, table_name, privilege_type;
+
+SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
+FROM pg_policies
+WHERE schemaname = 'public'
+  AND (policyname LIKE 'plant_scope_%' OR policyname LIKE 'smartplant_role_guard_%')
+ORDER BY tablename, policyname;
+
+SELECT usename, application_name, client_addr
+FROM pg_stat_activity
+WHERE datname = current_database();
+```
+
+As `smartplant_api`, start a transaction, set the plant GUC to a known plant, and confirm rows for a different plant remain invisible; repeat with `smartplant.system_access='on'` and confirm the API still sees no other-plant rows. As `smartplant_worker`, confirm the flag off remains plant-scoped and the flag on enables the documented worker system path. Roll back each read-only transaction. This repository does not include deployment secrets/manifests, so actual role attributes, grants, owners, connections, and isolation remain deployment checks.

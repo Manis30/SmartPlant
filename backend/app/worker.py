@@ -341,6 +341,10 @@ def run_worker(*, once: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    settings = get_settings()
+    if settings.migration_mode:
+        logger.error("MIGRATION_MODE is reserved for Alembic; worker startup is disabled.")
+        return 1
     parser = argparse.ArgumentParser(description="SmartPlant AI PostgreSQL EventIngestJob Worker")
     parser.add_argument("--once", action="store_true", help="Process ready/recovered jobs once and exit.")
     parser.add_argument("--healthcheck", action="store_true", help="Verify DB connectivity and active worker heartbeat.")

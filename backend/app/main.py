@@ -181,6 +181,8 @@ async def _event_ingest_worker_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if settings.migration_mode:
+        raise RuntimeError("MIGRATION_MODE is reserved for Alembic; SmartPlant API startup is disabled.")
     if settings.process_role == "worker":
         raise RuntimeError(
             "FastAPI cannot start with PROCESS_ROLE=worker; use PROCESS_ROLE=web or all, or run 'python -m app.worker'."

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
         alias="DATABASE_URL",
     )
     app_env: str = Field(default="development", alias="APP_ENV")
+    migration_mode: bool = Field(default=False, alias="MIGRATION_MODE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     plant_timezone: str = Field(default="Asia/Kolkata", alias="PLANT_TIMEZONE")
     opcua_allowed_hosts: str = Field(default="", alias="OPCUA_ALLOWED_HOSTS")
@@ -128,14 +129,35 @@ class Settings(BaseSettings):
     def _validate_auth_config(self) -> "Settings":
         env = self.app_env.strip().lower()
         if env == "production":
-            if self.auth_mode != "oidc":
+            database_user = urlparse(self.database_url).username
+            if self.migration_mode:
+                if database_user != "smartplant_migrator":
+                    raise ValueError(
+                        "MIGRATION_MODE=true requires DATABASE_URL user 'smartplant_migrator'."
+                    )
+            elif self.process_role == "all":
                 raise ValueError(
-                    "APP_ENV=production requires AUTH_MODE=oidc; demo authentication cannot run in production."
+                    "APP_ENV=production requires separate PROCESS_ROLE=web and PROCESS_ROLE=worker processes."
                 )
-            if self.allow_demo_auth:
-                raise ValueError(
-                    "APP_ENV=production requires ALLOW_DEMO_AUTH=false; demo headers are prohibited in production."
-                )
+            else:
+                if self.process_role == "web" and self.enable_live_ticker is True:
+                    raise ValueError("APP_ENV=production does not allow the synthetic live ticker in the API process.")
+                if self.process_role == "web" and self.enable_in_process_ingest_worker is True:
+                    raise ValueError("APP_ENV=production requires EventIngestJob processing in the worker process.")
+                if self.auth_mode != "oidc":
+                    raise ValueError(
+                        "APP_ENV=production requires AUTH_MODE=oidc; demo authentication cannot run in production."
+                    )
+                if self.allow_demo_auth:
+                    raise ValueError(
+                        "APP_ENV=production requires ALLOW_DEMO_AUTH=false; demo headers are prohibited in production."
+                    )
+                expected_database_user = "smartplant_worker" if self.process_role == "worker" else "smartplant_api"
+                if database_user != expected_database_user:
+                    raise ValueError(
+                        f"APP_ENV=production with PROCESS_ROLE={self.process_role} requires DATABASE_URL user "
+                        f"'{expected_database_user}' (got '{database_user or 'missing'}')."
+                    )
 
         allowed_algs = {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"}
         algs = self.oidc_algorithms_list
@@ -150,7 +172,7 @@ class Settings(BaseSettings):
 
         _ = self.oidc_role_mapping  # Validate JSON structure early
 
-        if self.auth_mode == "oidc":
+        if self.auth_mode == "oidc" and not self.migration_mode:
             if not self.oidc_issuer.strip():
                 raise ValueError("OIDC_ISSUER is required when AUTH_MODE=oidc.")
             if not self.oidc_audience.strip():

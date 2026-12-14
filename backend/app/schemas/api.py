@@ -150,6 +150,13 @@ class EhsReportRequest(SourceEnvelope):
     idempotency_key: str | None = None
 
 
+class EhsClearanceRequest(BaseModel):
+    capa_reference: str = Field(..., min_length=3, max_length=200, description="Must match the completion evidence recorded on the completed EHS action commitment.")
+    reinspection_reference: str = Field(..., min_length=3, max_length=200, description="EVD evidence code for good-quality WORK_LOG evidence attached to the completed EHS action.")
+    permit_reference: str | None = Field(default=None, min_length=2, max_length=200, description="Optional site permit_id; when supplied it must be correlated, current, and closed or cancelled.")
+    notes: str = Field(default="", max_length=1000)
+
+
 class EhsPanelEventRequest(SourceEnvelope):
     source_id: str = Field(..., min_length=1, max_length=120)
     source_ts_utc: datetime
@@ -228,6 +235,7 @@ class CustomerAgreedBaselineRequest(BaseModel):
 class PlantActionPolicyUpdateRequest(BaseModel):
     tier: int = Field(ge=0, le=4)
     approver_roles: list[str] = Field(default_factory=list, max_length=8)
+    executor_roles: list[str] | None = Field(default=None, max_length=8)
     undo_window_seconds: int = Field(default=0, ge=0, le=86400)
     change_reason: str = Field(..., min_length=5, max_length=500)
 

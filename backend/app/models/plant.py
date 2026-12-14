@@ -50,6 +50,7 @@ class PlantActionPolicy(Base):
     action_kind: Mapped[str] = mapped_column(String(64), nullable=False)
     tier: Mapped[int] = mapped_column(Integer, nullable=False)
     approver_roles: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    executor_roles: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     undo_window_seconds: Mapped[int] = mapped_column(Integer, default=0)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     is_current: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
