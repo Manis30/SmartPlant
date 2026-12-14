@@ -10,3 +10,47 @@ Add an entry in the same pull request that changes a request or response. Put th
 | New contract | The replacement shape or behavior. Include an example when the difference is easier to see in JSON. |
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
+
+## WP-10 · Case detail, verification and MES ingestion
+
+Case detail adds a nullable `recovery_window` with its status, observation window and evidence checks. A live case may return `Verifying` before `Closed`; treat it as an open case. A repeated check inside the configured interval can return `deferred: verification_rate_limited`. An accepted MES update may include `missing_key` for a verification attempt that needs plant configuration.
+
+## WP-09 · GET /api/v1/operations/value-summary and Energy responses
+
+Empty action and verification percentages now return null instead of 100. Missing savings, pending estimates, and live current power can also be null. Consumers should display an unavailable state and only format values when present. A zero still represents an available value of zero.
+
+A live manual Energy trigger reports `energy_value_stage: unavailable` until it has a defensible estimate. Pending M&V records preserve null estimates, and the ledger records the reason. Synthetic triggers label their estimates with the scenario basis. Equipment and staffing alternatives without a defensible comparison return null time or cost fields.
+
+## WP-08 · POST /api/v1/ehs/incidents/{ehs_id}/clear
+
+The clearance endpoint checks the completed action for that individual report. A live caller who reported, approved, started or completed the action receives HTTP 403. An incomplete identity trail or existing clearance returns HTTP 409. These are stricter preconditions with the same success shape. Use a separate authorized OIDC session and reassess legacy actions with incomplete identity evidence.
+
+## WP-07 · GET /api/v1/cases and GET /api/v1/cases/{case_id}
+
+Responses add nullable `last_event_at_utc` and `repeat_of_case_id`. Previously case responses only exposed opening and closing times. The last event is the newest accepted, good-quality source observation linked to the case. The repeat link identifies a closed predecessor with evidence for the same triggering asset. This is additive. Consumers can display the new fields when present.
+
+## WP-06 · POST /api/v1/integrations/imports/workforce-roster-csv
+
+Live CSV uploads previously accepted blank rest or overtime fields. Provide `active`, `weekly_off`, `ot_week_hours`, `ot_week_as_of_utc` and `rest_hours_as_of_utc` for each row, plus either `hours_since_last_shift` or `last_shift_end_utc`. Both observation timestamps must be timezone aware and within 24 hours of receipt. Plant policy can require a shorter window for eligibility. Blank or invalid evidence rejects the upload. Reimport existing rosters to provide observed times.
+
+`loto_valid_until` accepts a date. The optional `certifications` column accepts a JSON object of skill codes mapped to expiry dates and replaces that employee's certificate snapshot. `LOTO` and `Lockout/Tagout` map to the same credential. Readiness adds `employees_with_current_observations` to the Workforce domain result.
+
+The live plant master import now accepts `skills` with `code` and `requires_certification`, and `asset_skills` with `asset_id`, `skill_code`, and `requires_loto`. Both collections are optional in the request. Live maintenance eligibility requires a configured mapping. The response adds counts for the new collections.
+
+## WP-05 · GET /api/v1/data-readiness and live configuration endpoints
+
+Live readiness adds `missing_configuration_keys`, a list of missing or invalid numeric settings, and can return a blocked state while configuration is incomplete. A live evaluation that depends on a missing setting can return HTTP 409 with `status: configuration_required` and `missing_key`. Previously some evaluations used defaults. Use readiness and the named key to complete site configuration before retrying.
+
+`PUT /api/v1/config/thresholds` can create a supported numeric setting for a live plant. Previously an absent row returned HTTP 404. Invalid supported numeric values receive 422. The existing success shape is unchanged.
+
+Plant master imports now require each line's `unit_name`. Previously it defaulted to `units`. Sensors can optionally specify a `rule_code`; configured rules require the applicable alarm limits. Update line imports to send the customer unit explicitly.
+
+## WP-04 · POST /api/v1/events/utility and related intake routes
+
+Utility intake now accepts 1–300 finite readings and an age offset from 0 to 86400 seconds. Live requests require `source_ts_utc` and `idempotency_key`. Previously these fields were optional and burst size was unrestricted. Timestamp validation can return HTTP 422 for utility, Energy triggers and EHS panel intake. A new request can be at most 30 seconds ahead of server receipt. The backfill window is 24 hours for utility and Energy and five minutes for panel alarms.
+
+The utility endpoint returns the existing job with HTTP 202 when the key is already queued and returns HTTP 200 with `status: suppressed_duplicate` and `original_result` when processing has completed. This applies across sync and async requests. Changed payloads can return HTTP 409. Clients should keep the original key and payload on retries, poll the returned job ID when queued, and generate a new key for each distinct event.
+
+## WP-01 · GET /api/v1/ready
+
+Previously the probe returned a numeric `seeded_plants` count and HTTP 503 when the count was zero. Under the API login an unauthenticated probe has no plant scope. The probe now checks connectivity and schema access, and returns `null` for `seeded_plants`. This is a breaking change for clients that require a number. Use the HTTP status for readiness and the authenticated plants endpoint for the caller's visible plants.

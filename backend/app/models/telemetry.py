@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, false, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -69,6 +69,8 @@ class SourceEvent(Base):
     __tablename__ = "source_events"
     __table_args__ = (
         Index("ix_source_events_stream_sequence", "plant_id", "source_domain", "source_id", "source_sequence"),
+        Index("uq_source_events_claimed_key", "plant_id", "source_domain", "idempotency_key",
+              unique=True, postgresql_where=text("claims_idempotency_key")),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -84,6 +86,8 @@ class SourceEvent(Base):
     source_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    claims_idempotency_key: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    result_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
     root_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     parent_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -124,6 +128,8 @@ class EventIngestJob(Base):
     request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     actor_role: Mapped[str] = mapped_column(String(64), nullable=False)
     actor_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    actor_issuer: Mapped[str | None] = mapped_column(String(255))
+    actor_subject: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)  # queued, processing, retrying, succeeded, failed_terminal, conflict_rejected
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3)

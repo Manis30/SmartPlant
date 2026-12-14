@@ -20,6 +20,7 @@ from app.models import (
 )
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.config_service import (
+    MissingPlantConfiguration,
     current_tariff_rate,
     get_meter_boundary,
     get_num_config,
@@ -33,12 +34,12 @@ from app.services.config_service import (
 class EnergyIdleAssessment:
     supported: bool
     reason: str
-    total_idle_kw: float
-    avoidable_kw: float
-    est_kwh: float
-    est_cost: float
-    tariff_name: str
-    tariff_rate: float
+    total_idle_kw: float | None
+    avoidable_kw: float | None
+    est_kwh: float | None
+    est_cost: float | None
+    tariff_name: str | None
+    tariff_rate: float | None
     per_line: list[dict[str, Any]]
     meter_boundaries_used: list[str]
 
@@ -55,6 +56,13 @@ def assess_idle_load_with_boundary(
     and meter telemetry quality is 'good'.
     """
     plant = get_plant(db, plant_id)
+    if not plant.is_synthetic:
+        return EnergyIdleAssessment(
+            supported=False,
+            reason="Live avoidable idle energy requires a metered idle window and a comparable baseline.",
+            total_idle_kw=None, avoidable_kw=None, est_kwh=None, est_cost=None,
+            tariff_name=None, tariff_rate=None, per_line=[], meter_boundaries_used=[],
+        )
     local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
     tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
 
@@ -76,7 +84,7 @@ def assess_idle_load_with_boundary(
         select(ProductionLine).where(
             ProductionLine.plant_id == plant_id,
             ProductionLine.id.in_(line_ids),
-            *([] if plant.is_synthetic else [ProductionLine.is_synthetic.is_(False)]),
+            ProductionLine.is_synthetic.is_(True),
         )
     ).all()
 
@@ -110,7 +118,7 @@ def assess_idle_load_with_boundary(
             .where(
                 TelemetryReading.plant_id == plant_id,
                 TelemetryReading.sensor_id == panel_sensor,
-                *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
+                TelemetryReading.is_synthetic.is_(True),
             )
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
         )
@@ -118,19 +126,6 @@ def assess_idle_load_with_boundary(
             q = latest.quality_flag if latest else "missing"
             unsupported_reasons.append(f"{l.id} ({mb.meter_code}): reading quality '{q}' blocks idle claim")
             continue
-        if not plant.is_synthetic:
-            tag_mapping = panel_tag or db.scalar(
-                select(TagMapping).where(TagMapping.plant_id == plant_id, TagMapping.id == panel_sensor)
-            )
-            sample_age_seconds = (ensure_utc(now_utc) - ensure_utc(latest.ts_utc)).total_seconds()
-            max_age_seconds = tag_mapping.stale_after_s if tag_mapping else 15
-            if sample_age_seconds < -30 or sample_age_seconds > max_age_seconds:
-                unsupported_reasons.append(
-                    f"{l.id} ({mb.meter_code}): latest good sample is {max(0, int(sample_age_seconds))}s old; "
-                    f"freshness limit is {max_age_seconds}s"
-                )
-                continue
-
         standby_kw = round(l.base_kw * l.standby_frac, 2)
         avoid_kw = round(standby_kw * 0.80, 2)
         total_idle_kw += standby_kw
@@ -163,7 +158,7 @@ def assess_idle_load_with_boundary(
     hours = max(0.5, idle_minutes / 60.0)
     est_kwh = round(avoidable_kw * hours, 1)
     est_cost = round(est_kwh * rate, 0)
-    note = f"Boundary-verified across {', '.join(boundaries_used)}"
+    note = f"Synthetic assumption using seeded standby power across {', '.join(boundaries_used)}"
     if unsupported_reasons:
         note += f" (excluded: {'; '.join(unsupported_reasons)})"
 
@@ -188,8 +183,8 @@ def create_pending_mv_record(
     line_id: str | None,
     asset_id: str | None,
     measure_type: str,
-    est_kwh: float,
-    est_cost: float,
+    est_kwh: float | None,
+    est_cost: float | None,
     now_utc: datetime,
     plant_id: str = "PL-01",
 ) -> EnergyBaselineMv:
@@ -219,14 +214,14 @@ def create_pending_mv_record(
     )
     mv = EnergyBaselineMv(
         id=str(uuid.uuid4()),
-        mv_code=next_prefixed_code(db, EnergyBaselineMv.mv_code, "MV-", 1001),
+        mv_code=next_prefixed_code(db, "MV-"),
         case_id=case_id,
         line_id=line_id,
         asset_id=asset_id,
         measure_type=measure_type,
         meter_boundary_id=mb.id if mb else None,
-        est_kwh=round(est_kwh, 1),
-        est_cost=round(est_cost, 0),
+        est_kwh=round(est_kwh, 1) if est_kwh is not None else None,
+        est_cost=round(est_cost, 0) if est_cost is not None else None,
         baseline_sec=baseline_row.baseline_sec if baseline_is_usable and baseline_row else None,
         window_start_utc=ensure_utc(now_utc),
         quality_passed=False,
@@ -553,7 +548,10 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
     """Return SEC by line, PF status, tariff schedule, and M&V summary scoped to plant_id."""
     plant = get_plant(db, plant_id)
     local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
-    tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+    try:
+        tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+    except MissingPlantConfiguration:
+        tariff_name, rate = None, None
     lines = db.scalars(
         select(ProductionLine).where(
             ProductionLine.plant_id == plant_id,
@@ -571,8 +569,13 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
     line_sec = []
     for l in lines:
         b = baselines.get(l.id)
-        actual_sec = round(l.current_kw / max(1.0, l.units_per_hour_actual), 3) if l.units_per_hour_actual > 0 else None
-        drift_pct = round(((actual_sec / b.baseline_sec) - 1.0) * 100.0, 2) if (actual_sec and b) else None
+        actual_sec = (
+            round(l.current_kw / l.units_per_hour_actual, 3)
+            if l.current_kw is not None and l.units_per_hour_actual > 0 else None
+        )
+        drift_pct = round(((actual_sec / b.baseline_sec) - 1.0) * 100.0, 2) if (
+            actual_sec is not None and b and b.baseline_sec > 0
+        ) else None
         line_sec.append(
             {
                 "line_id": l.id,

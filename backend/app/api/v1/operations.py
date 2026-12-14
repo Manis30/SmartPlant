@@ -139,9 +139,8 @@ def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
     settings = get_settings()
     try:
         db.execute(text("SELECT 1"))
-        plant_count = db.scalar(select(func.count(Plant.id))) or 0
-        if plant_count == 0:
-            raise HTTPException(status_code=503, detail="Database connected but no plants are seeded.")
+        # The health probe has no tenant identity. Check schema access here.
+        db.execute(select(Plant.id).limit(0))
         worker_summary = get_worker_health_summary(db)
     except HTTPException:
         raise
@@ -153,7 +152,7 @@ def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
     return {
         "status": "ready",
         "database": "ready",
-        "seeded_plants": plant_count,
+        "seeded_plants": None,
         "domo_configured": settings.domo_configured,
         "process_role": settings.process_role,
         "in_process_worker_enabled": settings.in_process_worker_enabled,
@@ -509,7 +508,7 @@ def operations_board(
     ).all()
     verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mv_all if m.status == "Verified")
     verified_value = sum(m.measured_savings or 0.0 for m in mv_all if m.status == "Verified")
-    pending_kwh = sum(m.est_kwh for m in mv_all if m.status == "Pending")
+    pending_kwh = [m.est_kwh for m in mv_all if m.status == "Pending" and m.est_kwh is not None]
 
     # Latest readings for key sensors
     key_tags = db.scalars(
@@ -593,7 +592,7 @@ def operations_board(
             "source_sequence_rejections": source_sequence_rejections,
             "verified_savings_kwh": round(verified_kwh, 1),
             "verified_savings": round(verified_value, 0),
-            "pending_estimated_kwh": round(pending_kwh, 1),
+            "pending_estimated_kwh": round(sum(pending_kwh), 1) if pending_kwh else None,
         },
         "zones": [{"id": z.id, "name": z.name, "kind": z.kind, "gx": z.gx, "gy": z.gy, "line_id": z.line_id} for z in zones],
         "lines": [

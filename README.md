@@ -161,6 +161,8 @@ Configure a plant through `PUT /api/v1/integrations/connectors/opcua` with the e
 
 For bounded historian backfill, `POST /api/v1/integrations/imports/telemetry-csv` accepts `text/csv` with `source_id`, `source_ts_utc`, `idempotency_key`, `sensor_id`, `value`, and `quality_flag` columns (plus optional sequence/schema columns), up to 2 MB and 100 samples. Samples are queued through the durable utilities event worker with provenance and lateness checks. The importer refuses sensors already owned by an OPC UA connector; it is an import path, not a streaming connector.
 
+Live utility intake requires a timestamp with a timezone and a stable source key. The worker stores queued readings after source key validation. Replay responses point to the original result and altered payloads receive a conflict. Utility persistence checks use elapsed time across consecutive good readings.
+
 ### Timestamped MES production context
 
 Authenticated MES sources can post timestamped line state and order progress to `POST /api/v1/events/production`; bounded CSV files can use `POST /api/v1/integrations/imports/production-csv` (`Content-Type: text/csv`, at most 2 MB and 100 events). The envelope requires `source_id`, `source_sequence` when available, `source_ts_utc`, schema version, and a stable idempotency key. The API rejects events over 24 hours old or more than 30 seconds in the future, quarantines out-of-order stream sequences, and avoids applying a timestamp older than the last applied line state. Accepted running-state events re-run verification for open cases associated with the line. MES remains read-only from SmartPlant's perspective; no command is sent to production equipment. Development replay continues to control seeded synthetic lines and does not overwrite lines marked live.
@@ -249,14 +251,36 @@ DOMO_MODEL=domo.domo_ai.domogpt-large-v2.2:anthropic
 
 Keep the token private and out of source control. Domo output is advisory and cannot make decisions or authorize actions. Authorized operations roles can request a case-bound plan review with `POST /api/v1/cases/{case_id}/plan-review`; the output is persisted in case context and the agent trace, and requires human review. In synthetic development or without Domo credentials, the same endpoint returns a deterministic sequence based on stored action prerequisites.
 
+## Provision a live plant
+
+After applying migrations, use the `smartplant_migrator` login with `MIGRATION_MODE=true` and run `python -m app.seed.provision_live_plant /path/to/site-profile.json` from `backend/`. The profile supplies the site's timezone, units, currency, overtime rate, priority weights, first Plant Manager's OIDC identity, and explicit permissions for the personas authorized at the site. Keep the profile outside source control. See the [live plant profile format](docs/LIVE_PLANT_PROVISIONING.md) for an example.
+
+Use `GET /api/v1/data-readiness` to check site evidence and required numeric settings. Live evaluations that require a missing setting report the configuration key. Plan approval and executor policy still need to be configured for the site.
+
+Live workforce decisions require a current observation of each worker’s rest and overtime, a configured skill definition, and a current certificate where the skill or asset requires it. Supply asset skill requirements through the plant master import and review the updated roster CSV contract in the API change log.
+
+Case correlation uses the most recent accepted evidence within the plant's correlation window. The separate `reopen_window` controls when a new case can reference a closed case for the same asset.
+
+Live EHS clearance requires a verified human identity distinct from the reporter, approver and recorded executors. A read-only panel communication fault or a heartbeat gap raises a connectivity notification. The notification requests site verification and does not represent hazard clearance.
+
+The value summary uses null when a KPI has no denominator or an energy value lacks evidence. Live manual energy triggers open an assessment with M&V pending. Synthetic opportunities retain explicitly labelled scenario assumptions.
+
+Live verification begins a hold window after the applicable checks and required actions pass. Configure `recovery_hold_seconds`, `recovery_max_observation_gap_seconds`, and `recovery_min_check_interval_seconds`. The case detail includes the latest window and its evidence. A telemetry gap blocks closure without consuming a repair retry.
+
 ## Verification
 
-Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. The test bootstrap applies Alembic migrations before the suite and refuses to fall back to the application's `DATABASE_URL`:
+Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.
+
+Utility alarms identify exposed lines through asset dependencies. MES events supply observed production status and throughput. The line records the state source and observation time. Synthetic replays generate separate MES observations for simulated stops and restarts.
+
+Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. Provision the three runtime and migration logins as described below, then apply migrations with the migrator login. Pytest uses the API login for requests and the worker login for setup and background operations. The standalone web process leaves synthetic seeding to setup; local development with `PROCESS_ROLE=all` still seeds at startup.
 
 ```powershell
-createdb smartplant_test
 cd backend
-$env:SMARTPLANT_TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/smartplant_test"
+$env:DATABASE_URL = "postgresql+psycopg://smartplant_migrator:<password>@127.0.0.1:5432/smartplant_test"
+uv run alembic upgrade head
+$env:SMARTPLANT_TEST_DATABASE_URL = "postgresql+psycopg://smartplant_api:<password>@127.0.0.1:5432/smartplant_test"
+$env:SMARTPLANT_TEST_WORKER_DATABASE_URL = "postgresql+psycopg://smartplant_worker:<password>@127.0.0.1:5432/smartplant_test"
 uv run pytest -q
 ```
 

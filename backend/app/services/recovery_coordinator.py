@@ -48,6 +48,7 @@ from app.models import (
     UtilityAsset,
     Vendor,
     VerificationRecord,
+    RecoveryVerificationWindow,
     WorkAction,
     WorkforceAbsenceRecord,
     WorkforceAttritionRecord,
@@ -70,10 +71,13 @@ from app.services.agents.workforce_agent import (
     current_shift_for_time,
     evaluate_workforce_candidates,
     recalculate_affected_coverage,
-    skill_for_asset,
+    asset_skill_requirement,
+    canonical_skill_code,
     verify_workforce_coverage_recovery,
 )
 from app.services.config_service import (
+    MissingPlantConfiguration,
+    PRIORITY_WEIGHT_KEYS,
     current_tariff_rate,
     get_action_policy,
     get_num_config,
@@ -87,6 +91,7 @@ from app.services.domo_client import domo_client
 from app.services.event_bus import live_bus
 from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+from app.services.recovery_windows import assess_recovery_history
 from app.services.recovery_option_ranker import build_recovery_option_plan
 
 AGENT_TOOLS_POLICY = {
@@ -229,7 +234,7 @@ def create_evidence(
 ) -> EvidenceRef:
     ev = EvidenceRef(
         id=str(uuid.uuid4()),
-        evidence_code=next_prefixed_code(db, EvidenceRef.evidence_code, "EVD-", 1001),
+        evidence_code=next_prefixed_code(db, "EVD-"),
         case_id=case_id,
         evidence_type=evidence_type,
         source=source,
@@ -263,18 +268,41 @@ def _acquire_xact_lock(db: Session, namespace: str, key: str) -> None:
 
 
 def _next_case_code(db: Session) -> str:
-    _acquire_xact_lock(db, "seq_code", "CS-")
-    return next_prefixed_code(db, IncidentCase.case_code, "CS-", 1041)
+    return next_prefixed_code(db, "CS-")
 
 
 def _next_action_code(db: Session) -> str:
-    _acquire_xact_lock(db, "seq_code", "ACT-")
-    return next_prefixed_code(db, WorkAction.action_code, "ACT-", 1001)
+    return next_prefixed_code(db, "ACT-")
 
 
 def _owner_name_for_role(db: Session, role: str, plant_id: str) -> str:
     user = db.scalar(select(AppUser).where(AppUser.plant_id == plant_id, AppUser.role == role))
     return user.name if user else role
+
+
+class EventKeyConflict(ValueError):
+    """The event key is already bound to a different request."""
+
+
+def source_payload_hash(payload: dict[str, Any]) -> str:
+    canonical = {k: v for k, v in payload.items() if k != "server_received_at_utc"}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def find_claimed_source_event(db: Session, plant_id: str, domain: str, key: str) -> SourceEvent | None:
+    return db.scalar(select(SourceEvent).where(
+        SourceEvent.plant_id == plant_id,
+        SourceEvent.source_domain == domain,
+        SourceEvent.idempotency_key == key,
+        SourceEvent.claims_idempotency_key.is_(True),
+    ))
+
+
+def replay_source_result(event: SourceEvent) -> dict[str, Any]:
+    return {
+        "status": "suppressed_duplicate", "duplicate_of": event.id,
+        "case_id": event.case_id, "original_result": event.result_payload,
+    }
 
 
 def _check_idempotency_and_record_source(
@@ -289,82 +317,33 @@ def _check_idempotency_and_record_source(
     zone_id: str | None,
     employee_id: str | None,
     now_utc: datetime,
-    dedupe_s: int,
     config_version: int,
     payload: dict[str, Any],
     root_event_id: str | None = None,
 ) -> tuple[SourceEvent | None, dict[str, Any] | None]:
     """Shared idempotent SourceEvent gate across all four domains."""
-    canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    payload_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    payload_hash = source_payload_hash(payload)
     source_id = str(payload.get("source_id") or payload.get("source_system") or source_domain)[:120]
     source_sequence = payload.get("source_sequence")
-    received_at_utc = utcnow()
+    received_at = payload.get("server_received_at_utc")
+    received_at_utc = ensure_utc(datetime.fromisoformat(received_at)) if received_at else utcnow()
     plant = db.get(Plant, plant_id)
     is_synthetic = bool(payload.get("is_synthetic", plant.is_synthetic if plant else True))
-    _acquire_xact_lock(db, "source_event", f"{plant_id}:{idempotency_key}")
+    _acquire_xact_lock(db, "source_event", f"{plant_id}:{source_domain}:{idempotency_key}")
     if source_sequence is not None:
         _acquire_xact_lock(db, "source_stream", f"{plant_id}:{source_domain}:{source_id}")
-    dedupe_cutoff = ensure_utc(now_utc) - timedelta(seconds=dedupe_s)
-    dup = db.scalar(
-        select(SourceEvent)
-        .where(
-            SourceEvent.plant_id == plant_id,
-            SourceEvent.idempotency_key == idempotency_key,
-            SourceEvent.dedupe_status == "accepted",
-            SourceEvent.occurred_at_utc >= dedupe_cutoff,
-        )
-        .order_by(desc(SourceEvent.occurred_at_utc))
-    )
+    dup = find_claimed_source_event(db, plant_id, source_domain, idempotency_key)
     if dup:
-        suppressed = SourceEvent(
-            id=str(uuid.uuid4()),
-            plant_id=plant_id,
-            idempotency_key=idempotency_key,
-            source_domain=source_domain,
-            event_type=event_type,
-            asset_id=asset_id,
-            line_id=line_id,
-            zone_id=zone_id,
-            employee_id=employee_id,
-            source_id=source_id,
-            source_sequence=source_sequence,
-            schema_version=int(payload.get("schema_version", 1)),
-            payload_hash=payload_hash,
-            received_at_utc=received_at_utc,
-            root_event_id=dup.root_event_id,
-            parent_event_id=dup.id,
-            hop_count=0,
-            occurred_at_utc=ensure_utc(now_utc),
-            quality_status="good",
-            dedupe_status="suppressed_duplicate",
-            dedupe_of_event_id=dup.id,
-            case_id=dup.case_id,
-            payload={**payload, "reason": f"Duplicate key within {dedupe_s}s dedupe window"},
-            config_version=config_version,
-            is_synthetic=is_synthetic,
-        )
-        db.add(suppressed)
+        if dup.payload_hash == payload_hash:
+            return None, replay_source_result(dup)
         log_audit(
-            db,
-            plant_id=plant_id,
-            actor_role="Correlation Bus",
-            actor_name="Dedupe Guard",
-            kind="dedupe",
-            case_id=dup.case_id,
-            message=f"Suppressed duplicate/replayed {source_domain} event '{idempotency_key}' (original {dup.id}) within {dedupe_s}s window.",
-            at_utc=now_utc,
-        )
-        live_bus.emit_durable(
-            db,
-            event_type="dedupe_suppressed",
-            data={"plant_id": plant_id, "idempotency_key": idempotency_key, "case_id": dup.case_id},
-            plant_id=plant_id,
-            case_id=dup.case_id,
-            source_event_id=suppressed.id,
+            db, plant_id=plant_id, actor_role="Correlation Bus", actor_name="Dedupe Guard",
+            kind="source_key_conflict", case_id=dup.case_id, at_utc=received_at_utc,
+            message=f"Conflicting payload for existing {source_domain} source key.",
+            details={"source_event_id": dup.id, "payload_hash": payload_hash},
         )
         db.commit()
-        return None, {"status": "suppressed_duplicate", "duplicate_of": dup.id, "case_id": dup.case_id}
+        raise EventKeyConflict("Source key already exists with a different payload.")
 
     if source_sequence is not None:
         latest_stream_event = db.scalar(
@@ -474,6 +453,7 @@ def _check_idempotency_and_record_source(
         occurred_at_utc=ensure_utc(now_utc),
         quality_status="good",
         dedupe_status="accepted",
+        claims_idempotency_key=True,
         payload=payload,
         config_version=config_version,
         is_synthetic=is_synthetic,
@@ -494,7 +474,7 @@ def compute_priority_rank(
     output_loss_uph: float,
     max_urgency_weight: float,
     est_downtime_min: int,
-    est_cost_exposure: float,
+    est_cost_exposure: float | None,
     confidence: float,
     sources: list[str],
 ) -> tuple[float, str, dict[str, Any]]:
@@ -502,6 +482,8 @@ def compute_priority_rank(
     Deterministic incident ranking using configured weights:
     safety, production_impact, order_urgency, downtime, cost, confidence.
     """
+    if not plant.is_synthetic and any(key not in (plant.priority_weights or {}) for key in PRIORITY_WEIGHT_KEYS):
+        raise MissingPlantConfiguration(plant.id, "priority_weights")
     w = plant.priority_weights or {
         "safety": 0.25,
         "production_impact": 0.25,
@@ -518,7 +500,7 @@ def compute_priority_rank(
     down_sub = min(100.0, (est_downtime_min / 60.0) * 100.0)
     # Normalize exposure against plant-local overtime capacity instead of assuming a currency.
     cost_ref = max(1.0, (plant.overtime_hourly_rate or 1.0) * 200.0)
-    cost_sub = min(100.0, (est_cost_exposure / cost_ref) * 100.0)
+    cost_sub = min(100.0, (est_cost_exposure / cost_ref) * 100.0) if est_cost_exposure is not None else 0.0
     conf_sub = round(max(0.0, min(1.0, confidence)) * 100.0, 1)
 
     total = round(
@@ -567,7 +549,7 @@ def compute_priority_rank(
                 "weight": w.get("cost", 0.10),
                 "raw_score": round(cost_sub, 1),
                 "weighted": round(w.get("cost", 0.10) * cost_sub, 1),
-                "reason": f"Est. exposure {sym}{est_cost_exposure:,.0f}",
+                "reason": f"Est. exposure {sym}{est_cost_exposure:,.0f}" if est_cost_exposure is not None else "Cost exposure unavailable",
             },
             {
                 "factor": "Signal confidence",
@@ -590,21 +572,27 @@ def _find_correlatable_case(
     line_ids: list[str],
     now_utc: datetime,
     corr_window_s: int,
+    is_synthetic: bool,
     source_domain: str | None = None,
     zone_id: str | None = None,
     exact_zone_only: bool = False,
 ) -> tuple[IncidentCase | None, str]:
     # Serialize concurrent case lookup/creation per plant so simultaneous bursts correlate cleanly
     _acquire_xact_lock(db, "case_correlate", plant_id)
-    cutoff = ensure_utc(now_utc) - timedelta(seconds=corr_window_s)
+    event_at = ensure_utc(now_utc)
+    window = timedelta(seconds=corr_window_s)
+    last_activity = func.coalesce(IncidentCase.last_event_at_utc, IncidentCase.opened_at_utc)
     open_cases = db.scalars(
         select(IncidentCase)
         .where(
             IncidentCase.plant_id == plant_id,
             IncidentCase.status != "Closed",
-            IncidentCase.opened_at_utc >= cutoff,
+            IncidentCase.is_synthetic == is_synthetic,
+            IncidentCase.opened_at_utc <= event_at,
+            last_activity.between(event_at - window, event_at + window),
         )
-        .order_by(desc(IncidentCase.opened_at_utc))
+        .order_by(desc(last_activity), IncidentCase.id)
+        .with_for_update()
     ).all()
 
     case_source_domains: dict[str, set[str]] = {}
@@ -613,6 +601,10 @@ def _find_correlatable_case(
         source_rows = db.execute(
             select(SourceEvent.case_id, SourceEvent.source_domain).where(
                 SourceEvent.case_id.in_(case_ids),
+                SourceEvent.plant_id == plant_id,
+                SourceEvent.is_synthetic == is_synthetic,
+                SourceEvent.quality_status == "good",
+                SourceEvent.occurred_at_utc.between(event_at - window, event_at + window),
                 SourceEvent.dedupe_status == "accepted",
             )
         ).all()
@@ -630,13 +622,13 @@ def _find_correlatable_case(
     for c in open_cases:
         known_zones = set(c.affected_zones or [])
         zone_conflicts = bool(zone_id and known_zones and zone_id not in known_zones)
-        if zone_id and zone_id in (c.affected_zones or []):
+        if not exact_zone_only and asset_id and asset_id in (c.affected_assets or []) and not zone_conflicts:
+            matches.append((3, c, f"Same plant asset '{asset_id}' within {corr_window_s}s correlation window"))
+            continue
+        if zone_id and zone_id in known_zones:
             matches.append((2, c, f"Same plant zone '{zone_id}' within {corr_window_s}s correlation window"))
             continue
         if exact_zone_only:
-            continue
-        if asset_id and asset_id in (c.affected_assets or []) and not zone_conflicts:
-            matches.append((3, c, f"Same plant asset '{asset_id}' within {corr_window_s}s correlation window"))
             continue
 
         shared_lines = [line for line in line_ids if line in (c.affected_lines or [])]
@@ -651,11 +643,42 @@ def _find_correlatable_case(
             matches.append((1, c, f"Shared plant line(s) {shared_lines} with related source-domain context within {corr_window_s}s window"))
 
     if matches:
-        # Prefer the strongest physical relationship, then the most recently opened matching case.
-        matches.sort(key=lambda item: (item[0], ensure_utc(item[1].opened_at_utc)), reverse=True)
+        # Prefer the strongest physical relationship, then the case with the most recent accepted evidence.
+        matches.sort(key=lambda item: (item[0], ensure_utc(item[1].last_event_at_utc or item[1].opened_at_utc)), reverse=True)
         _score, matched_case, reason = matches[0]
         return matched_case, reason
     return None, "No open case matched asset, zone, or compatible line/domain evidence within window"
+
+
+def _link_case_source_event(case: IncidentCase, event: SourceEvent) -> None:
+    if case.plant_id != event.plant_id or case.is_synthetic != event.is_synthetic:
+        raise ValueError("Case and source event must share plant and data provenance.")
+    event.case_id = case.id
+    if event.dedupe_status != "accepted" or event.quality_status != "good":
+        return
+    observed = ensure_utc(event.occurred_at_utc)
+    if case.last_event_at_utc is None or observed > ensure_utc(case.last_event_at_utc):
+        case.last_event_at_utc = observed
+
+
+def _find_recent_closed_case_for_asset(db: Session, *, event: SourceEvent, tmap) -> str | None:
+    if not event.asset_id:
+        return None
+    # Use the triggering asset, rather than downstream assets listed on a case.
+    prior_ids = select(SourceEvent.case_id).where(
+        SourceEvent.plant_id == event.plant_id, SourceEvent.is_synthetic == event.is_synthetic,
+        SourceEvent.asset_id == event.asset_id, SourceEvent.dedupe_status == "accepted",
+        SourceEvent.quality_status == "good",
+    )
+    closed = db.scalar(select(IncidentCase).where(
+        IncidentCase.id.in_(prior_ids), IncidentCase.plant_id == event.plant_id,
+        IncidentCase.is_synthetic == event.is_synthetic, IncidentCase.status == "Closed",
+        IncidentCase.closed_at_utc <= event.occurred_at_utc,
+    ).order_by(desc(IncidentCase.closed_at_utc), IncidentCase.id).limit(1))
+    if closed is None:
+        return None
+    seconds = get_num_config(tmap, "reopen_window", 86400)
+    return closed.id if event.occurred_at_utc - closed.closed_at_utc <= timedelta(seconds=seconds) else None
 
 
 def _emit_owner_notification_once(
@@ -676,7 +699,7 @@ def _emit_owner_notification_once(
     existing = db.scalar(existing_query)
     if existing:
         return False
-    case = db.get(IncidentCase, case_id)
+    case = db.get(IncidentCase, case_id) if case_id else None
     route = db.get(PlantNotificationRoute, plant_id)
     external_enabled = bool(route and route.enabled and get_settings().enable_external_notifications)
     notification = Notification(
@@ -818,8 +841,8 @@ def execute_allowed_digital_tool(
                 line_id=p.get("line_id"),
                 asset_id=p.get("asset_id"),
                 measure_type=p["measure_type"],
-                est_kwh=float(p.get("est_kwh", 0.0)),
-                est_cost=float(p.get("est_cost", 0.0)),
+                est_kwh=float(p["est_kwh"]) if p.get("est_kwh") is not None else None,
+                est_cost=float(p["est_cost"]) if p.get("est_cost") is not None else None,
                 now_utc=now_utc,
                 plant_id=plant_id,
             )
@@ -926,6 +949,8 @@ def _create_work_action_once(
     status: str = "Pending Approval",
     auto_executed: bool = False,
     due_utc: datetime | None = None,
+    required_skill_code: str | None = None,
+    requires_loto: bool | None = None,
 ) -> WorkAction:
     """Create a WorkAction idempotently using full target scope so distinct actions never collide."""
     case = db.get(IncidentCase, case_id)
@@ -959,6 +984,8 @@ def _create_work_action_once(
         asset_id=asset_id,
         line_id=line_id,
         employee_id=employee_id,
+        required_skill_code=required_skill_code,
+        requires_loto=requires_loto,
         owner_role=owner_role,
         owner_name=owner_name,
         requested_by_issuer=requester_issuer,
@@ -1038,6 +1065,9 @@ def _action_plan_snapshot_hash(
     if action.assigned_executor_issuer is not None or action.assigned_executor_subject is not None:
         snapshot["assigned_executor_issuer"] = action.assigned_executor_issuer
         snapshot["assigned_executor_subject"] = action.assigned_executor_subject
+    if action.required_skill_code is not None:
+        snapshot["required_skill_code"] = action.required_skill_code
+        snapshot["requires_loto"] = action.requires_loto
     if action.depends_on_action_ids:
         snapshot["depends_on_action_ids"] = list(action.depends_on_action_ids)
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
@@ -1129,21 +1159,23 @@ def _assert_live_action_assignee_eligible(
     now_utc: datetime,
 ) -> None:
     """Re-evaluate live roster, availability, skills, certifications, rest, and OT before authorization."""
-    if case.is_synthetic or not action.employee_id or action.domain not in {"utilities", "workforce"}:
+    if case.is_synthetic or action.domain not in {"utilities", "workforce"}:
+        return
+    if not action.employee_id:
+        if action.action_kind in {"wf_assign", "wf_replace"}:
+            raise ValueError("A verified assignee is required before this action can be authorized.")
         return
     employee = db.get(Employee, action.employee_id)
     if not employee or employee.plant_id != case.plant_id or not employee.is_active:
         raise ValueError("Live action assignee is missing or inactive.")
-    if not db.scalar(select(Shift.id).where(Shift.plant_id == case.plant_id).limit(1)):
-        raise ValueError("Live workforce eligibility cannot be verified because the plant has no configured shifts.")
-    if action.domain == "utilities":
-        if not action.asset_id:
-            raise ValueError("Live maintenance action lacks an asset for skill and LOTO revalidation.")
-        required_skill = skill_for_asset(action.asset_id)
-        need_loto = True
-    else:
-        required_skill = _infer_workforce_skill_for_employee(db, employee, case.plant_id)
-        need_loto = False
+    required_skill, need_loto = action.required_skill_code, action.requires_loto
+    if action.asset_id:
+        current_skill, current_loto = asset_skill_requirement(db, case.plant_id, action.asset_id)
+        if required_skill is not None and (required_skill, need_loto) != (current_skill, current_loto):
+            raise ValueError("Asset qualification requirements changed. Create a new action for approval.")
+        required_skill, need_loto = current_skill, current_loto
+    if not required_skill or need_loto is None:
+        raise ValueError("The workforce requirement was not recorded on this action. Reassess the case.")
     eligible, _excluded = evaluate_workforce_candidates(
         db,
         required_skill=required_skill,
@@ -1272,6 +1304,7 @@ def process_utility_sensor_event(
     actor: ActorContext,
     plant_id: str | None = None,
     source_metadata: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
     root_event_id: str | None = None,
     parent_run_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1296,6 +1329,7 @@ def process_utility_sensor_event(
             actor=actor,
             plant_id=plant_id,
             source_metadata=source_metadata,
+            telemetry=telemetry,
             root_event_id=root_event_id,
             parent_run_id=parent_run_id,
             run_started_utc=run_started_utc,
@@ -1323,6 +1357,7 @@ def _process_utility_sensor_event_core(
     actor: ActorContext,
     plant_id: str | None = None,
     source_metadata: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
     root_event_id: str | None = None,
     parent_run_id: str | None = None,
     run_started_utc: datetime | None = None,
@@ -1338,7 +1373,6 @@ def _process_utility_sensor_event_core(
     plant = get_plant(db, resolved_plant_id)
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, resolved_plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -1356,16 +1390,26 @@ def _process_utility_sensor_event_core(
         zone_id=sensor.zone_id,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
-        payload={"sensor_id": sensor_id, **(source_metadata or {})},
+        payload={"sensor_id": sensor_id, **(source_metadata or {}), **({"telemetry": telemetry} if telemetry is not None else {})},
         root_event_id=root_event_id,
     )
     if dup_resp is not None or src_ev is None:
         return dup_resp or {"status": "suppressed_duplicate"}
 
     # 2 & 3. Quality + deterministic rule + persistence check
-    ut_res = evaluate_sensor_event(db, sensor_id, now_utc, resolved_plant_id)
+    if telemetry is not None:
+        entry_time = ensure_utc(now_utc) - timedelta(seconds=len(telemetry["values"]) - 1 + telemetry["age_offset_s"])
+        for offset, value in enumerate(telemetry["values"]):
+            db.add(TelemetryReading(
+                plant_id=resolved_plant_id, sensor_id=sensor_id, asset_id=sensor.asset_id,
+                ts_utc=entry_time + timedelta(seconds=offset), value=value, unit=sensor.unit,
+                quality_flag=telemetry["quality_flag"], source_system=src_ev.source_id,
+                config_version=sensor.config_version, is_synthetic=src_ev.is_synthetic,
+            ))
+        db.flush()
+    evaluation_time = now_utc if plant.is_synthetic else src_ev.received_at_utc
+    ut_res = evaluate_sensor_event(db, sensor_id, evaluation_time, resolved_plant_id, observed_through=now_utc)
     src_ev.event_type = "UTILITY_FAULT" if ut_res.breach_confirmed else "UTILITY_SIGNAL_CHECK"
     src_ev.line_id = ut_res.affected_lines[0] if ut_res.affected_lines else None
     src_ev.quality_status = ut_res.quality_flag
@@ -1410,13 +1454,15 @@ def _process_utility_sensor_event_core(
             plant_id=resolved_plant_id,
             source_event_id=src_ev.id,
         )
-        db.commit()
-        return {
+        result = {
             "status": "quality_rejected",
             "quality_flag": ut_res.quality_flag,
             "details": ut_res.quality_details,
             "case_id": None,
         }
+        src_ev.result_payload = result
+        db.commit()
+        return result
 
     if not ut_res.breach_confirmed:
         record_agent_run(
@@ -1433,35 +1479,20 @@ def _process_utility_sensor_event_core(
             model_used=False,
             summary=f"Checked {sensor_id}; no confirmed breach ({ut_res.persistence_samples}/{ut_res.required_samples}).",
         )
-        db.commit()
-        return {
+        result = {
             "status": "normal_or_pending_persistence",
             "persistence": f"{ut_res.persistence_samples}/{ut_res.required_samples}",
             "case_id": None,
         }
+        src_ev.result_payload = result
+        db.commit()
+        return result
 
     asset = db.get(UtilityAsset, sensor.asset_id)
     if asset:
         asset.state = "critical" if ut_res.is_critical else "warning"
-    for lid in ut_res.affected_lines:
-        line = db.get(ProductionLine, lid)
-        if line:
-            if ut_res.is_critical:
-                line.status = "stopped"
-                line.output_factor = 0.0
-                line.units_per_hour_actual = 0.0
-                line.current_kw = round(line.base_kw * line.standby_frac, 2)
-                line.status_reason = f"{sensor.asset_id} {ut_res.rule_name} (critical)"
-            else:
-                line.status = "degraded"
-                line.output_factor = 0.75
-                line.units_per_hour_actual = round(line.rated_uph * 0.75, 1)
-                line.current_kw = round(line.base_kw * 0.63, 2)
-                line.status_reason = f"{sensor.asset_id} {ut_res.rule_name} (degraded)"
-
-    alarm_count = len(db.scalars(select(Alarm.id)).all()) + 1
     alarm = Alarm(
-        id=f"ALM-{1000 + alarm_count}",
+        id=next_prefixed_code(db, "ALM-"),
         plant_id=resolved_plant_id,
         sensor_id=sensor_id,
         asset_id=sensor.asset_id,
@@ -1496,14 +1527,14 @@ def _process_utility_sensor_event_core(
     )
 
     shift_id = current_shift_for_time(db, now_utc, resolved_plant_id)
-    req_skill = skill_for_asset(sensor.asset_id)
+    req_skill, need_loto = asset_skill_requirement(db, resolved_plant_id, sensor.asset_id)
     eligible_cands, excluded_cands = (
         evaluate_workforce_candidates(
             db,
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=None,
             request_type="MAINT_CREW_REQUIRED",
             persist=False,
@@ -1521,6 +1552,7 @@ def _process_utility_sensor_event_core(
         line_ids=ut_res.affected_lines,
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="utilities",
         zone_id=sensor.zone_id,
     )
@@ -1566,7 +1598,7 @@ def _process_utility_sensor_event_core(
             case.priority_score = prio_score
             case.priority_rank_label = prio_label
             case.priority_breakdown = prio_breakdown
-        src_ev.case_id = case.id
+        _link_case_source_event(case, src_ev)
         alarm.case_id = case.id
 
         latest_reading = db.scalar(
@@ -1663,13 +1695,15 @@ def _process_utility_sensor_event_core(
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=case.id,
             request_type="MAINT_CREW_REQUIRED",
             persist=True,
             plant_id=resolved_plant_id,
         )
         chosen_cand = eligibility[0] if eligibility else None
+        roster_max_age = (LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS if plant.is_synthetic else
+                          get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
         roster_import_at = db.scalar(
             select(AuditEvent.created_at_utc)
             .where(AuditEvent.plant_id == resolved_plant_id, AuditEvent.kind == "workforce_roster_import")
@@ -1682,7 +1716,7 @@ def _process_utility_sensor_event_core(
         )
         roster_fresh = plant.is_synthetic or bool(
             roster_age_seconds is not None
-            and -30 <= roster_age_seconds <= LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+            and -30 <= roster_age_seconds <= roster_max_age
         )
         ev_roster = create_evidence(
             db,
@@ -1690,7 +1724,7 @@ def _process_utility_sensor_event_core(
             evidence_type="ROSTER",
             source=f"Workforce Roster ({shift_id})",
             description=(
-                f"{len(eligibility)} eligible, {len(exclusions)} excluded for {req_skill} + LOTO; "
+                f"{len(eligibility)} eligible, {len(exclusions)} excluded for {req_skill}; "
                 f"roster {'fresh' if roster_fresh else 'unverified'}"
             ),
             quality_flag="good" if roster_fresh else "unverified",
@@ -1699,11 +1733,11 @@ def _process_utility_sensor_event_core(
                 "event_ts_utc": ensure_utc(now_utc).isoformat(),
                 "roster_import_at_utc": ensure_utc(roster_import_at).isoformat() if roster_import_at else None,
                 "roster_age_seconds": round(roster_age_seconds, 1) if roster_age_seconds is not None else None,
-                "max_roster_age_seconds": LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS,
+                "max_roster_age_seconds": roster_max_age,
                 "required_skill": req_skill,
                 "shift_id": shift_id,
                 "line_id": ut_res.affected_lines[0] if ut_res.affected_lines else None,
-                "need_loto": True,
+                "need_loto": need_loto,
                 "roster_fresh": roster_fresh,
                 "eligible_count": len(eligibility),
                 "excluded_count": len(exclusions),
@@ -1786,7 +1820,7 @@ def _process_utility_sensor_event_core(
                 summary=(
                     f"Selected {chosen_cand.name} ({chosen_cand.employee_id}) for {req_skill}."
                     if chosen_cand and roster_fresh
-                    else f"No currently verified {req_skill} + LOTO candidate; {len(exclusions)} excluded, roster {'fresh' if roster_fresh else 'stale or unavailable'}."
+                    else f"No currently verified {req_skill} candidate; {len(exclusions)} excluded, roster {'fresh' if roster_fresh else 'stale or unavailable'}."
                 ),
                 severity="Medium",
                 confidence=0.95 if chosen_cand and roster_fresh else 0.5,
@@ -1888,7 +1922,7 @@ def _process_utility_sensor_event_core(
                     "reason": "; ".join(chosen_cand.reasons),
                     "evidence_ids": [ev_roster.evidence_code],
                     "confidence": 0.95,
-                    "expected_benefit": f"Provides eligible {req_skill} + LOTO maintenance coverage (OT estimate {sym}{chosen_cand.est_ot_cost:,.0f}).",
+                    "expected_benefit": f"Provides eligible {req_skill} maintenance coverage (OT estimate {sym}{chosen_cand.est_ot_cost:,.0f}).",
                     "risks_constraints": "Current overtime/reassignment policy and rest/certification checks apply; no HRMS write is performed.",
                     "owner_role": "Workforce Coordinator",
                     "owner_name": _owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
@@ -1907,12 +1941,14 @@ def _process_utility_sensor_event_core(
                     asset_id=sensor.asset_id,
                     line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
                     employee_id=chosen_cand.employee_id,
+                    required_skill_code=req_skill if not plant.is_synthetic else None,
+                    requires_loto=need_loto if not plant.is_synthetic else None,
                     owner_role="Workforce Coordinator",
                     owner_name=_owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
                     requires_approval=True,
                     restricted_action_type=chosen_cand.restricted_action_type,
                     recommendation_id=wf_rec_id,
-                    expected_benefit=f"Provides eligible {req_skill} + LOTO maintenance coverage",
+                    expected_benefit=f"Provides eligible {req_skill} maintenance coverage",
                     risks_constraints="Requires human approval for overtime/reassignment.",
                     confidence=0.95,
                     status="Pending Approval",
@@ -2078,8 +2114,10 @@ def _process_utility_sensor_event_core(
             case_id=case.id,
             source_event_id=src_ev.id,
         )
+        result = {"status": "correlated", "case_id": case.id, "case_code": case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": case.id, "case_code": case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
@@ -2107,9 +2145,9 @@ def _process_utility_sensor_event_core(
         "impacted_orders": prod.impacted_orders,
         "energy_idle_supported": energy_assess.supported if energy_assess else False,
         "energy_idle_note": energy_assess.reason if energy_assess else "Not evaluated",
-        "estimated_avoidable_kwh": energy_assess.est_kwh if (energy_assess and energy_assess.supported) else 0.0,
-        "estimated_avoidable": energy_assess.est_cost if (energy_assess and energy_assess.supported) else 0.0,
-        "estimated_avoidable_cost": energy_assess.est_cost if (energy_assess and energy_assess.supported) else 0.0,
+        "estimated_avoidable_kwh": energy_assess.est_kwh if (energy_assess and energy_assess.supported) else None,
+        "estimated_avoidable": energy_assess.est_cost if (energy_assess and energy_assess.supported) else None,
+        "estimated_avoidable_cost": energy_assess.est_cost if (energy_assess and energy_assess.supported) else None,
         "staffing_implication": (
             f"1x {req_skill} technician matched: {chosen_cand.name} ({chosen_cand.kind})"
             if chosen_cand
@@ -2119,6 +2157,7 @@ def _process_utility_sensor_event_core(
     }
 
     case = IncidentCase(
+        repeat_of_case_id=_find_recent_closed_case_for_asset(db, event=src_ev, tmap=tmap),
         id=case_id,
         case_code=case_code,
         plant_id=resolved_plant_id,
@@ -2149,7 +2188,7 @@ def _process_utility_sensor_event_core(
     db.add(case)
     db.flush()
 
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     alarm.case_id = case.id
 
     ev_sensor = create_evidence(
@@ -2276,7 +2315,7 @@ def _process_utility_sensor_event_core(
             required_skill=req_skill,
             target_shift=shift_id,
             target_line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
-            need_loto=True,
+            need_loto=need_loto,
             case_id=case.id,
             request_type="MAINT_CREW_REQUIRED",
             persist=True,
@@ -2287,7 +2326,7 @@ def _process_utility_sensor_event_core(
             case_id=case.id,
             evidence_type="ROSTER",
             source=f"Workforce Roster ({shift_id})",
-            description=f"{len(eligible_cands)} eligible, {len(excluded_cands)} excluded for {req_skill} + LOTO",
+            description=f"{len(eligible_cands)} eligible, {len(excluded_cands)} excluded for {req_skill}",
             payload={"top_candidate": chosen_cand.employee_id if chosen_cand else None},
             at_utc=now_utc,
         )
@@ -2371,8 +2410,8 @@ def _process_utility_sensor_event_core(
         },
         {
             "option": "Option B: Redundant Standby / Reduced-Load Operation During Inspection",
-            "est_downtime_min": round(prod.estimated_downtime_min * 0.6),
-            "est_cost_exposure": round(total_cost_exposure * 0.75, 0),
+            "est_downtime_min": None,
+            "est_cost_exposure": None,
             "risk": "Medium/High — pressure instability may trigger repeat line trip or scrap",
             "verdict": "Fallback only if standby capacity verified",
         },
@@ -2421,12 +2460,14 @@ def _process_utility_sensor_event_core(
             asset_id=sensor.asset_id,
             line_id=ut_res.affected_lines[0] if ut_res.affected_lines else None,
             employee_id=chosen_cand.employee_id,
+            required_skill_code=req_skill if not plant.is_synthetic else None,
+            requires_loto=need_loto if not plant.is_synthetic else None,
             owner_role="Workforce Coordinator",
             owner_name=_owner_name_for_role(db, "Workforce Coordinator", resolved_plant_id),
             requires_approval=True,
             restricted_action_type=chosen_cand.restricted_action_type,
             recommendation_id=f"REC-{case_code}-2",
-            expected_benefit=f"Provides LOTO-certified {req_skill} coverage",
+            expected_benefit=f"Provides eligible {req_skill} coverage",
             risks_constraints="Requires human approval for overtime/reassignment",
             confidence=0.95,
             status="Pending Approval",
@@ -2575,6 +2616,15 @@ def _process_utility_sensor_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {
+        "status": "case_opened",
+        "case_id": case.id,
+        "case_code": case.case_code,
+        "alarm_id": alarm.id,
+        "priority_score": prio_score,
+        "priority_rank_label": prio_label,
+    }
+    src_ev.result_payload = result
     db.commit()
     _schedule_case_narrative_enrichment(
         case_id=case.id,
@@ -2584,14 +2634,7 @@ def _process_utility_sensor_event_core(
         evidence_context=narrative_ctx,
         fallback_narrative=fallback_narrative,
     )
-    return {
-        "status": "case_opened",
-        "case_id": case.id,
-        "case_code": case.case_code,
-        "alarm_id": alarm.id,
-        "priority_score": prio_score,
-        "priority_rank_label": prio_label,
-    }
+    return result
 
 
 def process_energy_event(
@@ -2654,7 +2697,6 @@ def _process_energy_event_core(
     plant = get_plant(db, plant_id)
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -2671,7 +2713,6 @@ def _process_energy_event_core(
         zone_id=None,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
         payload={"measure_type": measure_type, "line_id": line_id, "asset_id": asset_id, **(source_metadata or {})},
     )
@@ -2686,10 +2727,22 @@ def _process_energy_event_core(
         raise ValueError(f"Asset '{asset_id}' does not belong to plant '{plant_id}'")
     src_ev.zone_id = line.zone_id if line else (asset.zone_id if asset else None)
 
-    local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
-    tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
-    est_kwh = 0.0 if measure_type == "tou_shift" else 160.0
-    est_cost = round(207.0 * (rate * 0.45), 0) if measure_type == "tou_shift" else round(160.0 * rate, 0)
+    evaluation_time = now_utc if plant.is_synthetic else src_ev.received_at_utc
+    if plant.is_synthetic:
+        local_hour = ensure_utc(evaluation_time).astimezone(ZoneInfo(plant.timezone)).hour
+        tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+        est_kwh = 0.0 if measure_type == "tou_shift" else 160.0
+        est_cost = round(207.0 * (rate * 0.45), 0) if measure_type == "tou_shift" else round(160.0 * rate, 0)
+        value_stage = "estimated"
+        benefit = f"Synthetic assumption: {est_kwh} kWh / {sym}{est_cost:,.0f}, pending M&V."
+        estimate_source = f"Synthetic tariff scenario ({tariff_name} {sym}{rate}/kWh)"
+    else:
+        tariff_name, rate = None, None
+        est_kwh, est_cost = None, None
+        value_stage = "unavailable"
+        benefit = "Savings unavailable until a comparable baseline and meter measurements are supplied."
+        estimate_source = "Operator-reported opportunity; quantitative baseline unavailable."
+    confidence = 0.9 if plant.is_synthetic else 0.0
 
     relevant_agents = _route_relevant_agents(
         domain="energy",
@@ -2705,11 +2758,12 @@ def _process_energy_event_core(
         line_ids=[line_id] if line_id else [],
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="energy",
         zone_id=line.zone_id if line else (asset.zone_id if asset else None),
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         if "energy" not in (existing_case.domains_involved or []):
             existing_case.domains_involved = (existing_case.domains_involved or []) + ["energy"]
         corr_action_kind = f"en_{measure_type}"
@@ -2738,13 +2792,13 @@ def _process_energy_event_core(
             case_id=existing_case.id,
             evidence_type="METER",
             source="Energy Analytics",
-            description=f"Estimated opportunity: {est_kwh} kWh / {sym}{est_cost:,.0f} (ESTIMATE — M&V pending)",
+            description=benefit,
             unit="kWh",
             payload={
                 "measure_type": measure_type,
                 "line_id": line_id,
                 "asset_id": asset_id,
-                "est_kwh": est_kwh,
+                "est_kwh": est_kwh, "value_stage": value_stage,
                 "est_cost": est_cost,
                 "currency_code": plant.currency_code,
                 "tariff_name": tariff_name,
@@ -2761,15 +2815,15 @@ def _process_energy_event_core(
                 domain="energy",
                 finding_type=f"ENERGY_{measure_type.upper()}",
                 title=f"Energy opportunity ({measure_type.replace('_', ' ')}) — {line_id or asset_id}",
-                summary=f"Estimated {sym}{est_cost:,.0f} saving for {line_id or asset_id}; comparable M&V window required.",
+                summary=benefit,
                 severity="Medium",
-                confidence=0.9,
+                confidence=confidence,
                 evidence_ids=[ev_corr.evidence_code],
                 metrics={
                     "line_id": line_id,
                     "asset_id": asset_id,
                     "measure_type": measure_type,
-                    "est_kwh": est_kwh,
+                    "est_kwh": est_kwh, "value_stage": value_stage,
                     "est_cost": est_cost,
                     "currency_code": plant.currency_code,
                     "tariff_name": tariff_name,
@@ -2793,7 +2847,7 @@ def _process_energy_event_core(
                 "line_id": line_id,
                 "asset_id": asset_id,
                 "measure_type": measure_type,
-                "est_kwh": est_kwh,
+                "est_kwh": est_kwh, "value_stage": value_stage,
                 "est_cost": est_cost,
             },
         )
@@ -2812,10 +2866,10 @@ def _process_energy_event_core(
                     "id": corr_rec_id,
                     "domain": "energy",
                     "title": f"Execute {measure_type.replace('_', ' ')} on {line_id or asset_id}",
-                    "reason": f"Correlated under {tariff_name} ({sym}{rate}/kWh)",
+                    "reason": estimate_source,
                     "evidence_ids": [ev_corr.evidence_code],
-                    "confidence": 0.9,
-                    "expected_benefit": f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V passes)",
+                    "confidence": confidence,
+                    "expected_benefit": benefit,
                     "risks_constraints": "Schedule/load change requires approval; M&V tracked separately.",
                     "owner_role": "Production Line Supervisor",
                     "owner_name": en_owner,
@@ -2844,9 +2898,9 @@ def _process_energy_event_core(
                 requires_approval=True,
                 restricted_action_type="schedule_change",
                 recommendation_id=corr_rec_id,
-                expected_benefit=f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f}; savings remain unverified until M&V passes",
+                expected_benefit=benefit,
                 risks_constraints="Requires current schedule approval and a comparable post-action M&V window.",
-                confidence=0.9,
+                confidence=confidence,
                 status="Pending Approval",
                 due_utc=corr_deadline,
                 requester_issuer=actor.issuer,
@@ -2883,7 +2937,7 @@ def _process_energy_event_core(
             actor_role="Energy Agent",
             actor_name="Correlation Bus",
             summary=(
-                f"Correlated energy {measure_type} finding ({est_kwh} kWh / {sym}{est_cost:,.0f} estimated) into "
+                f"Correlated energy {measure_type} finding into "
                 f"{existing_case.case_code}: {corr_reason}. "
                 + (
                     f"Action {active_energy_action.action_code} remains active."
@@ -2921,8 +2975,10 @@ def _process_energy_event_core(
             permitted_tools_used=["open_or_correlate_case", "record_evidence", "create_pending_mv_record"],
             summary=f"Correlated energy {measure_type} finding into {existing_case.case_code} ({corr_reason}).",
         )
+        result = {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
@@ -2939,16 +2995,17 @@ def _process_energy_event_core(
         max_urgency_weight=1.1,
         est_downtime_min=0,
         est_cost_exposure=est_cost,
-        confidence=0.9,
-        sources=[f"Tariff schedule ({tariff_name} {sym}{rate}/kWh)", f"Meter boundary ({line_id or asset_id})"],
+        confidence=confidence,
+        sources=[estimate_source, f"Requested scope: {line_id or asset_id}"],
     )
 
     case = IncidentCase(
+        repeat_of_case_id=_find_recent_closed_case_for_asset(db, event=src_ev, tmap=tmap),
         id=case_id,
         case_code=case_code,
         plant_id=plant_id,
         title=f"Energy opportunity ({measure_type.replace('_', ' ')}) — {line_id or asset_id}",
-        cause=f"Energy Agent detected {measure_type} opportunity (estimate pending M&V).",
+        cause=f"Reported energy opportunity: {measure_type}. {benefit}",
         primary_domain="energy",
         domains_involved=relevant_agents,
         affected_zones=[line.zone_id] if line else [],
@@ -2959,10 +3016,12 @@ def _process_energy_event_core(
         priority_score=prio_score,
         priority_rank_label=prio_label,
         priority_breakdown=prio_breakdown,
-        confidence=0.9,
+        confidence=confidence,
         business_impact={
             "currency_code": plant.currency_code,
             "currency_symbol": sym,
+            "energy_value_stage": value_stage,
+            "energy_estimate_basis": estimate_source,
             "estimated_avoidable_kwh": est_kwh,
             "estimated_avoidable": est_cost,
             "estimated_avoidable_cost": est_cost,
@@ -2980,14 +3039,14 @@ def _process_energy_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
 
     ev = create_evidence(
         db,
         case_id=case.id,
         evidence_type="METER",
         source="Energy Analytics",
-        description=f"Estimated opportunity: {est_kwh} kWh / {sym}{est_cost:,.0f} (ESTIMATE — M&V pending)",
+        description=benefit,
         at_utc=now_utc,
     )
     rec_id = f"REC-{case_code}-1"
@@ -2996,10 +3055,10 @@ def _process_energy_event_core(
             "id": rec_id,
             "domain": "energy",
             "title": f"Execute {measure_type.replace('_', ' ')} on {line_id or asset_id}",
-            "reason": f"Tariff/waste opportunity detected under {tariff_name} ({sym}{rate}/kWh)",
+            "reason": estimate_source,
             "evidence_ids": [ev.evidence_code],
-            "confidence": 0.9,
-            "expected_benefit": f"Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V passes)",
+            "confidence": confidence,
+            "expected_benefit": benefit,
             "risks_constraints": "Schedule/load move requires human approval; savings remain Pending until comparable window verified.",
             "owner_role": owner_role,
             "owner_name": owner_name,
@@ -3033,11 +3092,11 @@ def _process_energy_event_core(
             domain="energy",
             finding_type=f"ENERGY_{measure_type.upper()}",
             title=case.title,
-            summary=f"Estimated {sym}{est_cost:,.0f} saving. Requires schedule/crew approval and comparable post-action M&V.",
+            summary=benefit,
             severity="Medium",
-            confidence=0.9,
+            confidence=confidence,
             evidence_ids=[ev.evidence_code],
-            metrics={"est_kwh": est_kwh, "est_cost": est_cost},
+            metrics={"est_kwh": est_kwh, "value_stage": value_stage, "est_cost": est_cost},
             is_deterministic=True,
             created_at_utc=ensure_utc(now_utc),
         )
@@ -3054,7 +3113,7 @@ def _process_energy_event_core(
             "line_id": line_id,
             "asset_id": asset_id,
             "measure_type": measure_type,
-            "est_kwh": est_kwh,
+            "est_kwh": est_kwh, "value_stage": value_stage,
             "est_cost": est_cost,
         },
     )
@@ -3072,9 +3131,9 @@ def _process_energy_event_core(
         requires_approval=True,
         restricted_action_type="schedule_change",
         recommendation_id=rec_id,
-        expected_benefit=f"Est. {est_kwh} kWh / {sym}{est_cost:,.0f}",
+        expected_benefit=benefit,
         risks_constraints="Requires schedule approval & comparable M&V window",
-        confidence=0.9,
+        confidence=confidence,
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,
@@ -3115,7 +3174,7 @@ def _process_energy_event_core(
             "target_roles": [owner_role, "Production Line Supervisor"],
             "severity": "warn",
             "subject": f"[{prio_label}] {case.case_code}: {case.title}",
-            "body": f"Energy opportunity awaiting approval. Estimated {est_kwh} kWh / {sym}{est_cost:,.0f} (unverified until M&V).",
+            "body": f"Energy opportunity awaiting approval. {benefit}",
         },
     )
     recalculate_case_impact_ledger(db, case=case, now_utc=now_utc)
@@ -3164,8 +3223,10 @@ def _process_energy_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    src_ev.result_payload = result
     db.commit()
-    return {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    return result
 
 
 def process_workforce_absence_event(
@@ -3240,7 +3301,6 @@ def _process_workforce_absence_event_core(
         raise ValueError(f"Employee '{employee_id}' is synthetic and cannot be used for live-plant absence processing.")
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -3257,14 +3317,13 @@ def _process_workforce_absence_event_core(
         zone_id=None,
         employee_id=emp.id,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
         payload={
             "employee_id": employee_id,
             "reason": reason,
             "source_system": source_system,
-            "event_ts_utc": ensure_utc(now_utc).isoformat(),
             "planned": planned,
+            "category": category,
             **(source_metadata or {}),
         },
     )
@@ -3344,11 +3403,12 @@ def _process_workforce_absence_event_core(
         line_ids=[emp.line_id] if emp.line_id else [],
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="workforce",
         zone_id=line.zone_id if line else None,
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         abs_rec.case_id = existing_case.id
         existing_case.domains_involved = list(dict.fromkeys([*(existing_case.domains_involved or []), "workforce"]))
         existing_case.affected_zones = list(dict.fromkeys([*(existing_case.affected_zones or []), *([line.zone_id] if line else [])]))
@@ -3378,6 +3438,8 @@ def _process_workforce_absence_event_core(
             (option for option in staffing_risk.get("recommended_options", []) if option.get("option_type") == "vendor_standby_dispatch"),
             None,
         )
+        roster_max_age = (LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS if plant.is_synthetic else
+                          get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
         roster_import_at = db.scalar(
             select(AuditEvent.created_at_utc)
             .where(AuditEvent.plant_id == plant_id, AuditEvent.kind == "workforce_roster_import")
@@ -3390,7 +3452,7 @@ def _process_workforce_absence_event_core(
         )
         roster_fresh = plant.is_synthetic or bool(
             roster_age_seconds is not None
-            and -30 <= roster_age_seconds <= LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+            and -30 <= roster_age_seconds <= roster_max_age
         )
         selected_employee_id = chosen.employee_id if chosen and roster_fresh else None
         estimated_cover_cost = chosen.est_ot_cost if chosen and roster_fresh else None
@@ -3414,7 +3476,7 @@ def _process_workforce_absence_event_core(
                 "event_ts_utc": ensure_utc(now_utc).isoformat(),
                 "roster_import_at_utc": ensure_utc(roster_import_at).isoformat() if roster_import_at else None,
                 "roster_age_seconds": round(roster_age_seconds, 1) if roster_age_seconds is not None else None,
-                "max_roster_age_seconds": LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS,
+                "max_roster_age_seconds": roster_max_age,
                 "required_skill": skill,
                 "eligible_count": len(eligible),
                 "excluded_count": len(excluded),
@@ -3516,6 +3578,8 @@ def _process_workforce_absence_event_core(
                 ),
                 line_id=emp.line_id,
                 employee_id=selected_employee_id,
+                required_skill_code=skill if selected_employee_id and not plant.is_synthetic else None,
+                requires_loto=False if selected_employee_id and not plant.is_synthetic else None,
                 owner_role="Workforce Coordinator",
                 owner_name=_owner_name_for_role(db, "Workforce Coordinator", plant_id),
                 requires_approval=action_requires_approval,
@@ -3713,15 +3777,19 @@ def _process_workforce_absence_event_core(
             case_id=existing_case.id,
             source_event_id=src_ev.id,
         )
+        result = {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
     owner_role = "Workforce Coordinator"
     owner_name = _owner_name_for_role(db, owner_role, plant_id)
     deadline = ensure_utc(now_utc) + timedelta(seconds=exec_sla_s)
-    est_cost = chosen.est_ot_cost if chosen else round(8.0 * plant.overtime_hourly_rate, 0)
+    est_cost = chosen.est_ot_cost if chosen else (round(8.0 * plant.overtime_hourly_rate, 0) if plant.is_synthetic else None)
+
+    cost_description = f"estimated staffing cost {sym}{est_cost:,.0f}" if est_cost is not None else "staffing cost unavailable"
 
     prio_score, prio_label, prio_breakdown = compute_priority_rank(
         plant,
@@ -3771,7 +3839,7 @@ def _process_workforce_absence_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     abs_rec.case_id = case.id
 
     staffing_risk = assess_workforce_staffing_risk(
@@ -3813,7 +3881,7 @@ def _process_workforce_absence_event_core(
             "reason": "; ".join(chosen.reasons) if chosen else f"No eligible {skill} candidate met rest/OT/cert rules",
             "evidence_ids": [ev.evidence_code],
             "confidence": 0.92,
-            "expected_benefit": f"Eliminates staffing gap on {emp.line_id or emp.department} (est. cost {sym}{est_cost:,.0f})",
+            "expected_benefit": f"Eliminates staffing gap on {emp.line_id or emp.department} ({cost_description})",
             "risks_constraints": "Overtime, shift moves, and reassignments require manager approval.",
             "owner_role": owner_role,
             "owner_name": owner_name,
@@ -3835,7 +3903,7 @@ def _process_workforce_absence_event_core(
         {
             "option": "Option B: Run line at reduced crew capacity",
             "est_downtime_min": 15,
-            "est_cost_exposure": round(est_cost * 1.4, 0),
+            "est_cost_exposure": None,
             "risk": "Reduces throughput and delays active orders",
             "verdict": "Fallback",
         },
@@ -3885,6 +3953,8 @@ def _process_workforce_absence_event_core(
         description=case.recommendations[0]["reason"],
         line_id=emp.line_id,
         employee_id=chosen.employee_id if chosen else None,
+        required_skill_code=skill if chosen and not plant.is_synthetic else None,
+        requires_loto=False if chosen and not plant.is_synthetic else None,
         owner_role=owner_role,
         owner_name=owner_name,
         requires_approval=True,
@@ -3981,15 +4051,19 @@ def _process_workforce_absence_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    src_ev.result_payload = result
     db.commit()
-    return {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    return result
 
 
 def _infer_workforce_skill_for_employee(db: Session, emp: Employee, plant_id: str) -> str:
     emp_skill_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id == emp.id)).all()
-    primary = next((s.skill_name for s in emp_skill_rows if s.skill_name != "LOTO"), None)
+    primary = next((canonical_skill_code(s.skill_name) for s in emp_skill_rows if canonical_skill_code(s.skill_name) != "LOTO"), None)
     if primary:
         return primary
+    if not get_plant(db, plant_id).is_synthetic:
+        raise MissingPlantConfiguration(plant_id, f"employee_skill:{emp.id}")
     if emp.line_id == "LN-A":
         return "CNC Operation"
     if emp.line_id == "LN-B":
@@ -4146,7 +4220,7 @@ def _process_workforce_change_event_core(
 
     # 1. Serialize source sequence and idempotency checks before workforce state mutation.
     source_id = payload.source_id or req_source
-    _acquire_xact_lock(db, "source_event", f"{plant_id}:{payload.idempotency_key}")
+    _acquire_xact_lock(db, "source_event", f"{plant_id}:workforce:{payload.idempotency_key}")
     if payload.source_sequence is not None:
         _acquire_xact_lock(db, "source_stream", f"{plant_id}:workforce:{source_id}")
     prior_ev = db.scalar(
@@ -4155,7 +4229,7 @@ def _process_workforce_change_event_core(
             SourceEvent.plant_id == plant_id,
             SourceEvent.idempotency_key == payload.idempotency_key,
             SourceEvent.source_domain == "workforce",
-            SourceEvent.dedupe_status.in_(["accepted", "stale_rejected"]),
+            SourceEvent.claims_idempotency_key.is_(True),
         )
         .order_by(desc(SourceEvent.occurred_at_utc))
     )
@@ -4426,6 +4500,7 @@ def _process_workforce_change_event_core(
             occurred_at_utc=event_ts,
             quality_status="stale",
             dedupe_status="stale_rejected",
+            claims_idempotency_key=True,
             payload={
                 "event_type": payload.event_type,
                 "employee_id": payload.employee_id,
@@ -4681,6 +4756,7 @@ def _process_workforce_change_event_core(
         occurred_at_utc=event_ts,
         quality_status="good",
         dedupe_status="accepted",
+        claims_idempotency_key=True,
         payload=src_payload,
         config_version=plant.config_version,
         is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
@@ -5138,9 +5214,15 @@ def _process_workforce_change_event_core(
     eff_skill = (
         _infer_workforce_skill_for_employee(db, emp, plant_id)
         if emp is not None
-        else ("Press Operation" if plant_id == "PL-02" else "CNC Operation")
+        else (
+            ("Press Operation" if plant_id == "PL-02" else "CNC Operation")
+            if plant.is_synthetic
+            else canonical_skill_code(vendor.specialty or "") if vendor is not None else ""
+        )
     )
-    need_loto = eff_skill in {"Compressor Maintenance", "Electrical", "Electrical Diagnostics", "LOTO"}
+    if not eff_skill:
+        raise MissingPlantConfiguration(plant_id, "workforce_vendor_coverage_skill")
+    need_loto = plant.is_synthetic and eff_skill in {"Compressor Maintenance", "Electrical", "Electrical Diagnostics", "LOTO"}
     eligible, excluded = evaluate_workforce_candidates(
         db,
         required_skill=eff_skill,
@@ -5180,11 +5262,12 @@ def _process_workforce_change_event_core(
         line_ids=affected_lines,
         now_utc=event_ts,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="workforce",
         zone_id=correlation_zone_id,
     )
     if existing_case:
-        src_ev.case_id = existing_case.id
+        _link_case_source_event(existing_case, src_ev)
         if abs_rec is not None:
             abs_rec.case_id = existing_case.id
         if "workforce" not in (existing_case.domains_involved or []):
@@ -5283,11 +5366,13 @@ def _process_workforce_change_event_core(
     shortfall = max(1, int(coverage.get("max_shortfall") or 0))
     est_cost = (
         chosen.est_ot_cost
-        if chosen and chosen.est_ot_cost > 0
-        else round(8.0 * plant.overtime_hourly_rate * shortfall, 0)
+        if chosen
+        else (round(8.0 * plant.overtime_hourly_rate * shortfall, 0) if plant.is_synthetic else None)
     )
     out_loss_uph = round((line_obj.rated_uph * 0.25) if line_obj else 0.0, 1)
     severity = "High" if (shortfall >= 2 or staffing_risk["risk_level"] == "high" or (vendor_impact and vendor_impact["deactivated_with_crew"])) else "Medium"
+
+    cost_description = f"estimated staffing cost {sym}{est_cost:,.0f}" if est_cost is not None else "staffing cost unavailable"
 
     prio_score, prio_label, prio_breakdown = compute_priority_rank(
         plant,
@@ -5345,7 +5430,7 @@ def _process_workforce_change_event_core(
     )
     db.add(case)
     db.flush()
-    src_ev.case_id = case.id
+    _link_case_source_event(case, src_ev)
     if abs_rec is not None:
         abs_rec.case_id = case.id
 
@@ -5386,7 +5471,7 @@ def _process_workforce_change_event_core(
                 "reason": "; ".join(chosen.reasons),
                 "evidence_ids": [ev.evidence_code],
                 "confidence": 0.91,
-                "expected_benefit": f"Restores crew coverage on {primary_line or primary_shift} (est. cost {sym}{est_cost:,.0f})",
+                "expected_benefit": f"Restores crew coverage on {primary_line or primary_shift} ({cost_description})",
                 "risks_constraints": "Advisory only — overtime, shift moves, and reassignments require human approval; no HRMS write.",
                 "owner_role": owner_role,
                 "owner_name": owner_name,
@@ -5469,7 +5554,7 @@ def _process_workforce_change_event_core(
         {
             "option": "Option B: Run affected line at reduced crew capacity",
             "est_downtime_min": 20 * shortfall,
-            "est_cost_exposure": round(est_cost * 1.4, 0),
+            "est_cost_exposure": None,
             "risk": "Output slowdown & SLA slip on active production orders",
             "verdict": "Fallback",
         },
@@ -5521,6 +5606,8 @@ def _process_workforce_change_event_core(
         description=case.recommendations[0]["reason"],
         line_id=primary_line,
         employee_id=chosen.employee_id if chosen else None,
+        required_skill_code=eff_skill if chosen and not plant.is_synthetic else None,
+        requires_loto=need_loto if chosen and not plant.is_synthetic else None,
         owner_role=owner_role,
         owner_name=owner_name,
         requires_approval=True,
@@ -5715,7 +5802,6 @@ def _open_ehs_human_case_core(
         raise ValueError(f"Zone '{zone_id}' not found in plant '{plant_id}'")
 
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
     exec_sla_s = int(get_num_config(tmap, "sla_execution", 3600.0))
@@ -5732,14 +5818,16 @@ def _open_ehs_human_case_core(
         zone_id=zone_id,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
-        payload={"incident_type": incident_type, "severity": severity, **(source_metadata or {})},
+        payload={"incident_type": incident_type, "severity": severity, "zone_id": zone_id, "description": description, **(source_metadata or {})},
     )
     if dup_resp is not None and dup_resp.get("case_id"):
         existing = db.get(IncidentCase, dup_resp["case_id"])
         if existing:
             return existing
+
+    if src_ev is None:
+        raise ValueError("EHS source event was rejected.")
 
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     case, correlation_reason = _find_correlatable_case(
@@ -5751,6 +5839,7 @@ def _open_ehs_human_case_core(
         exact_zone_only=True,
         now_utc=now_utc,
         corr_window_s=corr_s,
+        is_synthetic=src_ev.is_synthetic,
         source_domain="ehs",
     )
     is_correlated = case is not None
@@ -5832,7 +5921,7 @@ def _open_ehs_human_case_core(
         case.confidence = max(case.confidence or 0.0, 0.95)
     db.flush()
     if src_ev:
-        src_ev.case_id = case.id
+        _link_case_source_event(case, src_ev)
 
     inc, ev = create_human_reported_ehs_incident(
         db,
@@ -6749,6 +6838,8 @@ def record_work_action(
         _assert_live_action_assignee_eligible(db, action=action, case=case, now_utc=now_utc)
         action.status = "In Progress"
         action.started_at_utc = action.started_at_utc or ensure_utc(now_utc)
+        action.started_by_issuer = actor.issuer
+        action.started_by_subject = actor.subject
         notes = list(action.notes or [])
         notes.append({"ts_utc": ensure_utc(now_utc).isoformat(), "role": actor.role, "text": note or "Work started under LOTO."})
         action.notes = notes
@@ -6779,6 +6870,8 @@ def record_work_action(
             raise ValueError(f"Cannot complete action in status '{action.status}'; start it first.")
         action.status = "Completed"
         action.completed_at_utc = ensure_utc(now_utc)
+        action.completed_by_issuer = actor.issuer
+        action.completed_by_subject = actor.subject
         commitment = db.scalar(
             select(ActionCommitment).where(ActionCommitment.work_action_id == action.id)
         )
@@ -6917,20 +7010,39 @@ def _run_recovery_verification_core(
     source_event_id: str | None = None,
     run_started_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    case = db.get(IncidentCase, case_id)
+    case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id).with_for_update())
     if not case or (plant_id and case.plant_id != plant_id):
         raise ValueError("Case not found")
 
+    if case.status == "Closed":
+        return {"status": "Closed", "duplicate": True, "case_id": case.id}
     run_started_utc = run_started_utc or utcnow()
+    live = not case.is_synthetic
     tmap = get_threshold_map(db, case.plant_id)
     max_retries = int(get_num_config(tmap, "max_verification_retries", 2.0))
+    window = None
+    if live:
+        if case.plant_head_hold:
+            return {"status": case.status, "deferred": "plant_manager_hold", "case_id": case.id}
+        now_utc = ensure_utc(run_started_utc)
+        min_interval = get_num_config(tmap, "recovery_min_check_interval_seconds", 0)
+        latest_check = db.scalar(select(func.max(VerificationRecord.verified_at_utc)).where(
+            VerificationRecord.case_id == case.id,
+        ))
+        if latest_check and (now_utc - ensure_utc(latest_check)).total_seconds() < min_interval:
+            return {"status": case.status, "deferred": "verification_rate_limited", "case_id": case.id}
+        window = db.scalar(select(RecoveryVerificationWindow).where(
+            RecoveryVerificationWindow.case_id == case.id, RecoveryVerificationWindow.status == "observing",
+        ))
 
     case.verification_attempts += 1
     att = case.verification_attempts
 
     ut_ok, ut_stale_blocked, ut_checks, ut_expl = (
-        verify_equipment_recovery(db, case.affected_assets or [], now_utc, case.plant_id)
-        if "utilities" in (case.domains_involved or []) or case.affected_assets
+        verify_equipment_recovery(db, case.affected_assets or [], now_utc, case.plant_id, clear_alarm_state=not live)
+        if case.primary_domain == "utilities" or db.scalar(select(Alarm.id).where(
+            Alarm.plant_id == case.plant_id, Alarm.case_id == case.id,
+        ).limit(1)) or (not live and ("utilities" in (case.domains_involved or []) or case.affected_assets))
         else (True, False, [{"name": "No utility equipment attached", "ok": True, "detail": "N/A"}], "Not applicable")
     )
     case.equipment_recovered = ut_ok
@@ -6948,7 +7060,7 @@ def _run_recovery_verification_core(
         )
     )
 
-    prod_ok, prod_checks, next_inv = verify_production_recovery(db, case.affected_lines or [], case.plant_id)
+    prod_ok, prod_checks, next_inv = verify_production_recovery(db, case.affected_lines or [], case.plant_id, now_utc=now_utc)
     case.production_recovered = prod_ok
     case.next_investigation = next_inv if (ut_ok and not prod_ok) else None
     db.add(
@@ -7092,7 +7204,77 @@ def _run_recovery_verification_core(
             )
         )
 
-    if ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok:
+    live_recovery_passed = not live
+    live_relapse = False
+    if live:
+        energy_evidence_ok = True
+        if case.primary_domain == "energy":
+            energy_rows = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
+            energy_evidence_ok = bool(energy_rows) and all(row.quality_passed for row in energy_rows)
+        can_start = ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok and energy_evidence_ok
+        evidence_checks = [
+            {"name": "Equipment", "ok": ut_ok}, {"name": "Production", "ok": prod_ok},
+            {"name": "Workforce", "ok": wf_ok}, {"name": "EHS", "ok": ehs_ok},
+            {"name": "Required actions", "ok": actions_ok},
+            {"name": "Energy measurement basis", "ok": energy_evidence_ok},
+        ]
+        if window and case.last_event_at_utc and ensure_utc(case.last_event_at_utc) > window.started_at_utc:
+            window.status = "superseded"
+            window.ended_at_utc = now_utc
+            window.last_checked_at_utc = now_utc
+            window.checks = [{"name": "New linked evidence", "ok": False, "reason": "reassessment_required"}]
+            db.flush()
+            window = None
+        if window is None and can_start:
+            hold = get_num_config(tmap, "recovery_hold_seconds", 0)
+            max_gap = int(get_num_config(tmap, "recovery_max_observation_gap_seconds", 0))
+            if max_gap >= hold:
+                raise MissingPlantConfiguration(case.plant_id, "recovery_max_observation_gap_seconds")
+            window = RecoveryVerificationWindow(
+                id=str(uuid.uuid4()), plant_id=case.plant_id, case_id=case.id, status="observing",
+                started_at_utc=now_utc, target_at_utc=now_utc + timedelta(seconds=hold),
+                last_checked_at_utc=now_utc, max_gap_seconds=max_gap, checks=evidence_checks,
+            )
+            db.add(window)
+        elif window is not None:
+            history = assess_recovery_history(db, case, window, end=now_utc)
+            window.last_checked_at_utc = now_utc
+            window.checks = [*evidence_checks, *history]
+            live_relapse = any(check.get("reason") == "relapse" for check in history) and actions_ok
+            if live_relapse:
+                window.status = "relapsed"
+                window.ended_at_utc = now_utc
+            elif now_utc >= ensure_utc(window.target_at_utc):
+                live_recovery_passed = can_start and all(check["ok"] for check in history)
+                window.status = "passed" if live_recovery_passed else "blocked"
+                window.ended_at_utc = now_utc
+        if not live_recovery_passed and not live_relapse:
+            observing = window is not None and window.status == "observing"
+            desired = "Verifying" if observing else "Pending Verification"
+            if case.status != desired:
+                append_case_event(
+                    db, case, event_kind="recovery_window_observing" if observing else "recovery_window_blocked",
+                    to_status=desired, actor_role="Verification Orchestrator", actor_name=actor.actor_name,
+                    summary="Recovery evidence must pass the live hold window before closure.",
+                    details={"window_id": window.id if window else None, "checks": evidence_checks}, at_utc=now_utc,
+                )
+            db.commit()
+            return {"status": case.status, "verification_window_id": window.id if window else None,
+                    "checks": window.checks if window else evidence_checks}
+        if live_relapse:
+            # Re-enter the established failure flow once for the completed window.
+            ut_ok = False
+            ut_stale_blocked = False
+            ut_expl = "A fresh observation recorded a relapse in the live recovery window."
+
+    if ut_ok and prod_ok and ehs_ok and wf_ok and actions_ok and live_recovery_passed:
+        if live:
+            alarms = db.scalars(select(Alarm).where(
+                Alarm.plant_id == case.plant_id, Alarm.case_id == case.id, Alarm.state == "Active",
+            )).all()
+            for alarm in alarms:
+                alarm.state = "Cleared"
+                alarm.cleared_at_utc = now_utc
         for recheck_act in db.scalars(
             select(WorkAction).where(
                 WorkAction.case_id == case.id,
@@ -7337,6 +7519,8 @@ def _run_recovery_verification_core(
                     restricted_action_type=last_act.restricted_action_type,
                     status="Pending Approval" if last_act.requires_approval else "Assigned",
                     retry_count=last_act.retry_count + 1,
+                    required_skill_code=last_act.required_skill_code,
+                    requires_loto=last_act.requires_loto,
                     created_at_utc=ensure_utc(now_utc),
                 )
             db.add(retry)
@@ -7429,10 +7613,12 @@ def _run_recovery_verification_core(
 def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[str, Any]:
     """Aggregate plant-level operational and business value metrics, separating estimates from verified M&V."""
     plant = get_plant(db, plant_id)
-    cases = db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+    now_utc = utcnow()
+    all_cases = db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+    cases = [case for case in all_cases if case.is_synthetic == plant.is_synthetic]
     case_provenance = {
-        "synthetic": sum(bool(case.is_synthetic) for case in cases),
-        "live": sum(not bool(case.is_synthetic) for case in cases),
+        "synthetic": sum(bool(case.is_synthetic) for case in all_cases),
+        "live": sum(not bool(case.is_synthetic) for case in all_cases),
     }
     source_event_provenance = {"synthetic": 0, "live": 0}
     for is_synthetic, count in db.execute(
@@ -7456,45 +7642,52 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
     ]
     mttr_s = round(sum(res_times) / len(res_times), 1) if res_times else None
 
-    open_exposure = sum(
-        float((c.business_impact or {}).get("estimated_total_exposure", 0.0)) for c in open_cases
-    )
-    open_output_loss_uph = sum(
-        float((c.business_impact or {}).get("output_loss_uph", 0.0)) for c in open_cases
-    )
-    est_downtime_min = sum(
-        float((c.business_impact or {}).get("estimated_downtime_min", 0.0)) for c in cases
-    )
+    def case_metric(records, key, digits):
+        values = [case.business_impact[key] for case in records
+                  if (case.business_impact or {}).get(key) is not None]
+        return round(sum(float(value) for value in values), digits) if values else None
+
+    open_exposure = case_metric(open_cases, "estimated_total_exposure", 0)
+    open_output_loss_uph = case_metric(open_cases, "output_loss_uph", 1)
+    est_downtime_min = case_metric(cases, "estimated_downtime_min", 1)
 
     case_ids = [c.id for c in cases]
     actions = db.scalars(select(WorkAction).where(WorkAction.case_id.in_(case_ids))).all() if case_ids else []
     completed_acts = sum(1 for a in actions if a.status == "Completed")
-    action_completion_pct = round((completed_acts / len(actions)) * 100.0, 1) if actions else 100.0
+    action_completion_pct = round((completed_acts / len(actions)) * 100.0, 1) if actions else None
 
     verifs = db.scalars(select(VerificationRecord).where(VerificationRecord.case_id.in_(case_ids))).all() if case_ids else []
     passed_verifs = sum(1 for v in verifs if v.status == "Passed")
-    verif_pass_pct = round((passed_verifs / len(verifs)) * 100.0, 1) if verifs else 100.0
+    verif_pass_pct = round((passed_verifs / len(verifs)) * 100.0, 1) if verifs else None
 
     mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id.in_(case_ids))).all() if case_ids else []
-    verified_kwh = sum(m.measured_savings_kwh or 0.0 for m in mvs if m.status == "Verified")
-    verified_cost = sum(m.measured_savings or 0.0 for m in mvs if m.status == "Verified")
-    estimated_pending_kwh = sum(m.est_kwh for m in mvs if m.status == "Pending")
-    estimated_pending_cost = sum(m.est_cost for m in mvs if m.status == "Pending")
+    verified_energy = [mv.measured_savings_kwh for mv in mvs
+                       if mv.status == "Verified" and mv.measured_savings_kwh is not None]
+    verified_costs = [mv.measured_savings for mv in mvs
+                      if mv.status == "Verified" and mv.measured_savings is not None]
+    pending_energy = [mv.est_kwh for mv in mvs if mv.status == "Pending" and mv.est_kwh is not None]
+    pending_costs = [mv.est_cost for mv in mvs if mv.status == "Pending" and mv.est_cost is not None]
+    estimated_pending_kwh = sum(pending_energy) if pending_energy else None
+    estimated_pending_cost = sum(pending_costs) if pending_costs else None
     rejected_mv_count = sum(1 for m in mvs if m.status == "Rejected")
     verified_mv_count = sum(1 for m in mvs if m.status == "Verified")
     pending_mv_count = sum(1 for m in mvs if m.status == "Pending")
     evidence_count = len(db.scalars(select(EvidenceRef.id).where(EvidenceRef.case_id.in_(case_ids))).all()) if case_ids else 0
 
-    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()
-    total_kw = sum(l.current_kw for l in lines)
+    lines = db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id, ProductionLine.is_synthetic == plant.is_synthetic)).all()
+    total_kw = sum(l.current_kw for l in lines) if lines and all(l.current_kw is not None for l in lines) else None
     total_uph = sum(l.units_per_hour_actual for l in lines)
-    sec_now = round(total_kw / total_uph, 3) if total_uph > 0 else None
-    tariff_name, rate = current_tariff_rate(db, 10, plant_id)
-    cost_per_unit = round(sec_now * rate, 2) if sec_now is not None else None
+    sec_now = round(total_kw / total_uph, 3) if total_kw is not None and total_uph > 0 else None
+    local_hour = now_utc.astimezone(ZoneInfo(plant.timezone)).hour
+    try:
+        tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
+    except MissingPlantConfiguration:
+        tariff_name, rate = None, None
+    cost_per_unit = round(sec_now * rate, 2) if sec_now is not None and rate is not None else None
 
     # Backfill missing ledger entries (or legacy pre-timestamps/obsolete-EHS entries) idempotently, then aggregate via SQL
     existing_ledger_cases = set(
-        db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id).distinct()).all()
+        db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic).distinct()).all()
     )
     stale_legacy_cases = set(
         db.scalars(
@@ -7544,7 +7737,7 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
             ).label("fin_sum"),
             func.coalesce(func.sum(sa_case((CaseImpactEntry.financial_value.is_(None), 1), else_=0)), 0).label("no_cost_cnt"),
         )
-        .where(CaseImpactEntry.plant_id == plant_id)
+        .where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic)
         .group_by(family_expr, CaseImpactEntry.unit, CaseImpactEntry.value_stage)
     ).all()
 
@@ -7592,7 +7785,7 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
 
     ledger_summary = {
         "distinct_cases_covered": len(
-            set(db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id).distinct()).all())
+            set(db.scalars(select(CaseImpactEntry.case_id).where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic == plant.is_synthetic).distinct()).all())
         ),
         "counts_by_stage": counts_by_stage,
         "physical_measures_by_unit_and_stage": {
@@ -7628,19 +7821,19 @@ def compute_plant_value_summary(db: Session, plant_id: str = "PL-01") -> dict[st
         "currency_symbol": plant.currency_symbol,
         "unit_system": plant.unit_system,
         "timezone": plant.timezone,
-        "open_risk_exposure": round(open_exposure, 0),
-        "open_output_loss_uph": round(open_output_loss_uph, 1),
+        "open_risk_exposure": open_exposure,
+        "open_output_loss_uph": open_output_loss_uph,
         "mtta_seconds": mtta_s,
         "mttr_seconds": mttr_s,
-        "cumulative_est_downtime_min": round(est_downtime_min, 1),
+        "cumulative_est_downtime_min": est_downtime_min,
         "factory_sec_kwh_per_unit": sec_now,
         "energy_cost_per_unit": cost_per_unit,
         "action_completion_pct": action_completion_pct,
         "verification_pass_pct": verif_pass_pct,
-        "verified_savings_kwh": round(verified_kwh, 1),
-        "verified_savings_cost": round(verified_cost, 0),
-        "estimated_pending_kwh": round(estimated_pending_kwh, 1),
-        "estimated_pending_cost": round(estimated_pending_cost, 0),
+        "verified_savings_kwh": round(sum(verified_energy), 1) if verified_energy else None,
+        "verified_savings_cost": round(sum(verified_costs), 0) if verified_costs else None,
+        "estimated_pending_kwh": round(estimated_pending_kwh, 1) if estimated_pending_kwh is not None else None,
+        "estimated_pending_cost": round(estimated_pending_cost, 0) if estimated_pending_cost is not None else None,
         "impact_ledger": ledger_summary,
         "provenance": {
             "cases_by_source": case_provenance,
@@ -7820,7 +8013,7 @@ def _generate_shift_handover_core(
 
     ho = ShiftHandover(
         id=str(uuid.uuid4()),
-        handover_code=next_prefixed_code(db, ShiftHandover.handover_code, "HO-", 101),
+        handover_code=next_prefixed_code(db, "HO-"),
         plant_id=plant_id,
         from_shift=cur_sh,
         to_shift=next_sh,

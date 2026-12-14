@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,9 +11,19 @@ from app.db.base import Base
 
 class IncidentCase(Base):
     __tablename__ = "incident_cases"
+    __table_args__ = (
+        UniqueConstraint("plant_id", "id", name="uq_incident_cases_plant_id_id"),
+        ForeignKeyConstraint(
+            ["plant_id", "repeat_of_case_id"], ["incident_cases.plant_id", "incident_cases.id"],
+            name="fk_incident_cases_repeat_same_plant",
+        ),
+        Index("ix_incident_cases_plant_last_event", "plant_id", "last_event_at_utc"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     case_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    last_event_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    repeat_of_case_id: Mapped[str | None] = mapped_column(String(36))
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     cause: Mapped[str] = mapped_column(Text, default="Under deterministic investigation")
@@ -162,6 +172,8 @@ class WorkAction(Base):
     asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     line_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     employee_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    required_skill_code: Mapped[str | None] = mapped_column(String(64))
+    requires_loto: Mapped[bool | None] = mapped_column(Boolean)
     owner_role: Mapped[str] = mapped_column(String(64), nullable=False)
     owner_name: Mapped[str] = mapped_column(String(120), nullable=False)
     requested_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -182,6 +194,10 @@ class WorkAction(Base):
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     started_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_by_issuer: Mapped[str | None] = mapped_column(String(255))
+    started_by_subject: Mapped[str | None] = mapped_column(String(255))
+    completed_by_issuer: Mapped[str | None] = mapped_column(String(255))
+    completed_by_subject: Mapped[str | None] = mapped_column(String(255))
     due_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -273,8 +289,8 @@ class EnergyBaselineMv(Base):
     asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     measure_type: Mapped[str] = mapped_column(String(48), nullable=False)  # standby_cut, air_leak_repair, tou_shift, pf_correction
     meter_boundary_id: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    est_kwh: Mapped[float] = mapped_column(Float, default=0.0)
-    est_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    est_kwh: Mapped[float | None] = mapped_column(Float)
+    est_cost: Mapped[float | None] = mapped_column(Float)
     baseline_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
     baseline_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     post_action_kwh: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -390,3 +406,21 @@ class AgentExecutionRun(Base):
     retry_or_fallback_outcome: Mapped[str | None] = mapped_column(String(96), nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class RecoveryVerificationWindow(Base):
+    __tablename__ = "recovery_verification_windows"
+    __table_args__ = (
+        Index("uq_recovery_window_active", "case_id", unique=True, postgresql_where=text("status = 'observing'")),
+        Index("ix_recovery_windows_case_start", "case_id", "started_at_utc"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id", ondelete="CASCADE"), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    started_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    target_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_checked_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ended_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    max_gap_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    checks: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)

@@ -95,7 +95,8 @@ BEGIN
 END
 $$;
 
-GRANT CONNECT ON DATABASE smartplant TO smartplant_migrator, smartplant_api, smartplant_worker;
+SELECT format('GRANT CONNECT ON DATABASE %I TO smartplant_migrator, smartplant_api, smartplant_worker', current_database())
+\gexec
 SELECT format('GRANT smartplant_migrator TO %I', current_user)
 WHERE NOT (SELECT had_migrator_membership FROM _smartplant_role_setup_state)
 \gexec
@@ -141,7 +142,7 @@ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
         AND extension_member.deptype = 'e'
   )
 \gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON SEQUENCE %I.%I TO smartplant_api, smartplant_worker', n.nspname, c.relname)
+SELECT format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO smartplant_api, smartplant_worker', n.nspname, c.relname)
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relkind = 'S'
   AND NOT EXISTS (
@@ -155,7 +156,9 @@ WHERE n.nspname = 'public' AND c.relkind = 'S'
 ALTER DEFAULT PRIVILEGES FOR ROLE smartplant_migrator IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO smartplant_api, smartplant_worker;
 ALTER DEFAULT PRIVILEGES FOR ROLE smartplant_migrator IN SCHEMA public
-    GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO smartplant_api, smartplant_worker;
+    GRANT USAGE, SELECT ON SEQUENCES TO smartplant_api, smartplant_worker;
+ALTER DEFAULT PRIVILEGES FOR ROLE smartplant_migrator IN SCHEMA public
+    REVOKE UPDATE ON SEQUENCES FROM smartplant_api, smartplant_worker;
 SELECT format('REVOKE smartplant_migrator FROM %I', current_user)
 WHERE NOT (SELECT had_migrator_membership FROM _smartplant_role_setup_state)
 \gexec

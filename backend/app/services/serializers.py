@@ -21,6 +21,7 @@ from app.models import (
     ProductionOrder,
     UtilityAsset,
     VerificationRecord,
+    RecoveryVerificationWindow,
     WorkAction,
     WorkforceCandidateEval,
 )
@@ -70,6 +71,8 @@ def serialize_case_summary(
         "next_investigation": c.next_investigation,
         "is_emergency": c.is_emergency,
         "opened_at_utc": c.opened_at_utc.isoformat(),
+        "last_event_at_utc": c.last_event_at_utc.isoformat() if c.last_event_at_utc else None,
+        "repeat_of_case_id": c.repeat_of_case_id,
         "opened_at_local": to_plant_local_iso(c.opened_at_utc, tz),
         "closed_at_local": to_plant_local_iso(c.closed_at_utc, tz),
         "config_version": c.config_version,
@@ -159,6 +162,16 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
     data["plant_name"] = plant.name if plant else c.plant_id
     data["plant_timezone"] = tz
     data["agent_tools_policy"] = AGENT_TOOLS_POLICY
+    window = db.scalar(select(RecoveryVerificationWindow).where(
+        RecoveryVerificationWindow.plant_id == c.plant_id, RecoveryVerificationWindow.case_id == c.id,
+    ).order_by(desc(RecoveryVerificationWindow.started_at_utc), RecoveryVerificationWindow.id).limit(1))
+    data["recovery_window"] = {
+        "id": window.id, "status": window.status,
+        "started_at_utc": window.started_at_utc.isoformat(), "target_at_utc": window.target_at_utc.isoformat(),
+        "last_checked_at_utc": window.last_checked_at_utc.isoformat(),
+        "ended_at_utc": window.ended_at_utc.isoformat() if window.ended_at_utc else None,
+        "max_gap_seconds": window.max_gap_seconds, "checks": window.checks,
+    } if window else None
     data["plant_memory"] = {
         "mode": "closed_case_and_plant_SOP_retrieval",
         "advisory_only": True,

@@ -26,6 +26,9 @@ from app.models import (
 from app.seed.seeder import reset_runtime_state
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.agents.energy_agent import create_pending_mv_record, evaluate_energy_mv
+from app.services.config_service import get_downstream_impact_map
+from app.schemas.api import ProductionContextEventRequest
+from app.services.production_ingest import ingest_production_context_event
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     acknowledge_case,
@@ -139,6 +142,23 @@ def _approve_synthetic_pending_actions(
             actor=ActorContext("Plant Manager", "Synthetic Scenario Approver", plant_id),
             now_utc=now_utc,
             plant_id=plant_id,
+        )
+
+
+def _complete_synthetic_action(
+    db: Session, *, action: WorkAction, plant_id: str, now_utc: datetime,
+    note: str, evidence_desc: str | None = None,
+) -> None:
+    plant = db.get(Plant, plant_id)
+    if not plant or not plant.is_synthetic:
+        raise ValueError("Replay execution requires a synthetic plant.")
+    role = "Workforce Coordinator" if action.domain == "workforce" else "Production Line Supervisor"
+    actor = ActorContext(role, f"Synthetic Scenario {role}", plant_id)
+    for operation in ("start", "complete"):
+        record_work_action(
+            db, action_id=action.id, operation=operation, actor=actor, plant_id=plant_id,
+            now_utc=now_utc, note=f"Synthetic replay: {note}",
+            evidence_desc=f"Synthetic replay: {evidence_desc or note}",
         )
 
 
@@ -283,6 +303,24 @@ def _plant_unmetered_asset(plant_id: str) -> str:
     if plant_id == "PL-03":
         return "P3-AC-02"
     return "AC-02"
+
+
+def _replay_mes_state(db: Session, sim: SimulationRun, line_ids: list[str], running: bool, at: datetime) -> None:
+    for line_id in line_ids:
+        line = db.get(ProductionLine, line_id)
+        if not line or line.plant_id != sim.plant_id or not line.is_synthetic:
+            raise ValueError("Scenario line must belong to the synthetic plant.")
+        status = "running" if running else "stopped"
+        ingest_production_context_event(
+            db, plant_id=sim.plant_id, synthetic_replay=True,
+            actor=ActorContext("Production Line Supervisor", "Synthetic MES replay", sim.plant_id),
+            body=ProductionContextEventRequest(
+                source_id="synthetic_replay", source_ts_utc=at, line_id=line_id,
+                idempotency_key=f"sim-mes:{sim.scenario_key}:{sim.step_index}:{line_id}:{status}:{at.timestamp()}",
+                status=status, units_per_hour_actual=line.rated_uph if running else 0,
+                output_factor=float(running), status_reason=f"Synthetic MES scenario: {status}",
+            ),
+        )
 
 
 def _push_readings(
@@ -564,6 +602,11 @@ def _step_replay_core(
     step_case_id: str | None = None
     outcome: dict[str, Any] = {"plant_id": plant_id, "scenario_key": key, "step_executed": step, "details": {}}
 
+    if step == 0 and key != "normal_operation":
+        tag = db.get(TagMapping, comp_sensor)
+        lines = get_downstream_impact_map(db, tag.asset_id, plant_id)["lines"]
+        _replay_mes_state(db, sim, lines, False, now)
+
     if key == "normal_operation":
         now = _push_readings(db, comp_sensor, [7.2, 7.18, 7.21], now, step_s=2)
         res = process_utility_sensor_event(
@@ -615,12 +658,10 @@ def _step_replay_core(
                         plant_id=plant_id,
                     )
                 for act in _assigned_actions_in_dependency_order(db, case.id):
-                    record_work_action(
+                    _complete_synthetic_action(
                         db,
-                        action_id=act.id,
-                        operation="complete",
+                        action=act,
                         note="Replaced leaking coupling seal on compressor header under LOTO.",
-                        actor=ActorContext("Production Line Supervisor", "Divya Das"),
                         now_utc=now + timedelta(seconds=120),
                         evidence_desc="LOTO tag cleared + coupling pressure test passed",
                         plant_id=plant_id,
@@ -636,15 +677,8 @@ def _step_replay_core(
             step_case_id = case.id if case else None
             # Push 25s of stable good pressure and restore affected lines
             now = _push_readings(db, comp_sensor, [7.15] * 6, now, step_s=5)
-            for lid in (case.affected_lines or []) if case else []:
-                line = db.get(ProductionLine, lid)
-                if line and line.is_synthetic:
-                    line.status = "running"
-                    line.output_factor = 1.0
-                    line.units_per_hour_actual = line.rated_uph
-                    line.current_kw = round(line.base_kw * 0.74, 2)
-                    line.status_reason = None
-            db.flush()
+            if case:
+                _replay_mes_state(db, sim, case.affected_lines or [], True, now)
             ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id) if case else {}
             sim.sim_time_utc = now + timedelta(seconds=30)
             sim.step_index = 3
@@ -702,7 +736,7 @@ def _step_replay_core(
             if case:
                 _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: inspection", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in _assigned_actions_in_dependency_order(db, case.id):
-                    record_work_action(db, action_id=act.id, operation="complete", note="Repair logged", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
+                    _complete_synthetic_action(db, action=act, note="Repair logged", now_utc=now + timedelta(seconds=40), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Case opened & repair logged; preparing stale telemetry check.")
@@ -768,7 +802,7 @@ def _step_replay_core(
             if case:
                 _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: repair", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in _assigned_actions_in_dependency_order(db, case.id):
-                    record_work_action(db, action_id=act.id, operation="complete", note="Tightened valve; awaiting check", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
+                    _complete_synthetic_action(db, action=act, note="Tightened valve; awaiting check", now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Repair completed while compressor pressure stays low (5.3 bar).")
@@ -795,7 +829,7 @@ def _step_replay_core(
             if case:
                 _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval: isolation and repair", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in _assigned_actions_in_dependency_order(db, case.id):
-                    record_work_action(db, action_id=act.id, operation="complete", note="Air header restored", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=50), plant_id=plant_id)
+                    _complete_synthetic_action(db, action=act, note="Air header restored", now_utc=now + timedelta(seconds=50), plant_id=plant_id)
             sim.sim_time_utc = now + timedelta(seconds=60)
             sim.step_index = 1
             _append_sim_log(sim, sim.sim_time_utc, "Step 1: Compressor repair logged; lines remain stopped.")
@@ -823,15 +857,9 @@ def _step_replay_core(
             if case:
                 _approve_synthetic_pending_actions(db, case_id=case.id, comment="Synthetic replay approval", now_utc=now + timedelta(seconds=10), plant_id=plant_id)
                 for act in _assigned_actions_in_dependency_order(db, case.id):
-                    record_work_action(db, action_id=act.id, operation="complete", note="Fixed", actor=ActorContext("Production Line Supervisor", "Divya Das"), now_utc=now + timedelta(seconds=40), plant_id=plant_id)
+                    _complete_synthetic_action(db, action=act, note="Fixed", now_utc=now + timedelta(seconds=40), plant_id=plant_id)
                 now = _push_readings(db, comp_sensor, [7.2] * 6, now + timedelta(seconds=45), step_s=5)
-                for lid in (case.affected_lines or []):
-                    l = db.get(ProductionLine, lid)
-                    if l:
-                        l.status = "running"
-                        l.output_factor = 1.0
-                        l.units_per_hour_actual = l.rated_uph
-                        l.current_kw = round(l.base_kw * 0.74, 2)
+                _replay_mes_state(db, sim, case.affected_lines or [], True, now)
                 ver = run_recovery_verification(db, case_id=case.id, now_utc=now, actor=actor, plant_id=plant_id, parent_run_id=step_run_id)
                 mvs = db.scalars(select(EnergyBaselineMv).where(EnergyBaselineMv.case_id == case.id)).all()
                 target_sensor = _plant_panel_sensor(db, plant_id, line_id=mvs[0].line_id if mvs else None)

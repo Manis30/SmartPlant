@@ -11,6 +11,7 @@ from app.core.time_utils import ensure_utc, utcnow
 from app.models import IncidentCase, Plant, ProductionLine, ProductionOrder, SourceEvent
 from app.schemas.api import ProductionContextEventRequest
 from app.services.agent_observability import record_agent_run
+from app.services.config_service import MissingPlantConfiguration
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     _check_idempotency_and_record_source,
@@ -25,6 +26,7 @@ def ingest_production_context_event(
     plant_id: str,
     body: ProductionContextEventRequest,
     actor: ActorContext,
+    synthetic_replay: bool = False,
 ) -> dict[str, Any]:
     plant = db.get(Plant, plant_id)
     if not plant:
@@ -36,6 +38,9 @@ def ingest_production_context_event(
         raise ValueError(f"Line '{body.line_id}' does not belong to plant '{plant_id}'.")
     if not plant.is_synthetic and line.is_synthetic:
         raise ValueError(f"Line '{body.line_id}' is synthetic and cannot accept live MES events.")
+
+    if synthetic_replay and not (plant.is_synthetic and line.is_synthetic and body.source_id == "synthetic_replay"):
+        raise ValueError("Replay observations require a synthetic plant and line.")
 
     order = None
     if body.order_code:
@@ -53,9 +58,9 @@ def ingest_production_context_event(
 
     occurred_at = ensure_utc(body.source_ts_utc or utcnow())
     received_now = utcnow()
-    if occurred_at > received_now + timedelta(seconds=30):
+    if not synthetic_replay and occurred_at > received_now + timedelta(seconds=30):
         raise ValueError("source_ts_utc is too far in the future for a production event.")
-    if occurred_at < received_now - timedelta(hours=24):
+    if not synthetic_replay and occurred_at < received_now - timedelta(hours=24):
         raise ValueError("Production events older than 24 hours must be backfilled through a controlled data import.")
     source_id = body.source_id
     payload = {
@@ -63,7 +68,7 @@ def ingest_production_context_event(
         "source_sequence": body.source_sequence,
         "schema_version": body.schema_version,
         "source_ts_utc": occurred_at.isoformat(),
-        "is_synthetic": bool(plant.is_synthetic and actor.is_synthetic_role_switch) if plant else True,
+        "is_synthetic": bool(plant.is_synthetic),
         "line_id": line.id,
         "status": body.status,
         "units_per_hour_actual": body.units_per_hour_actual,
@@ -84,7 +89,6 @@ def ingest_production_context_event(
         zone_id=None,
         employee_id=None,
         now_utc=occurred_at,
-        dedupe_s=86400,
         config_version=plant.config_version if plant else 1,
         payload=payload,
     )
@@ -113,6 +117,9 @@ def ingest_production_context_event(
         db.commit()
         return {"status": "stale_rejected", "source_event_id": source_event.id, "reason": reason}
 
+    if any(item is not None for item in (body.status, body.output_factor, body.units_per_hour_actual, body.status_reason)):
+        line.state_source = source_id
+        line.state_observed_at_utc = occurred_at
     if body.status is not None:
         line.status = body.status
     if body.units_per_hour_actual is not None:
@@ -169,33 +176,40 @@ def ingest_production_context_event(
     db.commit()
 
     verified_cases: list[dict[str, str]] = []
-    if line.status == "running":
+    checked_status = line.status == "running" if plant.is_synthetic else body.status is not None
+    if not synthetic_replay and checked_status:
         cases = db.scalars(
             select(IncidentCase)
             .where(
                 IncidentCase.plant_id == plant_id,
                 IncidentCase.status != "Closed",
+                *([] if plant.is_synthetic else [IncidentCase.status.in_(["Pending Verification", "Verifying", "Verification Failed"])]),
                 IncidentCase.affected_lines.contains([line.id]),
             )
-            .order_by(desc(IncidentCase.opened_at_utc))
+            .order_by(desc(IncidentCase.opened_at_utc)).limit(25)
         ).all()
         for case in cases:
-            result = run_recovery_verification(
-                db,
-                case_id=case.id,
-                now_utc=occurred_at,
-                actor=ActorContext(
-                    role="MES Connector",
-                    actor_name=source_id,
+            try:
+                result = run_recovery_verification(
+                    db,
+                    case_id=case.id,
+                    now_utc=occurred_at,
+                    actor=ActorContext(
+                        role="MES Connector",
+                        actor_name=source_id,
+                        plant_id=plant_id,
+                        is_synthetic_role_switch=False,
+                        auth_mode="integration",
+                        allowed_plant_ids=(plant_id,),
+                    ),
                     plant_id=plant_id,
-                    is_synthetic_role_switch=False,
-                    auth_mode="integration",
-                    allowed_plant_ids=(plant_id,),
-                ),
-                plant_id=plant_id,
-                source_event_id=source_event.id,
-            )
-            verified_cases.append({"case_id": case.id, "status": str(result.get("status", "checked"))})
+                    source_event_id=source_event.id,
+                )
+            except MissingPlantConfiguration as exc:
+                db.rollback()
+                result = {"status": "configuration_required", "missing_key": exc.key}
+            verified_cases.append({"case_id": case.id, "status": str(result.get("status", "checked")),
+                                   **({"missing_key": result["missing_key"]} if "missing_key" in result else {})})
 
     return {
         "status": "accepted",

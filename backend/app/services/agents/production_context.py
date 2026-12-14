@@ -115,12 +115,12 @@ def assess_production_context(
     for l in lines:
         if l.id not in usable_line_ids:
             continue
-        if l.status == "stopped" or (plant.is_synthetic and is_critical):
+        if l.status == "stopped":
             stopped.append(l.id)
             factor_loss = 1.0
         else:
             exposed.append(l.id)
-            factor_loss = max(0.2, 1.0 - l.output_factor)
+            factor_loss = max(0.0, 1.0 - l.output_factor)
         loss_uph += round(l.rated_uph * factor_loss, 1)
 
         ord_rec = order_by_line.get(l.id)
@@ -176,6 +176,8 @@ def verify_production_recovery(
     db: Session,
     affected_line_ids: list[str],
     plant_id: str = "PL-01",
+    *,
+    now_utc: datetime | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str | None]:
     """
     Independently verify that affected production lines have resumed output.
@@ -218,7 +220,7 @@ def verify_production_recovery(
                 .limit(1)
             )
             payload = event.payload if event else {}
-            age = (ensure_utc(utcnow()) - ensure_utc(event.occurred_at_utc)).total_seconds() if event else None
+            age = (ensure_utc(now_utc or utcnow()) - ensure_utc(event.occurred_at_utc)).total_seconds() if event else None
             complete = (
                 isinstance(payload, dict)
                 and payload.get("status") in {"running", "degraded", "stopped"}

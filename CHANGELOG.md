@@ -2,4 +2,23 @@
 
 ## Unreleased
 
+- **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
+
+- **WP-09** reports unavailable live energy estimates and empty KPI denominators as null. Synthetic assumptions remain labelled and separate from live values.
+
+- **WP-08** binds EHS clearance to the specific report and requires an independent live clearer. The worker alerts once per panel connectivity outage.
+
+- **WP-07** correlates cases by recent accepted evidence. A repeat on the same asset can link to a closed predecessor.
+
+- **WP-06** evaluates live workforce rest, overtime and certificate expiry against current evidence and checks asset qualifications during approval and execution.
+
+- **WP-05** adds explicit live plant provisioning, rejects missing numeric settings during evaluation, and lists missing configuration in plant readiness.
+
+- **WP-04** adds permanent source key claims, utility burst bounds and server-clock freshness. Replayed utility requests reuse their original result without writing duplicate readings.
+
+- **WP-03** allocates case, action, evidence, EHS, M&V, handover and alarm codes from PostgreSQL sequences shared across plants.
+
+- **WP-02** preserves MES observations when utility alarms affect a line. Synthetic scenarios supply separate, labelled MES observations.
+
+- **WP-01** runs HTTP tests as the API login and fixture and background operations as the worker. Database coverage checks inspect forced row security on tenant tables.
 - **WP-00** added the [backend API change log](docs/API_CHANGES.md) so client developers can find contract changes and migration instructions starting from `5d7ceb9`.

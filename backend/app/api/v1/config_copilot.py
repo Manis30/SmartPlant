@@ -35,6 +35,7 @@ from app.schemas.api import (
     ThresholdUpdateRequest,
 )
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
+from app.services.config_service import CONFIG_KEYS, valid_numeric_config
 from app.services.domo_client import domo_client
 from app.services.recovery_coordinator import log_audit
 
@@ -324,17 +325,25 @@ def update_threshold(
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
+    plant = db.scalar(select(Plant).where(Plant.id == plant_id).with_for_update())
+    if plant is None:
+        raise HTTPException(status_code=404, detail="Plant not found")
+    if body.key in CONFIG_KEYS and not valid_numeric_config(body.key, body.value_num):
+        raise HTTPException(status_code=422, detail=f"Provide a valid numeric value for '{body.key}'.")
     row = db.scalar(select(RuleThreshold).where(RuleThreshold.plant_id == plant_id, RuleThreshold.key == body.key))
+    if not plant.is_synthetic and (not actor.issuer or not actor.subject):
+        raise HTTPException(status_code=403, detail="Verified identity required for live configuration.")
     if not row:
-        raise HTTPException(status_code=404, detail=f"Threshold '{body.key}' not found for {plant_id}")
-    plant = db.get(Plant, plant_id)
-    if plant:
-        plant.config_version += 1
+        if plant.is_synthetic or body.key not in CONFIG_KEYS:
+            raise HTTPException(status_code=404, detail=f"Threshold '{body.key}' not found for {plant_id}")
+        row = RuleThreshold(plant_id=plant_id, key=body.key, category="rule")
+        db.add(row)
+    plant.config_version += 1
     if body.value_num is not None:
         row.value_num = body.value_num
     if body.value_text is not None:
         row.value_text = body.value_text
-    row.config_version = plant.config_version if plant else row.config_version + 1
+    row.config_version = plant.config_version
     row.updated_by = actor.role
     row.updated_at_utc = utcnow()
     log_audit(
@@ -342,6 +351,8 @@ def update_threshold(
         plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
+        actor_issuer=actor.issuer,
+        actor_subject=actor.subject,
         kind="config",
         message=f"Updated threshold '{body.key}' -> num={body.value_num}, text={body.value_text} (v{row.config_version})",
     )
@@ -360,6 +371,10 @@ def update_priority_weights(
     plant = db.get(Plant, plant_id)
     if not plant:
         raise HTTPException(status_code=404, detail="Plant not found")
+    if not plant.is_synthetic and (not actor.issuer or not actor.subject):
+        raise HTTPException(status_code=403, detail="Verified identity required for live configuration.")
+    if sum(body.model_dump().values()) <= 0:
+        raise HTTPException(status_code=422, detail="At least one priority weight must be positive.")
     plant.priority_weights = body.model_dump()
     plant.config_version += 1
     log_audit(
@@ -367,6 +382,8 @@ def update_priority_weights(
         plant_id=plant_id,
         actor_role=actor.role,
         actor_name=actor.actor_name,
+        actor_issuer=actor.issuer,
+        actor_subject=actor.subject,
         kind="config",
         message=f"Updated priority ranking weights (v{plant.config_version})",
     )

@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc, utcnow
 from app.models import (
-    AuditEvent,
+    AssetSkillRequirement,
     Certification,
+    SkillDefinition,
     Employee,
     EmployeeSkill,
     IncidentCase,
@@ -25,8 +26,7 @@ from app.models import (
     WorkforceAttritionRecord,
     WorkforceCandidateEval,
 )
-from app.services.config_service import get_num_config, get_plant, get_threshold_map
-from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
+from app.services.config_service import MissingPlantConfiguration, get_num_config, get_plant, get_threshold_map
 
 
 @dataclass
@@ -57,7 +57,40 @@ def current_shift_for_time(db: Session, now_utc: datetime, plant_id: str = "PL-0
         else:
             if h >= sh.start_hour or h < sh.end_hour:
                 return sh.id
+    if not plant.is_synthetic:
+        raise MissingPlantConfiguration(plant_id, "active_shift_schedule")
     return shifts[0].id if shifts else "SH-A"
+
+
+def canonical_skill_code(value: str) -> str:
+    compact = "".join(ch for ch in value.lower() if ch.isalnum())
+    return "LOTO" if compact in {"loto", "lockouttagout"} else value.strip()
+
+
+def asset_skill_requirement(db: Session, plant_id: str, asset_id: str) -> tuple[str, bool]:
+    if get_plant(db, plant_id).is_synthetic:
+        return skill_for_asset(asset_id), True
+    requirement = db.execute(
+        select(SkillDefinition.code, AssetSkillRequirement.requires_loto)
+        .join(SkillDefinition, SkillDefinition.id == AssetSkillRequirement.skill_definition_id)
+        .where(AssetSkillRequirement.plant_id == plant_id, AssetSkillRequirement.asset_id == asset_id,
+               SkillDefinition.plant_id == plant_id)
+    ).one_or_none()
+    if requirement is None:
+        raise MissingPlantConfiguration(plant_id, f"asset_skill_requirement:{asset_id}")
+    return requirement.code, requirement.requires_loto
+
+
+def _valid_certificate(cert: Certification, day: date) -> bool:
+    try:
+        expiry = cert.expires_on_date or date.fromisoformat(cert.expires_on)
+    except (TypeError, ValueError):
+        return False
+    return expiry >= day
+
+
+def _fresh_snapshot(value: datetime | None, now: datetime, limit: float) -> bool:
+    return value is not None and 0 <= (now - ensure_utc(value)).total_seconds() <= limit
 
 
 def skill_for_asset(asset_id: str) -> str:
@@ -91,36 +124,39 @@ def evaluate_workforce_candidates(
     max_ot_week = get_num_config(tmap, "max_overtime_per_week", 20.0)
     ot_shift_len = get_num_config(tmap, "overtime_shift_length", 8.0)
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)
-    ot_rate = plant.overtime_hourly_rate or 380.0
+    ot_rate = plant.overtime_hourly_rate
 
     employee_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
     if not plant.is_synthetic:
         employee_filters.append(Employee.is_synthetic.is_(False))
     employees = db.scalars(select(Employee).where(*employee_filters)).all()
-    roster_block_reason: str | None = None
+    now = utcnow()
+    required_skill = canonical_skill_code(required_skill)
+    required_certificates = {"LOTO"} if need_loto else set()
+    roster_max_age = None
+    ot_multiplier = 2.0
+    score_weights = (15.0, 25.0, 5.0, 10.0, 0.7)
     if not plant.is_synthetic:
-        roster_import_at = db.scalar(
-            select(AuditEvent.created_at_utc)
-            .where(AuditEvent.plant_id == plant_id, AuditEvent.kind == "workforce_roster_import")
-            .order_by(AuditEvent.created_at_utc.desc())
-            .limit(1)
-        )
-        if roster_import_at is None:
-            roster_block_reason = "No audited live workforce roster import is available; candidate eligibility is unverified."
-        else:
-            roster_age_seconds = (ensure_utc(utcnow()) - ensure_utc(roster_import_at)).total_seconds()
-            if roster_age_seconds < -30 or roster_age_seconds > LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS:
-                roster_block_reason = (
-                    f"Live workforce roster is stale ({max(0, int(roster_age_seconds))}s old; "
-                    f"maximum {LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS}s); candidate eligibility is blocked."
-                )
+        roster_max_age = get_num_config(tmap, "workforce_roster_max_age_seconds", 0)
+        definition = db.scalar(select(SkillDefinition).where(
+            SkillDefinition.plant_id == plant_id, SkillDefinition.code == required_skill,
+        ))
+        if definition is None:
+            raise MissingPlantConfiguration(plant_id, f"skill_definition:{required_skill}")
+        if definition.requires_certification:
+            required_certificates.add(required_skill)
+        ot_multiplier = get_num_config(tmap, "workforce_overtime_multiplier", 0)
+        score_weights = tuple(get_num_config(tmap, f"workforce_score_{key}", 0) for key in (
+            "skill", "on_shift", "call_in", "same_line", "overtime_penalty",
+        ))
+    local_day = now.astimezone(ZoneInfo(plant.timezone)).date()
     emp_ids = [e.id for e in employees]
     skills_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id.in_(emp_ids))).all() if emp_ids else []
     cert_rows = db.scalars(select(Certification).where(Certification.employee_id.in_(emp_ids))).all() if emp_ids else []
 
     skills_by_emp: dict[str, dict[str, int]] = {}
     for sk in skills_rows:
-        skills_by_emp.setdefault(sk.employee_id, {})[sk.skill_name] = sk.level
+        skills_by_emp.setdefault(sk.employee_id, {})[canonical_skill_code(sk.skill_name)] = sk.level
 
     certs_by_emp: dict[str, list[Certification]] = {}
     for c in cert_rows:
@@ -140,12 +176,28 @@ def evaluate_workforce_candidates(
         if need_loto and "LOTO" not in emp_skills:
             excl.append("Lacks LOTO skill/authorisation")
 
-        # Valid certification check
-        for req_sk in ({required_skill, "LOTO"} if need_loto else {required_skill}):
-            matching_certs = [c for c in emp_certs if c.skill_name == req_sk]
-            for mc in matching_certs:
-                if mc.expired:
-                    excl.append(f"Expired certification: {mc.cert_name} (expired {mc.expires_on})")
+        for code in {required_skill, *required_certificates}:
+            matching = [c for c in emp_certs if canonical_skill_code(c.skill_code or c.skill_name) == code]
+            if plant.is_synthetic:
+                for cert in matching:
+                    if cert.expired:
+                        excl.append(f"Expired certification: {cert.cert_name} (expired {cert.expires_on})")
+            elif code in required_certificates and not any(_valid_certificate(cert, local_day) for cert in matching):
+                excl.append(f"No current certification for '{code}'")
+
+        rest_hours = emp.hours_since_last_shift
+        evidence_current = True
+        if roster_max_age is not None:
+            evidence_current = _fresh_snapshot(emp.ot_week_as_of_utc, now, roster_max_age)
+            if not evidence_current:
+                excl.append("Missing or stale weekly overtime observation")
+            if not _fresh_snapshot(emp.rest_hours_as_of_utc, now, roster_max_age):
+                excl.append("Missing or stale rest observation")
+                rest_hours = None
+            elif emp.last_shift_end_utc is not None:
+                rest_hours = (now - ensure_utc(emp.last_shift_end_utc)).total_seconds() / 3600
+        if rest_hours is not None and rest_hours < min_rest_h:
+            excl.append(f"Rest-hour rule violation: {rest_hours:.1f}h < {min_rest_h:.0f}h minimum")
 
         if emp.on_leave:
             excl.append("On approved leave")
@@ -153,14 +205,9 @@ def evaluate_workforce_candidates(
             excl.append("Marked absent today")
         if emp.assigned_case_id and emp.assigned_case_id != case_id:
             excl.append(f"Already assigned to case {emp.assigned_case_id}")
-        if emp.hours_since_last_shift < min_rest_h:
-            excl.append(
-                f"Rest-hour rule violation: {emp.hours_since_last_shift:.1f}h < {min_rest_h:.0f}h minimum"
-            )
-
         is_on_target_shift = emp.shift_id == target_shift and not emp.weekly_off
         if not is_on_target_shift:
-            if emp.weekly_off:
+            if emp.weekly_off and evidence_current:
                 if emp.ot_week_hours + ot_shift_len > max_ot_week:
                     excl.append(
                         f"Overtime cap exceeded on weekly-off call-in: {emp.ot_week_hours:.0f}h + {ot_shift_len:.0f}h > {max_ot_week:.0f}h"
@@ -180,12 +227,11 @@ def evaluate_workforce_candidates(
             kind = "on_shift" if is_on_target_shift else "call_in_ot"
             requires_approval = kind == "call_in_ot" or (target_line_id is not None and emp.line_id != target_line_id)
             restricted_type = "overtime" if kind == "call_in_ot" else "reassignment" if requires_approval else None
-            ot_cost = round(ot_shift_len * ot_rate * 2.0, 0) if kind == "call_in_ot" else 0.0
+            ot_cost = round(ot_shift_len * ot_rate * ot_multiplier, 0) if kind == "call_in_ot" else 0.0
+            skill_weight, on_shift_weight, call_in_weight, same_line_weight, ot_penalty = score_weights
             score = round(
-                lvl * 15.0
-                + (25.0 if kind == "on_shift" else 5.0)
-                + (10.0 if emp.line_id == target_line_id else 0.0)
-                - emp.ot_week_hours * 0.7,
+                lvl * skill_weight + (on_shift_weight if is_on_target_shift else call_in_weight)
+                + (same_line_weight if emp.line_id == target_line_id else 0.0) - emp.ot_week_hours * ot_penalty,
                 1,
             )
             eligible.append(
@@ -207,7 +253,7 @@ def evaluate_workforce_candidates(
             )
         else:
             # Store meaningful exclusions (skip employees who only lack the skill unless they are in maintenance/utilities)
-            if required_skill in emp_skills or emp.department in {"Maintenance", "Utilities"}:
+            if not plant.is_synthetic or required_skill in emp_skills or emp.department in {"Maintenance", "Utilities"}:
                 excluded.append(
                     CandidateResult(
                         employee_id=emp.id,
@@ -226,21 +272,6 @@ def evaluate_workforce_candidates(
                     )
                 )
 
-    if roster_block_reason:
-        for candidate in eligible:
-            candidate.eligible = False
-            candidate.kind = "ineligible"
-            candidate.score = 0.0
-            candidate.est_ot_cost = 0.0
-            candidate.reasons = []
-            candidate.excluded_reasons = [roster_block_reason]
-            candidate.requires_approval = False
-            candidate.restricted_action_type = None
-            excluded.append(candidate)
-        eligible = []
-        for candidate in excluded:
-            if roster_block_reason not in candidate.excluded_reasons:
-                candidate.excluded_reasons.append(roster_block_reason)
 
     eligible.sort(key=lambda c: c.score, reverse=True)
 
@@ -1211,10 +1242,17 @@ def recalculate_affected_coverage(
     plant_id: str,
     shift_ids: list[str],
     line_ids: list[str],
+    observed_after: datetime | None = None,
+    observed_before: datetime | None = None,
 ) -> dict[str, Any]:
     """Recalculate active crew coverage using SQL aggregation strictly for affected shifts and lines."""
     plant = get_plant(db, plant_id)
     employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
+    if observed_after is not None and observed_before is not None:
+        employee_origin_filter.extend([
+            Employee.rest_hours_as_of_utc.between(observed_after, observed_before),
+            Employee.ot_week_as_of_utc.between(observed_after, observed_before),
+        ])
     tmap = get_threshold_map(db, plant_id)
     min_cov_pct = get_num_config(tmap, "min_line_coverage_pct", 100.0)
     default_min_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
@@ -1438,6 +1476,12 @@ def verify_workforce_coverage_recovery(
     """Deterministic Workforce verification: confirm affected shift/line coverage & vendor capacity meet thresholds."""
     plant = get_plant(db, case.plant_id)
     employee_origin_filter = [] if plant.is_synthetic else [Employee.is_synthetic.is_(False)]
+    observed_before = ensure_utc(now_utc)
+    observed_after = None
+    if not plant.is_synthetic:
+        max_age = get_num_config(get_threshold_map(db, plant.id), "workforce_roster_max_age_seconds", 0)
+        observed_after = observed_before - timedelta(seconds=max_age)
+
     src_rows = db.scalars(
         select(SourceEvent).where(
             SourceEvent.case_id == case.id,
@@ -1481,7 +1525,11 @@ def verify_workforce_coverage_recovery(
             plant_id=case.plant_id,
             shift_ids=shift_ids,
             line_ids=list(case.affected_lines),
+            observed_after=observed_after, observed_before=observed_before,
         )
+        if observed_after is not None and len(cov["affected_slots"]) < len(set(case.affected_lines)) * len(shift_ids):
+            all_ok = False
+            reasons.append("Live workforce coverage is missing for part of the affected scope.")
         for slot in cov["affected_slots"]:
             slot_ok = not slot["threshold_crossed"]
             if not slot_ok:
@@ -1510,6 +1558,10 @@ def verify_workforce_coverage_recovery(
                         Employee.on_leave.is_(False),
                         Employee.weekly_off.is_(False),
                         *employee_origin_filter,
+                        *([] if observed_after is None else [
+                            Employee.rest_hours_as_of_utc.between(observed_after, observed_before),
+                            Employee.ot_week_as_of_utc.between(observed_after, observed_before),
+                        ]),
                     )
                 )
                 or 0
