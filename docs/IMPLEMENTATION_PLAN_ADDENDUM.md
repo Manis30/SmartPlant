@@ -30,3 +30,7 @@ In a new Alembic revision, call `app.db.rls.force_tenant_rls(op.get_bind(), tabl
 ## WP-02 MES ownership
 
 Accepted MES updates persist their source and observation timestamp with the line. Older line records have unknown provenance until a new observation arrives. A utility breach can identify exposed lines through dependencies. An observed stop or throughput reduction comes from production data. Demo replays publish explicitly synthetic stop and restart observations.
+
+## WP-03 global codes
+
+The migration initializes each sequence above the largest existing numeric suffix across all plants, with the original minimum for an empty table. It holds an exclusive lock on each affected table until commit and restores forced RLS before releasing those locks. The API and worker allocate codes with `nextval`; they need sequence usage privileges. Codes retain their existing prefixes and may contain gaps after a rollback.

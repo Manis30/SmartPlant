@@ -219,7 +219,7 @@ def create_pending_mv_record(
     )
     mv = EnergyBaselineMv(
         id=str(uuid.uuid4()),
-        mv_code=next_prefixed_code(db, EnergyBaselineMv.mv_code, "MV-", 1001),
+        mv_code=next_prefixed_code(db, "MV-"),
         case_id=case_id,
         line_id=line_id,
         asset_id=asset_id,

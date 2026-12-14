@@ -229,7 +229,7 @@ def create_evidence(
 ) -> EvidenceRef:
     ev = EvidenceRef(
         id=str(uuid.uuid4()),
-        evidence_code=next_prefixed_code(db, EvidenceRef.evidence_code, "EVD-", 1001),
+        evidence_code=next_prefixed_code(db, "EVD-"),
         case_id=case_id,
         evidence_type=evidence_type,
         source=source,
@@ -263,13 +263,11 @@ def _acquire_xact_lock(db: Session, namespace: str, key: str) -> None:
 
 
 def _next_case_code(db: Session) -> str:
-    _acquire_xact_lock(db, "seq_code", "CS-")
-    return next_prefixed_code(db, IncidentCase.case_code, "CS-", 1041)
+    return next_prefixed_code(db, "CS-")
 
 
 def _next_action_code(db: Session) -> str:
-    _acquire_xact_lock(db, "seq_code", "ACT-")
-    return next_prefixed_code(db, WorkAction.action_code, "ACT-", 1001)
+    return next_prefixed_code(db, "ACT-")
 
 
 def _owner_name_for_role(db: Session, role: str, plant_id: str) -> str:
@@ -1443,9 +1441,8 @@ def _process_utility_sensor_event_core(
     asset = db.get(UtilityAsset, sensor.asset_id)
     if asset:
         asset.state = "critical" if ut_res.is_critical else "warning"
-    alarm_count = len(db.scalars(select(Alarm.id)).all()) + 1
     alarm = Alarm(
-        id=f"ALM-{1000 + alarm_count}",
+        id=next_prefixed_code(db, "ALM-"),
         plant_id=resolved_plant_id,
         sensor_id=sensor_id,
         asset_id=sensor.asset_id,
@@ -7804,7 +7801,7 @@ def _generate_shift_handover_core(
 
     ho = ShiftHandover(
         id=str(uuid.uuid4()),
-        handover_code=next_prefixed_code(db, ShiftHandover.handover_code, "HO-", 101),
+        handover_code=next_prefixed_code(db, "HO-"),
         plant_id=plant_id,
         from_shift=cur_sh,
         to_shift=next_sh,

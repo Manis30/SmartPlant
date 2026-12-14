@@ -108,6 +108,28 @@ def test_idempotent_duplicate_event_suppression(client: TestClient):
     assert len(client.get("/api/v1/cases").json()) == 1
 
 
+def test_two_plants_can_raise_their_first_alarm(client):
+    for plant, sensor in (("PL-01", "S-AC-01-press"), ("PL-02", "S-P2-AC-01-press")):
+        response = client.post("/api/v1/events/utility", headers={
+            "X-Demo-Role": "Production Line Supervisor", "X-Plant-Id": plant,
+        }, json={"sensor_id": sensor, "values": [4.6] * 3, "idempotency_key": "first-alarm"})
+        assert response.status_code == 200, response.text
+        assert response.json()["case_id"]
+
+
+def test_case_code_allocation_accounts_for_other_plants(client):
+    from app.db.session import SessionLocal, set_plant_scope
+    from app.services.recovery_coordinator import _next_case_code
+
+    response = client.post("/api/v1/events/utility", headers={"X-Plant-Id": "PL-01"}, json={
+        "sensor_id": "S-AC-01-press", "values": [4.6] * 3, "idempotency_key": "existing-case",
+    })
+    assert response.status_code == 200, response.text
+    with SessionLocal() as db:
+        set_plant_scope(db, "PL-02")
+        assert _next_case_code(db) != response.json()["case_code"]
+
+
 def test_stale_readings_block_alarm_recovery_and_mv(client: TestClient, worker_sessions):
     # Stale reading on healthy start -> quality_rejected, no false alarm
     r_bad = client.post(
