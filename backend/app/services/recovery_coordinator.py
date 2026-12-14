@@ -275,6 +275,31 @@ def _owner_name_for_role(db: Session, role: str, plant_id: str) -> str:
     return user.name if user else role
 
 
+class EventKeyConflict(ValueError):
+    """The event key is already bound to a different request."""
+
+
+def source_payload_hash(payload: dict[str, Any]) -> str:
+    canonical = {k: v for k, v in payload.items() if k != "server_received_at_utc"}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def find_claimed_source_event(db: Session, plant_id: str, domain: str, key: str) -> SourceEvent | None:
+    return db.scalar(select(SourceEvent).where(
+        SourceEvent.plant_id == plant_id,
+        SourceEvent.source_domain == domain,
+        SourceEvent.idempotency_key == key,
+        SourceEvent.claims_idempotency_key.is_(True),
+    ))
+
+
+def replay_source_result(event: SourceEvent) -> dict[str, Any]:
+    return {
+        "status": "suppressed_duplicate", "duplicate_of": event.id,
+        "case_id": event.case_id, "original_result": event.result_payload,
+    }
+
+
 def _check_idempotency_and_record_source(
     db: Session,
     *,
@@ -287,82 +312,33 @@ def _check_idempotency_and_record_source(
     zone_id: str | None,
     employee_id: str | None,
     now_utc: datetime,
-    dedupe_s: int,
     config_version: int,
     payload: dict[str, Any],
     root_event_id: str | None = None,
 ) -> tuple[SourceEvent | None, dict[str, Any] | None]:
     """Shared idempotent SourceEvent gate across all four domains."""
-    canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    payload_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    payload_hash = source_payload_hash(payload)
     source_id = str(payload.get("source_id") or payload.get("source_system") or source_domain)[:120]
     source_sequence = payload.get("source_sequence")
-    received_at_utc = utcnow()
+    received_at = payload.get("server_received_at_utc")
+    received_at_utc = ensure_utc(datetime.fromisoformat(received_at)) if received_at else utcnow()
     plant = db.get(Plant, plant_id)
     is_synthetic = bool(payload.get("is_synthetic", plant.is_synthetic if plant else True))
-    _acquire_xact_lock(db, "source_event", f"{plant_id}:{idempotency_key}")
+    _acquire_xact_lock(db, "source_event", f"{plant_id}:{source_domain}:{idempotency_key}")
     if source_sequence is not None:
         _acquire_xact_lock(db, "source_stream", f"{plant_id}:{source_domain}:{source_id}")
-    dedupe_cutoff = ensure_utc(now_utc) - timedelta(seconds=dedupe_s)
-    dup = db.scalar(
-        select(SourceEvent)
-        .where(
-            SourceEvent.plant_id == plant_id,
-            SourceEvent.idempotency_key == idempotency_key,
-            SourceEvent.dedupe_status == "accepted",
-            SourceEvent.occurred_at_utc >= dedupe_cutoff,
-        )
-        .order_by(desc(SourceEvent.occurred_at_utc))
-    )
+    dup = find_claimed_source_event(db, plant_id, source_domain, idempotency_key)
     if dup:
-        suppressed = SourceEvent(
-            id=str(uuid.uuid4()),
-            plant_id=plant_id,
-            idempotency_key=idempotency_key,
-            source_domain=source_domain,
-            event_type=event_type,
-            asset_id=asset_id,
-            line_id=line_id,
-            zone_id=zone_id,
-            employee_id=employee_id,
-            source_id=source_id,
-            source_sequence=source_sequence,
-            schema_version=int(payload.get("schema_version", 1)),
-            payload_hash=payload_hash,
-            received_at_utc=received_at_utc,
-            root_event_id=dup.root_event_id,
-            parent_event_id=dup.id,
-            hop_count=0,
-            occurred_at_utc=ensure_utc(now_utc),
-            quality_status="good",
-            dedupe_status="suppressed_duplicate",
-            dedupe_of_event_id=dup.id,
-            case_id=dup.case_id,
-            payload={**payload, "reason": f"Duplicate key within {dedupe_s}s dedupe window"},
-            config_version=config_version,
-            is_synthetic=is_synthetic,
-        )
-        db.add(suppressed)
+        if dup.payload_hash == payload_hash:
+            return None, replay_source_result(dup)
         log_audit(
-            db,
-            plant_id=plant_id,
-            actor_role="Correlation Bus",
-            actor_name="Dedupe Guard",
-            kind="dedupe",
-            case_id=dup.case_id,
-            message=f"Suppressed duplicate/replayed {source_domain} event '{idempotency_key}' (original {dup.id}) within {dedupe_s}s window.",
-            at_utc=now_utc,
-        )
-        live_bus.emit_durable(
-            db,
-            event_type="dedupe_suppressed",
-            data={"plant_id": plant_id, "idempotency_key": idempotency_key, "case_id": dup.case_id},
-            plant_id=plant_id,
-            case_id=dup.case_id,
-            source_event_id=suppressed.id,
+            db, plant_id=plant_id, actor_role="Correlation Bus", actor_name="Dedupe Guard",
+            kind="source_key_conflict", case_id=dup.case_id, at_utc=received_at_utc,
+            message=f"Conflicting payload for existing {source_domain} source key.",
+            details={"source_event_id": dup.id, "payload_hash": payload_hash},
         )
         db.commit()
-        return None, {"status": "suppressed_duplicate", "duplicate_of": dup.id, "case_id": dup.case_id}
+        raise EventKeyConflict("Source key already exists with a different payload.")
 
     if source_sequence is not None:
         latest_stream_event = db.scalar(
@@ -472,6 +448,7 @@ def _check_idempotency_and_record_source(
         occurred_at_utc=ensure_utc(now_utc),
         quality_status="good",
         dedupe_status="accepted",
+        claims_idempotency_key=True,
         payload=payload,
         config_version=config_version,
         is_synthetic=is_synthetic,
@@ -1270,6 +1247,7 @@ def process_utility_sensor_event(
     actor: ActorContext,
     plant_id: str | None = None,
     source_metadata: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
     root_event_id: str | None = None,
     parent_run_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1294,6 +1272,7 @@ def process_utility_sensor_event(
             actor=actor,
             plant_id=plant_id,
             source_metadata=source_metadata,
+            telemetry=telemetry,
             root_event_id=root_event_id,
             parent_run_id=parent_run_id,
             run_started_utc=run_started_utc,
@@ -1321,6 +1300,7 @@ def _process_utility_sensor_event_core(
     actor: ActorContext,
     plant_id: str | None = None,
     source_metadata: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
     root_event_id: str | None = None,
     parent_run_id: str | None = None,
     run_started_utc: datetime | None = None,
@@ -1336,7 +1316,6 @@ def _process_utility_sensor_event_core(
     plant = get_plant(db, resolved_plant_id)
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, resolved_plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -1354,16 +1333,26 @@ def _process_utility_sensor_event_core(
         zone_id=sensor.zone_id,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
-        payload={"sensor_id": sensor_id, **(source_metadata or {})},
+        payload={"sensor_id": sensor_id, **(source_metadata or {}), **({"telemetry": telemetry} if telemetry is not None else {})},
         root_event_id=root_event_id,
     )
     if dup_resp is not None or src_ev is None:
         return dup_resp or {"status": "suppressed_duplicate"}
 
     # 2 & 3. Quality + deterministic rule + persistence check
-    ut_res = evaluate_sensor_event(db, sensor_id, now_utc, resolved_plant_id)
+    if telemetry is not None:
+        entry_time = ensure_utc(now_utc) - timedelta(seconds=len(telemetry["values"]) - 1 + telemetry["age_offset_s"])
+        for offset, value in enumerate(telemetry["values"]):
+            db.add(TelemetryReading(
+                plant_id=resolved_plant_id, sensor_id=sensor_id, asset_id=sensor.asset_id,
+                ts_utc=entry_time + timedelta(seconds=offset), value=value, unit=sensor.unit,
+                quality_flag=telemetry["quality_flag"], source_system=src_ev.source_id,
+                config_version=sensor.config_version, is_synthetic=src_ev.is_synthetic,
+            ))
+        db.flush()
+    evaluation_time = now_utc if plant.is_synthetic else src_ev.received_at_utc
+    ut_res = evaluate_sensor_event(db, sensor_id, evaluation_time, resolved_plant_id, observed_through=now_utc)
     src_ev.event_type = "UTILITY_FAULT" if ut_res.breach_confirmed else "UTILITY_SIGNAL_CHECK"
     src_ev.line_id = ut_res.affected_lines[0] if ut_res.affected_lines else None
     src_ev.quality_status = ut_res.quality_flag
@@ -1408,13 +1397,15 @@ def _process_utility_sensor_event_core(
             plant_id=resolved_plant_id,
             source_event_id=src_ev.id,
         )
-        db.commit()
-        return {
+        result = {
             "status": "quality_rejected",
             "quality_flag": ut_res.quality_flag,
             "details": ut_res.quality_details,
             "case_id": None,
         }
+        src_ev.result_payload = result
+        db.commit()
+        return result
 
     if not ut_res.breach_confirmed:
         record_agent_run(
@@ -1431,12 +1422,14 @@ def _process_utility_sensor_event_core(
             model_used=False,
             summary=f"Checked {sensor_id}; no confirmed breach ({ut_res.persistence_samples}/{ut_res.required_samples}).",
         )
-        db.commit()
-        return {
+        result = {
             "status": "normal_or_pending_persistence",
             "persistence": f"{ut_res.persistence_samples}/{ut_res.required_samples}",
             "case_id": None,
         }
+        src_ev.result_payload = result
+        db.commit()
+        return result
 
     asset = db.get(UtilityAsset, sensor.asset_id)
     if asset:
@@ -2059,8 +2052,10 @@ def _process_utility_sensor_event_core(
             case_id=case.id,
             source_event_id=src_ev.id,
         )
+        result = {"status": "correlated", "case_id": case.id, "case_code": case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": case.id, "case_code": case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
@@ -2556,6 +2551,15 @@ def _process_utility_sensor_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {
+        "status": "case_opened",
+        "case_id": case.id,
+        "case_code": case.case_code,
+        "alarm_id": alarm.id,
+        "priority_score": prio_score,
+        "priority_rank_label": prio_label,
+    }
+    src_ev.result_payload = result
     db.commit()
     _schedule_case_narrative_enrichment(
         case_id=case.id,
@@ -2565,14 +2569,7 @@ def _process_utility_sensor_event_core(
         evidence_context=narrative_ctx,
         fallback_narrative=fallback_narrative,
     )
-    return {
-        "status": "case_opened",
-        "case_id": case.id,
-        "case_code": case.case_code,
-        "alarm_id": alarm.id,
-        "priority_score": prio_score,
-        "priority_rank_label": prio_label,
-    }
+    return result
 
 
 def process_energy_event(
@@ -2635,7 +2632,6 @@ def _process_energy_event_core(
     plant = get_plant(db, plant_id)
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -2652,7 +2648,6 @@ def _process_energy_event_core(
         zone_id=None,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
         payload={"measure_type": measure_type, "line_id": line_id, "asset_id": asset_id, **(source_metadata or {})},
     )
@@ -2667,7 +2662,8 @@ def _process_energy_event_core(
         raise ValueError(f"Asset '{asset_id}' does not belong to plant '{plant_id}'")
     src_ev.zone_id = line.zone_id if line else (asset.zone_id if asset else None)
 
-    local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
+    evaluation_time = now_utc if plant.is_synthetic else src_ev.received_at_utc
+    local_hour = ensure_utc(evaluation_time).astimezone(ZoneInfo(plant.timezone)).hour
     tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)
     est_kwh = 0.0 if measure_type == "tou_shift" else 160.0
     est_cost = round(207.0 * (rate * 0.45), 0) if measure_type == "tou_shift" else round(160.0 * rate, 0)
@@ -2902,8 +2898,10 @@ def _process_energy_event_core(
             permitted_tools_used=["open_or_correlate_case", "record_evidence", "create_pending_mv_record"],
             summary=f"Correlated energy {measure_type} finding into {existing_case.case_code} ({corr_reason}).",
         )
+        result = {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
@@ -3145,8 +3143,10 @@ def _process_energy_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    src_ev.result_payload = result
     db.commit()
-    return {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    return result
 
 
 def process_workforce_absence_event(
@@ -3221,7 +3221,6 @@ def _process_workforce_absence_event_core(
         raise ValueError(f"Employee '{employee_id}' is synthetic and cannot be used for live-plant absence processing.")
     sym = plant.currency_symbol or "₹"
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
@@ -3238,14 +3237,13 @@ def _process_workforce_absence_event_core(
         zone_id=None,
         employee_id=emp.id,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
         payload={
             "employee_id": employee_id,
             "reason": reason,
             "source_system": source_system,
-            "event_ts_utc": ensure_utc(now_utc).isoformat(),
             "planned": planned,
+            "category": category,
             **(source_metadata or {}),
         },
     )
@@ -3694,8 +3692,10 @@ def _process_workforce_absence_event_core(
             case_id=existing_case.id,
             source_event_id=src_ev.id,
         )
+        result = {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        src_ev.result_payload = result
         db.commit()
-        return {"status": "correlated", "case_id": existing_case.id, "case_code": existing_case.case_code}
+        return result
 
     case_id = str(uuid.uuid4())
     case_code = _next_case_code(db)
@@ -3962,8 +3962,10 @@ def _process_workforce_absence_event_core(
         case_id=case.id,
         source_event_id=src_ev.id,
     )
+    result = {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    src_ev.result_payload = result
     db.commit()
-    return {"status": "case_opened", "case_id": case.id, "case_code": case.case_code}
+    return result
 
 
 def _infer_workforce_skill_for_employee(db: Session, emp: Employee, plant_id: str) -> str:
@@ -4127,7 +4129,7 @@ def _process_workforce_change_event_core(
 
     # 1. Serialize source sequence and idempotency checks before workforce state mutation.
     source_id = payload.source_id or req_source
-    _acquire_xact_lock(db, "source_event", f"{plant_id}:{payload.idempotency_key}")
+    _acquire_xact_lock(db, "source_event", f"{plant_id}:workforce:{payload.idempotency_key}")
     if payload.source_sequence is not None:
         _acquire_xact_lock(db, "source_stream", f"{plant_id}:workforce:{source_id}")
     prior_ev = db.scalar(
@@ -4136,7 +4138,7 @@ def _process_workforce_change_event_core(
             SourceEvent.plant_id == plant_id,
             SourceEvent.idempotency_key == payload.idempotency_key,
             SourceEvent.source_domain == "workforce",
-            SourceEvent.dedupe_status.in_(["accepted", "stale_rejected"]),
+            SourceEvent.claims_idempotency_key.is_(True),
         )
         .order_by(desc(SourceEvent.occurred_at_utc))
     )
@@ -4407,6 +4409,7 @@ def _process_workforce_change_event_core(
             occurred_at_utc=event_ts,
             quality_status="stale",
             dedupe_status="stale_rejected",
+            claims_idempotency_key=True,
             payload={
                 "event_type": payload.event_type,
                 "employee_id": payload.employee_id,
@@ -4662,6 +4665,7 @@ def _process_workforce_change_event_core(
         occurred_at_utc=event_ts,
         quality_status="good",
         dedupe_status="accepted",
+        claims_idempotency_key=True,
         payload=src_payload,
         config_version=plant.config_version,
         is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
@@ -5696,7 +5700,6 @@ def _open_ehs_human_case_core(
         raise ValueError(f"Zone '{zone_id}' not found in plant '{plant_id}'")
 
     tmap = get_threshold_map(db, plant_id)
-    dedupe_s = int(get_num_config(tmap, "dedupe_window", 300.0))
     ack_sla_s = int(get_num_config(tmap, "sla_ownership_ack", 300.0))
     lead_sla_s = int(get_num_config(tmap, "sla_supervisor_approval", 600.0))
     exec_sla_s = int(get_num_config(tmap, "sla_execution", 3600.0))
@@ -5713,14 +5716,16 @@ def _open_ehs_human_case_core(
         zone_id=zone_id,
         employee_id=None,
         now_utc=now_utc,
-        dedupe_s=dedupe_s,
         config_version=plant.config_version,
-        payload={"incident_type": incident_type, "severity": severity, **(source_metadata or {})},
+        payload={"incident_type": incident_type, "severity": severity, "zone_id": zone_id, "description": description, **(source_metadata or {})},
     )
     if dup_resp is not None and dup_resp.get("case_id"):
         existing = db.get(IncidentCase, dup_resp["case_id"])
         if existing:
             return existing
+
+    if src_ev is None:
+        raise ValueError("EHS source event was rejected.")
 
     corr_s = int(get_num_config(tmap, "correlation_window", 1800.0))
     case, correlation_reason = _find_correlatable_case(

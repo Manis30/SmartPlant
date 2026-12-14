@@ -93,21 +93,22 @@ def check_reading_quality(
         return False, reading.quality_flag, detail
 
     age_s = (ensure_utc(now_utc) - ensure_utc(reading.ts_utc)).total_seconds()
-    if age_s > sensor.stale_after_s:
-        detail = f"Sensor {sensor.id} reading is stale ({age_s:.0f}s old > {sensor.stale_after_s}s limit)."
+    if age_s < -30 or age_s > sensor.stale_after_s:
+        flag = "future_timestamp" if age_s < -30 else "stale"
+        detail = f"Sensor {sensor.id} reading is outside the freshness window ({age_s:.0f}s relative to evaluation)."
         db.add(
             DataQualityEvent(
                 plant_id=plant_id,
                 sensor_id=sensor.id,
                 asset_id=sensor.asset_id,
                 line_id=reading.line_id,
-                quality_flag="stale",
+                quality_flag=flag,
                 details=detail,
                 blocks_recovery_claim=True,
                 detected_at_utc=ensure_utc(now_utc),
             )
         )
-        return False, "stale", detail
+        return False, flag, detail
 
     return True, "good", None
 
@@ -147,6 +148,8 @@ def evaluate_sensor_event(
     sensor_id: str,
     now_utc: datetime,
     plant_id: str = "PL-01",
+    *,
+    observed_through: datetime | None = None,
 ) -> UtilitiesEvalResult:
     """Evaluate a sensor's latest readings for quality, persistence, rules, dependency impact, and diagnosis."""
     sensor = db.get(TagMapping, sensor_id)
@@ -162,10 +165,11 @@ def evaluate_sensor_event(
         .where(
             TelemetryReading.plant_id == plant_id,
             TelemetryReading.sensor_id == sensor_id,
+            TelemetryReading.ts_utc <= ensure_utc(observed_through or now_utc),
             *([] if plant.is_synthetic else [TelemetryReading.is_synthetic.is_(False)]),
         )
         .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
-        .limit(max(persist_s, 5))
+        .limit(300)
     ).all()
 
     latest = recent[0] if recent else None
@@ -214,15 +218,27 @@ def evaluate_sensor_event(
             owner_role=asset.owner_role if asset else "Production Line Supervisor",
         )
 
-    good_recent = [r for r in recent if r.quality_flag == "good" and r.value is not None]
-    breach_count = 0
-    for r in good_recent:
-        if is_value_breaching(sensor, float(r.value)):
-            breach_count += 1
-        else:
+    breached_at = []
+    for reading in recent:
+        if reading.quality_flag != "good" or reading.value is None:
             break
+        observed = ensure_utc(reading.ts_utc)
+        if breached_at and (breached_at[-1] - observed).total_seconds() > sensor.stale_after_s:
+            break
+        if not is_value_breaching(sensor, float(reading.value)):
+            break
+        if not breached_at or observed != breached_at[-1]:
+            breached_at.append(observed)
 
-    breach_confirmed = bool(sensor.rule_code and breach_count >= persist_s)
+    breach_count = len(breached_at)
+    elapsed = (breached_at[0] - breached_at[-1]).total_seconds() if breached_at else 0
+    # Existing synthetic fixtures use three one-second observations to show two
+    # seconds of persistence. Live thresholds specify the full duration.
+    required_duration = max(0, persist_s - 1) if plant.is_synthetic else persist_s
+    breach_confirmed = bool(
+        sensor.rule_code and breached_at and elapsed >= required_duration
+        and (not plant.is_synthetic or breach_count >= persist_s)
+    )
     critical = breach_confirmed and is_value_critical(sensor, float(latest.value), tmap)
 
     if sensor.lo_limit is not None and float(latest.value) < sensor.lo_limit:

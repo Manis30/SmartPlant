@@ -45,7 +45,6 @@ from app.models import (
     ScheduledJob,
     SourceEvent,
     TagMapping,
-    TelemetryReading,
     UtilityAsset,
     WorkforceCandidateEval,
     WorkAction,
@@ -64,7 +63,9 @@ from app.schemas.api import (
     WorkforceChangeEventRequest,
 )
 from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
-from app.services.event_ingest_queue import enqueue_event_job, list_ingest_jobs, serialize_ingest_job
+from app.services.event_ingest_queue import (
+    enqueue_event_job, find_ingest_job, ingest_job_hash, list_ingest_jobs, serialize_ingest_job,
+)
 from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.production_ingest import ingest_production_context_event
 from app.services.agents.workforce_agent import (
@@ -77,6 +78,10 @@ from app.services.config_service import get_plant
 from app.services.agents.ehs_agent import PERMIT_STATUS_MAX_AGE_SECONDS
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
+    EventKeyConflict,
+    find_claimed_source_event,
+    replay_source_result,
+    source_payload_hash,
     append_case_event,
     generate_shift_handover,
     open_ehs_human_case,
@@ -131,9 +136,15 @@ def _source_metadata(body: Any, *, fallback_source: str, source_ts_utc, is_synth
         "source_id": body.source_id or fallback_source,
         "source_sequence": body.source_sequence,
         "schema_version": body.schema_version,
-        "source_ts_utc": ensure_utc(source_ts_utc).isoformat(),
+        "source_ts_utc": ensure_utc(source_ts_utc).isoformat() if source_ts_utc is not None else None,
         "is_synthetic": is_synthetic,
     }
+
+
+def _check_source_time(source_time, received_at, *, max_age: timedelta) -> None:
+    elapsed = received_at - ensure_utc(source_time)
+    if elapsed < -timedelta(seconds=30) or elapsed > max_age:
+        raise HTTPException(status_code=422, detail="Source timestamp is outside the server delivery window.")
 
 
 def _reject_live_feed_to_synthetic_plant(plant, actor: ActorContext) -> None:
@@ -767,6 +778,7 @@ def import_telemetry_csv(
             "values": row.values,
             "quality_flag": row.quality_flag,
             "age_offset_s": 0,
+            "write_telemetry": True,
             "event_ts_utc": ts.isoformat(),
             "source_metadata": _source_metadata(
                 row,
@@ -785,22 +797,6 @@ def import_telemetry_csv(
             actor=actor,
             now_utc=current_time,
         )
-        if created:
-            value = row.values[0] if row.values else None
-            db.add(
-                TelemetryReading(
-                    plant_id=plant_id,
-                    sensor_id=tag.id,
-                    asset_id=tag.asset_id,
-                    ts_utc=ts,
-                    value=value,
-                    unit=tag.unit,
-                    quality_flag=row.quality_flag,
-                    source_system=row.source_id or tag.source_protocol,
-                    config_version=tag.config_version,
-                    is_synthetic=synthetic,
-                )
-            )
         results.append({"sensor_id": row.sensor_id, "idempotency_key": row.idempotency_key, "job_id": job.id, "created": created, "conflict": is_conflict})
     db.commit()
     return {
@@ -838,80 +834,53 @@ def inject_utility_event(
     if not tag or tag.plant_id != plant_id:
         raise HTTPException(status_code=404, detail=f"Sensor '{body.sensor_id}' not found for plant {plant_id}")
     plant = get_plant(db, plant_id)
+    received_at = utcnow()
+    if not plant.is_synthetic and (body.source_ts_utc is None or not body.idempotency_key):
+        raise HTTPException(status_code=422, detail="Live utility intake requires source_ts_utc and idempotency_key.")
     now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
-    ev_ts = now + timedelta(seconds=max(0, len(body.values) - 1))
+    ev_ts = now + timedelta(seconds=len(body.values) - 1)
     idem = body.idempotency_key or f"manual-{plant_id}-{body.sensor_id}-{int(ev_ts.timestamp())}"
-
+    metadata = _source_metadata(
+        body, fallback_source=f"{tag.source_protocol}:{tag.id}", source_ts_utc=body.source_ts_utc,
+        is_synthetic=plant.is_synthetic,
+    )
+    burst = {"values": body.values, "quality_flag": body.quality_flag, "age_offset_s": body.age_offset_s}
+    payload = {"sensor_id": tag.id, **burst, "event_ts_utc": ev_ts.isoformat(),
+               "source_metadata": metadata, "write_telemetry": True}
+    _acquire_xact_lock(db, "source_event", f"{plant_id}:utilities:{idem}")
+    existing = find_claimed_source_event(db, plant_id, "utilities", idem)
+    if existing and existing.payload_hash == source_payload_hash({"sensor_id": tag.id, **metadata, "telemetry": burst}):
+        return replay_source_result(existing)
+    if existing:
+        raise HTTPException(status_code=409, detail="Source key already exists with a different payload.")
+    queued = find_ingest_job(db, plant_id, "utilities", idem)
+    if queued:
+        if queued.payload_hash != ingest_job_hash(plant_id, "utilities", "UTILITY_SIGNAL_CHECK", payload):
+            return _conflict_job_response(queued, plant.timezone)
+        return _accepted_job_response(queued, plant.timezone, created=False)
+    if body.source_ts_utc is not None:
+        _check_source_time(now, received_at, max_age=timedelta(hours=24))
+        _check_source_time(ev_ts, received_at, max_age=timedelta(hours=24))
     if async_mode:
         job, created, is_conflict = enqueue_event_job(
-            db,
-            plant_id=plant_id,
-            source_domain="utilities",
-            event_type="UTILITY_SIGNAL_CHECK",
-            idempotency_key=idem,
-            request_payload={
-                "sensor_id": tag.id,
-                "values": body.values,
-                "quality_flag": body.quality_flag,
-                "age_offset_s": body.age_offset_s,
-                "event_ts_utc": ev_ts.isoformat(),
-                "source_metadata": _source_metadata(body, fallback_source=f"{tag.source_protocol}:{tag.id}", source_ts_utc=ev_ts, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch),
-            },
-            actor=actor,
-            now_utc=utcnow(),
+            db, plant_id=plant_id, source_domain="utilities", event_type="UTILITY_SIGNAL_CHECK",
+            idempotency_key=idem, request_payload=payload, actor=actor, now_utc=received_at,
         )
         if is_conflict:
             return _conflict_job_response(job, plant.timezone)
         if created:
-            for idx, val in enumerate(body.values):
-                ts = now + timedelta(seconds=idx) - timedelta(seconds=body.age_offset_s)
-                db.add(
-                    TelemetryReading(
-                        plant_id=tag.plant_id,
-                        sensor_id=tag.id,
-                        asset_id=tag.asset_id,
-                        ts_utc=ts,
-                        value=val,
-                        unit=tag.unit,
-                        quality_flag=body.quality_flag,
-                        source_system=tag.source_protocol,
-                        config_version=tag.config_version,
-                        is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
-                    )
-                )
             db.commit()
         return _accepted_job_response(job, plant.timezone, created=created)
-
-    for idx, val in enumerate(body.values):
-        ts = now + timedelta(seconds=idx) - timedelta(seconds=body.age_offset_s)
-        db.add(
-            TelemetryReading(
-                plant_id=tag.plant_id,
-                sensor_id=tag.id,
-                asset_id=tag.asset_id,
-                ts_utc=ts,
-                value=val,
-                unit=tag.unit,
-                quality_flag=body.quality_flag,
-                source_system=tag.source_protocol,
-                config_version=tag.config_version,
-                is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch,
-            )
-        )
-    db.flush()
     try:
-        res = process_utility_sensor_event(
-            db,
-            sensor_id=tag.id,
-            idempotency_key=idem,
-            now_utc=ev_ts,
-            actor=actor,
-            plant_id=plant_id,
-            source_metadata=_source_metadata(body, fallback_source=f"{tag.source_protocol}:{tag.id}", source_ts_utc=ev_ts, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch),
+        return process_utility_sensor_event(
+            db, sensor_id=tag.id, idempotency_key=idem, now_utc=ev_ts,
+            actor=actor, plant_id=plant_id, telemetry=burst,
+            source_metadata={**metadata, "server_received_at_utc": received_at.isoformat()},
         )
+    except EventKeyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return res
 
 
 @router.get("/energy/overview")
@@ -1010,8 +979,11 @@ def trigger_energy_case(
 ) -> Any:
     """Unified, idempotent Energy domain entry point (ToU shift / air leak / PF / standby)."""
     plant = get_plant(db, plant_id)
+    received_at = utcnow()
+    if body.source_ts_utc is not None:
+        _check_source_time(body.source_ts_utc, received_at, max_age=timedelta(hours=24))
     now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
-    source_metadata = _source_metadata(body, fallback_source="energy_api", source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
+    source_metadata = _source_metadata(body, fallback_source="energy_api", source_ts_utc=body.source_ts_utc, is_synthetic=plant.is_synthetic)
     idem = body.idempotency_key or f"energy-{plant_id}-{body.measure_type}-{body.line_id or body.asset_id}-{int(now.timestamp())}"
     if async_mode:
         if body.line_id:
@@ -1054,15 +1026,21 @@ def trigger_energy_case(
             actor=actor,
             now_utc=now,
             plant_id=plant_id,
-            source_metadata=source_metadata,
+            source_metadata={**source_metadata, "server_received_at_utc": received_at.isoformat()},
         )
+    except EventKeyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("case_id"):
+        return res
     case = db.get(IncidentCase, res["case_id"])
     if not case:
         raise HTTPException(status_code=500, detail="Energy case persistence failed")
     detail = serialize_case_detail(db, case, plant.timezone)
     detail["event_status"] = res["status"]
+    if "original_result" in res:
+        detail["original_result"] = res["original_result"]
     return detail
 
 
@@ -1256,7 +1234,7 @@ def report_workforce_absence(
     """Unified, idempotent Workforce domain entry point: report an operator absent and open a cover case."""
     plant = get_plant(db, plant_id)
     now = ensure_utc(body.event_ts_utc or body.source_ts_utc or _sim_now(db, plant_id))
-    source_metadata = _source_metadata(body, fallback_source=body.source_system, source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
+    source_metadata = _source_metadata(body, fallback_source=body.source_system, source_ts_utc=body.event_ts_utc or body.source_ts_utc, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
     idem = body.idempotency_key or f"wf-absence-{plant_id}-{body.employee_id}-{int(now.timestamp())}"
     if async_mode:
         emp = db.get(Employee, body.employee_id)
@@ -1300,8 +1278,12 @@ def report_workforce_absence(
             category=body.category,
             source_metadata=source_metadata,
         )
+    except EventKeyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404 if "not found" in str(exc).lower() else 400, detail=str(exc)) from exc
+    if not res.get("case_id"):
+        return res
     case = db.get(IncidentCase, res["case_id"])
     if not case:
         raise HTTPException(status_code=500, detail="Workforce case persistence failed")
@@ -1463,7 +1445,7 @@ def report_ehs_incident(
         if not zone or zone.plant_id != plant_id:
             raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'")
         now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
-        source_metadata = _source_metadata(body, fallback_source="ehs_portal", source_ts_utc=now, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
+        source_metadata = _source_metadata(body, fallback_source="ehs_portal", source_ts_utc=body.source_ts_utc, is_synthetic=plant.is_synthetic and actor.is_synthetic_role_switch)
         idem = body.idempotency_key or f"ehs-{plant_id}-{body.zone_id}-{body.incident_type}-{int(now.timestamp())}"
         job, created, is_conflict = enqueue_event_job(
             db,
@@ -1502,12 +1484,14 @@ def report_ehs_incident(
             source_metadata=_source_metadata(
                 body,
                 fallback_source="ehs_portal",
-                source_ts_utc=body.source_ts_utc or _sim_now(db, plant_id),
+                source_ts_utc=body.source_ts_utc,
                 is_synthetic=get_plant(db, plant_id).is_synthetic and actor.is_synthetic_role_switch,
             ),
         )
         plant = get_plant(db, plant_id)
         return serialize_case_detail(db, case, plant.timezone)
+    except EventKeyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1530,6 +1514,8 @@ def ingest_read_only_ehs_panel_event(
     if not zone or zone.plant_id != plant_id:
         raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'.")
 
+    received_at = utcnow()
+    _check_source_time(body.source_ts_utc, received_at, max_age=timedelta(minutes=5))
     severity = {"alarm": "Critical", "fault": "High", "supervisory": "Medium"}[body.signal_kind]
     incident_type = {
         "alarm": "Fire panel alarm",

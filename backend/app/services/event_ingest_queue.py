@@ -84,6 +84,24 @@ def serialize_ingest_job(job: EventIngestJob, tz: str) -> dict[str, Any]:
     }
 
 
+def ingest_job_hash(plant_id: str, domain: str, event_type: str, payload: dict[str, Any]) -> str:
+    normalized = dict(payload)
+    metadata = normalized.get("source_metadata")
+    if isinstance(metadata, dict) and "source_ts_utc" in metadata and metadata["source_ts_utc"] is None:
+        normalized.pop("event_ts_utc", None)
+    return _canonical_hash({
+        "plant_id": plant_id, "source_domain": domain, "event_type": event_type, "payload": normalized,
+    })
+
+
+def find_ingest_job(db: Session, plant_id: str, domain: str, key: str) -> EventIngestJob | None:
+    return db.scalar(select(EventIngestJob).where(
+        EventIngestJob.plant_id == plant_id,
+        EventIngestJob.source_domain == domain,
+        EventIngestJob.idempotency_key == key,
+    ))
+
+
 def enqueue_event_job(
     db: Session,
     *,
@@ -102,15 +120,8 @@ def enqueue_event_job(
     Returns (job, created, is_conflict).
     """
     _acquire_xact_lock(db, "ingest_job", f"{plant_id}:{source_domain}:{idempotency_key}")
-    p_hash = _canonical_hash({"plant_id": plant_id, "source_domain": source_domain, "event_type": event_type, "payload": request_payload})
-
-    existing = db.scalar(
-        select(EventIngestJob).where(
-            EventIngestJob.plant_id == plant_id,
-            EventIngestJob.source_domain == source_domain,
-            EventIngestJob.idempotency_key == idempotency_key,
-        )
-    )
+    p_hash = ingest_job_hash(plant_id, source_domain, event_type, request_payload)
+    existing = find_ingest_job(db, plant_id, source_domain, idempotency_key)
     if existing:
         if existing.payload_hash != p_hash:
             log_audit(
@@ -314,7 +325,12 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
             now_utc=ev_ts,
             actor=actor,
             plant_id=job.plant_id,
-            source_metadata=p.get("source_metadata"),
+            source_metadata={
+                **(p.get("source_metadata") or {}),
+                "server_received_at_utc": ensure_utc(job.received_at_utc).isoformat(),
+            },
+            telemetry={k: p[k] for k in ("values", "quality_flag", "age_offset_s")}
+            if p.get("write_telemetry") else None,
         )
 
     if job.source_domain == "energy":
@@ -328,7 +344,8 @@ def _execute_domain_job(db: Session, job: EventIngestJob) -> dict[str, Any]:
             actor=actor,
             now_utc=ev_ts,
             plant_id=job.plant_id,
-            source_metadata=p.get("source_metadata"),
+            source_metadata={**(p.get("source_metadata") or {}),
+                             "server_received_at_utc": ensure_utc(job.received_at_utc).isoformat()},
         )
 
     if job.source_domain == "workforce":

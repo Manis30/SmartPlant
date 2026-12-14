@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **WP-04** adds permanent source key claims, utility burst bounds and server-clock freshness. Replayed utility requests reuse their original result without writing duplicate readings.
+
 - **WP-03** allocates case, action, evidence, EHS, M&V, handover and alarm codes from PostgreSQL sequences shared across plants.
 
 - **WP-02** preserves MES observations when utility alarms affect a line. Synthetic scenarios supply separate, labelled MES observations.

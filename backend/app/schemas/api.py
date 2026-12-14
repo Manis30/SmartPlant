@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -57,10 +57,12 @@ class SourceEnvelope(BaseModel):
 
 class UtilityInjectRequest(SourceEnvelope):
     sensor_id: str = "S-AC-01-press"
-    values: list[float | None] = Field(default_factory=lambda: [4.65, 4.60, 4.55])
+    values: list[Annotated[float, Field(allow_inf_nan=False)] | None] = Field(
+        default_factory=lambda: [4.65, 4.60, 4.55], min_length=1, max_length=300,
+    )
     quality_flag: Literal["good", "stale", "missing", "out_of_range", "comms_loss"] = "good"
-    age_offset_s: int = 0
-    idempotency_key: str | None = None
+    age_offset_s: int = Field(default=0, ge=0, le=86400)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class WorkforceAbsenceRequest(SourceEnvelope):
