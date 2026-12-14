@@ -61,3 +61,5 @@ Previously the probe returned a numeric `seeded_plants` count and HTTP 503 when 
 Impact responses may now include `production_output_observed` as a measured good-unit counter delta. This is additive and is not a production-loss or savings claim.
 
 Energy M&V remains response-compatible. A matched window below `min_detectable_savings_kwh` is returned as `Measured_NoSavings`, not `Verified`.
+
+Service-account creation now requires `expires_at_utc`. Account listings add expiry and last-use timestamps. Existing accounts receive a one-time migration expiry and must be rotated.

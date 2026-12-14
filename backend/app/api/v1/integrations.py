@@ -233,6 +233,7 @@ class PlantMasterDataRequest(_MasterRow):
 class ServiceAccountCreateRequest(_MasterRow):
     name: str = Field(min_length=2, max_length=120)
     source_domain: Literal["production", "utilities", "workforce", "ehs"]
+    expires_at_utc: datetime
 
 
 class PayrollSettlementRequest(_MasterRow):
@@ -654,6 +655,7 @@ def create_integration_service_account(
         token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
         created_by_role=actor.role,
         created_by_name=actor.actor_name,
+        expires_at_utc=ensure_utc(body.expires_at_utc),
     )
     db.add(account)
     log_audit(
@@ -699,6 +701,8 @@ def list_integration_service_accounts(
                 "active": row.is_active,
                 "created_at_utc": row.created_at_utc.isoformat(),
                 "revoked_at_utc": row.revoked_at_utc.isoformat() if row.revoked_at_utc else None,
+                "expires_at_utc": row.expires_at_utc.isoformat(),
+                "last_used_at_utc": row.last_used_at_utc.isoformat() if row.last_used_at_utc else None,
             }
             for row in accounts
         ],

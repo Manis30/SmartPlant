@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.time_utils import utcnow
 from app.db.session import get_db, set_oidc_identity_scope, set_plant_scope, set_service_account_scope
 from app.models.plant import Plant
 from app.models.system import AppRolePermission, IdentityPlantEntitlement, IntegrationServiceAccount
@@ -649,12 +650,18 @@ def resolve_ingestion_actor(
             IntegrationServiceAccount.is_active.is_(True),
         )
     )
+    now_utc = utcnow()
     if not account or not hmac.compare_digest(account.token_hash, candidate_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid service credential.",
             headers={"WWW-Authenticate": "SmartPlant-Service"},
         )
+    if account.expires_at_utc <= now_utc:
+        account.is_active = False
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service credential has expired.")
+    account.last_used_at_utc = now_utc
     requested_plant = _resolve_requested_plant_selector(plant_id, x_plant_id)
     if requested_plant and requested_plant != account.plant_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service credential is bound to another plant.")
