@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Any
-
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -105,25 +103,18 @@ def get_meter_boundary(
     return None
 
 
-def next_prefixed_code(db: Session, column: Any, prefix: str, start: int) -> str:
-    """Return a monotonically increasing unique code '<prefix><max+1>' safe across per-plant resets."""
-    # Identifiers such as case_code are globally unique. Request sessions are
-    # plant-scoped, so this narrow internal scan must see all allocated codes.
-    # A transaction lock prevents simultaneous plants selecting the same ID.
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:code_lock, 0))"),
-            {"code_lock": f"smartplant:global_code:{prefix}"},
-        )
-    codes = db.scalars(select(column).execution_options(allow_global_code_scan=True)).all()
-    max_num = start - 1
-    plen = len(prefix)
-    for code in codes:
-        if isinstance(code, str) and code.startswith(prefix):
-            try:
-                num = int(code[plen:])
-                if num > max_num:
-                    max_num = num
-            except ValueError:
-                continue
-    return f"{prefix}{max_num + 1}"
+_CODE_SEQUENCES = {
+    "CS-": "seq_case_code",
+    "ACT-": "seq_action_code",
+    "EVD-": "seq_evidence_code",
+    "EHS-": "seq_ehs_code",
+    "MV-": "seq_mv_code",
+    "HO-": "seq_handover_code",
+    "ALM-": "seq_alarm_id",
+}
+
+
+def next_prefixed_code(db: Session, prefix: str) -> str:
+    sequence = _CODE_SEQUENCES[prefix]
+    number = db.scalar(text("SELECT nextval(CAST(:seq AS regclass))"), {"seq": f"public.{sequence}"})
+    return f"{prefix}{number}"

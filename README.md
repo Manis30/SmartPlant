@@ -251,6 +251,8 @@ Keep the token private and out of source control. Domo output is advisory and ca
 
 ## Verification
 
+Operational identifiers use PostgreSQL sequences shared across plants. Rollbacks can leave gaps. During the sequence migration pause application writers and deploy the updated API and worker together before resuming writes.
+
 Utility alarms identify exposed lines through asset dependencies. MES events supply observed production status and throughput. The line records the state source and observation time. Synthetic replays generate separate MES observations for simulated stops and restarts.
 
 Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. Provision the three runtime and migration logins as described below, then apply migrations with the migrator login. Pytest uses the API login for requests and the worker login for setup and background operations. The standalone web process leaves synthetic seeding to setup; local development with `PROCESS_ROLE=all` still seeds at startup.

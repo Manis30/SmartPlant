@@ -45,7 +45,7 @@ def create_human_reported_ehs_incident(
 
     ev = EvidenceRef(
         id=str(uuid.uuid4()),
-        evidence_code=next_prefixed_code(db, EvidenceRef.evidence_code, "EVD-", 1001),
+        evidence_code=next_prefixed_code(db, "EVD-"),
         case_id=case_id,
         evidence_type="EHS_REPORT" if human_reported else "EHS_PANEL_EVENT",
         source=f"Human report ({reported_by_role}) @ {zone.name}" if human_reported else f"Read-only fire panel event ({reported_by_name}) @ {zone.name}",
@@ -63,7 +63,7 @@ def create_human_reported_ehs_incident(
 
     inc = EhsIncident(
         id=str(uuid.uuid4()),
-        ehs_code=next_prefixed_code(db, EhsIncident.ehs_code, "EHS-", 2401),
+        ehs_code=next_prefixed_code(db, "EHS-"),
         plant_id=plant_id,
         case_id=case_id,
         reported_by_role=reported_by_role,
