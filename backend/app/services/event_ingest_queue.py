@@ -712,7 +712,7 @@ def get_worker_health_summary(db: Session) -> dict[str, Any]:
             func.count(EventIngestJob.id).label("total"),
             func.coalesce(func.sum(sa_case((EventIngestJob.status.in_(["queued", "retrying"]), 1), else_=0)), 0).label("pending"),
             func.coalesce(func.sum(sa_case((EventIngestJob.status == "failed_terminal", 1), else_=0)), 0).label("dead_letters"),
-            func.coalesce(func.sum(sa_case((EventIngestJob.status == "processing") & (EventIngestJob.locked_until_utc < now), 1), else_=0)), 0).label("expired_leases"),
+            func.coalesce(func.sum(sa_case(((EventIngestJob.status == "processing") & (EventIngestJob.locked_until_utc < now), 1), else_=0)), 0).label("expired_leases"),
         )
     ).one()
     return {
