@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- WP-11: record immutable, plant-scoped MES line transitions with optional good-unit, scrap, planned-stop, and stop-reason observations. Impact calculations use only attributable same-line stop/resume evidence.
+
 - **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
 
 - **WP-09** reports unavailable live energy estimates and empty KPI denominators as null. Synthetic assumptions remain labelled and separate from live values.

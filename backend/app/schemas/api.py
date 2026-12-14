@@ -124,6 +124,10 @@ class ProductionContextEventRequest(SourceEnvelope):
     order_code: str | None = Field(default=None, min_length=1, max_length=64)
     completed_qty: int | None = Field(default=None, ge=0, le=2_000_000_000)
     order_urgency_tier: Literal["Critical", "High", "Standard"] | None = None
+    good_units_total: int | None = Field(default=None, ge=0, le=2_000_000_000)
+    scrap_units_total: int | None = Field(default=None, ge=0, le=2_000_000_000)
+    planned_stop: bool | None = None
+    stop_reason_code: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def _require_update(self) -> "ProductionContextEventRequest":
@@ -136,6 +140,10 @@ class ProductionContextEventRequest(SourceEnvelope):
                 self.status_reason,
                 self.completed_qty,
                 self.order_urgency_tier,
+                self.good_units_total,
+                self.scrap_units_total,
+                self.planned_stop,
+                self.stop_reason_code,
             )
         ):
             raise ValueError("At least one production line or order field must be provided.")

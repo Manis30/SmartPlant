@@ -65,6 +65,30 @@ class Alarm(Base):
     case_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
 
 
+class LineStateTransition(Base):
+    """Immutable MES observations used for attributable production measurements."""
+
+    __tablename__ = "line_state_transitions"
+    __table_args__ = (
+        Index("ix_line_state_transitions_line_time", "plant_id", "line_id", "observed_at_utc"),
+        Index("uq_line_state_transitions_source", "plant_id", "source_event_id", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    line_id: Mapped[str] = mapped_column(ForeignKey("production_lines.id"), nullable=False, index=True)
+    source_event_id: Mapped[str] = mapped_column(ForeignKey("source_events.id"), nullable=False)
+    observed_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    units_per_hour_actual: Mapped[float | None] = mapped_column(Float, nullable=True)
+    good_units_total: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    scrap_units_total: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    planned_stop: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    stop_reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    quality_status: Mapped[str] = mapped_column(String(32), nullable=False, default="good")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
 class SourceEvent(Base):
     __tablename__ = "source_events"
     __table_args__ = (

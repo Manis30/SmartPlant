@@ -17,6 +17,7 @@ from app.models import (
     EnergyBaselineMv,
     EvidenceRef,
     IncidentCase,
+    LineStateTransition,
     LineBaselineSec,
     ProductionLine,
     ProductionOrder,
@@ -78,6 +79,21 @@ def recalculate_case_impact_ledger(
     closed_utc = ensure_utc(case.closed_at_utc) if case.closed_at_utc else None
 
     src_events = db.scalars(select(SourceEvent).where(SourceEvent.case_id == case.id)).all()
+    line_transitions = (
+        db.scalars(
+            select(LineStateTransition)
+            .join(SourceEvent, SourceEvent.id == LineStateTransition.source_event_id)
+            .where(
+                LineStateTransition.plant_id == case.plant_id,
+                SourceEvent.case_id == case.id,
+                LineStateTransition.line_id.in_(list(case.affected_lines or [])),
+                LineStateTransition.quality_status == "good",
+            )
+            .order_by(LineStateTransition.observed_at_utc)
+        ).all()
+        if case.affected_lines
+        else []
+    )
     evidences = db.scalars(select(EvidenceRef).where(EvidenceRef.case_id == case.id)).all()
     verifs = db.scalars(
         select(VerificationRecord).where(VerificationRecord.case_id == case.id).order_by(VerificationRecord.attempt.desc())
@@ -188,6 +204,28 @@ def recalculate_case_impact_ledger(
             resume_ts = r_t
             if se.id not in stop_resume_src_ids:
                 stop_resume_src_ids.append(se.id)
+
+    # Prefer attributable MES transitions over inferred case timestamps. A stopped
+    # interval is measured only when the same line reports an unplanned stop and a
+    # later running observation, with monotonic source evidence.
+    for line_id in {t.line_id for t in line_transitions}:
+        observations = [t for t in line_transitions if t.line_id == line_id]
+        for index, observation in enumerate(observations):
+            if observation.status != "stopped" or observation.planned_stop is True:
+                continue
+            following = next((item for item in observations[index + 1:] if item.status == "running"), None)
+            if following is None:
+                continue
+            candidate_stop = ensure_utc(observation.observed_at_utc)
+            candidate_resume = ensure_utc(following.observed_at_utc)
+            if candidate_resume < candidate_stop:
+                continue
+            if stop_ts is None or candidate_stop < stop_ts:
+                stop_ts = candidate_stop
+            if resume_ts is None or candidate_resume > resume_ts:
+                resume_ts = candidate_resume
+            stop_resume_src_ids.extend([observation.source_event_id, following.source_event_id])
+            break
 
     # 1. Downtime duration: NEVER claim case lifecycle (opened_at_utc -> closed_at_utc) as verified machine downtime
     has_line_or_asset = bool(affected_line_ids or (case.affected_assets or []))

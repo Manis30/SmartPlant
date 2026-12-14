@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc, utcnow
-from app.models import IncidentCase, Plant, ProductionLine, ProductionOrder, SourceEvent
+from app.models import IncidentCase, LineStateTransition, Plant, ProductionLine, ProductionOrder, SourceEvent
 from app.schemas.api import ProductionContextEventRequest
 from app.services.agent_observability import record_agent_run
 from app.services.config_service import MissingPlantConfiguration
@@ -32,7 +33,7 @@ def ingest_production_context_event(
     if not plant:
         raise ValueError(f"Plant '{plant_id}' does not exist.")
     line = db.scalar(
-        select(ProductionLine).where(ProductionLine.id == body.line_id, ProductionLine.plant_id == plant_id)
+        select(ProductionLine).where(ProductionLine.id == body.line_id, ProductionLine.plant_id == plant_id).with_for_update()
     )
     if not line:
         raise ValueError(f"Line '{body.line_id}' does not belong to plant '{plant_id}'.")
@@ -77,6 +78,10 @@ def ingest_production_context_event(
         "order_code": body.order_code,
         "completed_qty": body.completed_qty,
         "order_urgency_tier": body.order_urgency_tier,
+        "good_units_total": body.good_units_total,
+        "scrap_units_total": body.scrap_units_total,
+        "planned_stop": body.planned_stop,
+        "stop_reason_code": body.stop_reason_code,
     }
     source_event, duplicate = _check_idempotency_and_record_source(
         db,
@@ -97,6 +102,24 @@ def ingest_production_context_event(
     if source_event is None:
         db.commit()
         return {"status": "suppressed_duplicate"}
+
+    db.add(
+        LineStateTransition(
+            id=str(uuid.uuid4()),
+            plant_id=plant_id,
+            line_id=line.id,
+            source_event_id=source_event.id,
+            observed_at_utc=occurred_at,
+            status=body.status,
+            units_per_hour_actual=body.units_per_hour_actual,
+            good_units_total=body.good_units_total,
+            scrap_units_total=body.scrap_units_total,
+            planned_stop=body.planned_stop,
+            stop_reason_code=body.stop_reason_code,
+            quality_status="good",
+            is_synthetic=bool(plant.is_synthetic),
+        )
+    )
 
     current_source_ts = ensure_utc(line.source_updated_at_utc) if line.source_updated_at_utc else None
     if current_source_ts and occurred_at < current_source_ts:
