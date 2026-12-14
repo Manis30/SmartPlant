@@ -12,6 +12,7 @@
 - Shift handovers can now be acknowledged once with issuer and subject identity, preserving an auditable receipt.
 - Plants now persist an explicit `operating_mode` (`synthetic_development` or `live_evaluation`) and expose it in plant and adapter status responses.
 - Added an auditable manual issue-report endpoint for plants without complete automated integrations. It records reports only and does not execute plant or HR actions.
+- Added a bounded plant-scoped read endpoint for manual issue reports with identity and provenance fields.
 
 - **WP-10** requires live recovery to pass a recorded hold window and throttles repeated MES verification.
 

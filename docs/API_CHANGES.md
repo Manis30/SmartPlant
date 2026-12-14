@@ -73,3 +73,5 @@ Added `POST /api/v1/handovers/{handover_code}/acknowledge`. It is idempotent and
 Plant and adapter status responses add `operating_mode`. This is additive; `is_synthetic` remains available for compatibility.
 
 Added `POST /api/v1/manual-issues` for authenticated advisory issue reports. Reports are plant-scoped, identity-stamped, auditable, and never treated as executed work.
+
+Added `GET /api/v1/manual-issues`, returning at most 200 latest plant-scoped reports with provenance.

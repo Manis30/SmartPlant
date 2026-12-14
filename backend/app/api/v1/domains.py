@@ -125,6 +125,37 @@ def report_manual_issue(
     return {"id": row.id, "status": row.status, "plant_id": plant_id, "reported_at_utc": row.reported_at_utc.isoformat(), "is_synthetic": row.is_synthetic}
 
 
+@router.get("/manual-issues")
+def list_manual_issues(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(ManualIssueReport)
+        .where(ManualIssueReport.plant_id == plant_id)
+        .order_by(desc(ManualIssueReport.reported_at_utc))
+        .limit(200)
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "plant_id": row.plant_id,
+            "location": row.location,
+            "description": row.description,
+            "severity": row.severity,
+            "line_id": row.line_id,
+            "asset_id": row.asset_id,
+            "status": row.status,
+            "reported_by_issuer": row.reported_by_issuer,
+            "reported_by_subject": row.reported_by_subject,
+            "reported_at_utc": row.reported_at_utc.isoformat(),
+            "is_synthetic": row.is_synthetic,
+        }
+        for row in rows
+    ]
+
+
 def _sim_now(db: Session, plant_id: str = "PL-01"):
     return plant_now_utc(db, plant_id)
 
