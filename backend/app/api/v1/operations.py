@@ -139,9 +139,8 @@ def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
     settings = get_settings()
     try:
         db.execute(text("SELECT 1"))
-        plant_count = db.scalar(select(func.count(Plant.id))) or 0
-        if plant_count == 0:
-            raise HTTPException(status_code=503, detail="Database connected but no plants are seeded.")
+        # The health probe has no tenant identity. Check schema access here.
+        db.execute(select(Plant.id).limit(0))
         worker_summary = get_worker_health_summary(db)
     except HTTPException:
         raise
@@ -153,7 +152,7 @@ def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
     return {
         "status": "ready",
         "database": "ready",
-        "seeded_plants": plant_count,
+        "seeded_plants": None,
         "domo_configured": settings.domo_configured,
         "process_role": settings.process_role,
         "in_process_worker_enabled": settings.in_process_worker_enabled,

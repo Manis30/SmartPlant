@@ -20,3 +20,9 @@ The directory tables `plants`, `identity_plant_entitlements`, and `integration_s
 ## Synthetic and live evaluation configuration
 
 Synthetic plants retain seeded demo action policies, including executor defaults. Live plants receive no synthetic policy defaults. Evaluation and execution paths must fail closed when a required live-plant action policy, approver role, executor role, or current approval binding is missing or stale.
+
+## WP-01 database coverage
+
+Backend CI provisions a disposable PostgreSQL database and runs Alembic as the migration owner. The isolation tests connect as the API and worker logins, exercise transaction-local plant scope, and check the database catalog for forced policies on direct and indirect tenant tables.
+
+In a new Alembic revision, call `app.db.rls.force_tenant_rls(op.get_bind(), table, tenant_predicate)` after creating each tenant table. The predicate is SQL authored in the migration. Bind direct ownership to `NULLIF(current_setting('smartplant.plant_id', true), '')` and verify ownership through every tenant foreign key. A nullable link alone cannot establish ownership. See the backend verification section in the README for local test setup.

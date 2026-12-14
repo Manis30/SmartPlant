@@ -251,12 +251,14 @@ Keep the token private and out of source control. Domo output is advisory and ca
 
 ## Verification
 
-Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. The test bootstrap applies Alembic migrations before the suite and refuses to fall back to the application's `DATABASE_URL`:
+Run the backend suite against a dedicated PostgreSQL database whose name includes `test`. Provision the three runtime and migration logins as described below, then apply migrations with the migrator login. Pytest uses the API login for requests and the worker login for setup and background operations. The standalone web process leaves synthetic seeding to setup; local development with `PROCESS_ROLE=all` still seeds at startup.
 
 ```powershell
-createdb smartplant_test
 cd backend
-$env:SMARTPLANT_TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/smartplant_test"
+$env:DATABASE_URL = "postgresql+psycopg://smartplant_migrator:<password>@127.0.0.1:5432/smartplant_test"
+uv run alembic upgrade head
+$env:SMARTPLANT_TEST_DATABASE_URL = "postgresql+psycopg://smartplant_api:<password>@127.0.0.1:5432/smartplant_test"
+$env:SMARTPLANT_TEST_WORKER_DATABASE_URL = "postgresql+psycopg://smartplant_worker:<password>@127.0.0.1:5432/smartplant_test"
 uv run pytest -q
 ```
 
