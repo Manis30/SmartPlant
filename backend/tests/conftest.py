@@ -22,6 +22,8 @@ if "test" not in database_name:
 # Override application configuration before any app/database imports happen in tests.
 os.environ["DATABASE_URL"] = test_database_url
 os.environ["APP_ENV"] = "test"
+os.environ["AUTH_MODE"] = "demo"
+os.environ["ALLOW_DEMO_AUTH"] = "true"
 os.environ["PROCESS_ROLE"] = "web"
 os.environ["ENABLE_LIVE_TICKER"] = "false"
 os.environ["ENABLE_IN_PROCESS_INGEST_WORKER"] = "false"

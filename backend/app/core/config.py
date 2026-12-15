@@ -87,8 +87,8 @@ class Settings(BaseSettings):
     )
 
     # Authentication & generic OIDC/JWT settings
-    auth_mode: Literal["demo", "oidc"] = Field(default="demo", alias="AUTH_MODE")
-    allow_demo_auth: bool = Field(default=True, alias="ALLOW_DEMO_AUTH")
+    auth_mode: Literal["demo", "oidc"] = Field(default="oidc", alias="AUTH_MODE")
+    allow_demo_auth: bool = Field(default=False, alias="ALLOW_DEMO_AUTH")
     oidc_issuer: str = Field(default="", alias="OIDC_ISSUER")
     oidc_audience: str = Field(default="", alias="OIDC_AUDIENCE")
     oidc_jwks_url: str = Field(default="", alias="OIDC_JWKS_URL")

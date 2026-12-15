@@ -47,3 +47,4 @@
 - Added `docs/RUNBOOK.md` for runtime roles, migrations, backups, credentials, queue failures, recovery windows, panel outages, readiness gaps, and tenant-isolation verification.
 - P2-D1: live utility sensors without an explicit configured rule definition now fail closed instead of using implicit code behavior.
 - P2-D2: added an explicit live-plant employee analytics privacy switch, disabled by default for live plants.
+- P2-D3: authentication now defaults to OIDC with demo authentication disabled; tests must opt into demo mode explicitly.
