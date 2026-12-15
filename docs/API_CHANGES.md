@@ -98,3 +98,4 @@ Workforce absence recommendations now report unavailable confidence when the liv
 Correlated workforce approval recommendations now use the current roster evidence confidence.
 Equipment-recovery staffing recommendations now use current candidate eligibility and roster freshness confidence.
 Workforce absence deployment recommendations now fail closed when no fresh eligible candidate exists.
+Workforce change alternatives now expose evidence-derived confidence; unfilled gaps remain unavailable rather than receiving a fabricated score.
