@@ -95,3 +95,4 @@ Correlated maintenance staffing actions now derive confidence from current roste
 Allow-listed digital recheck actions now derive confidence from the recommendation's evidence references and plant mode.
 Workforce change cases now derive case confidence from their persisted source event.
 Workforce absence recommendations now report unavailable confidence when the live roster is stale or unavailable.
+Correlated workforce approval recommendations now use the current roster evidence confidence.

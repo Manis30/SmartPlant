@@ -1939,7 +1939,10 @@ def _process_utility_sensor_event_core(
                     "title": f"Approve {chosen_cand.restricted_action_type} for {chosen_cand.name} ({chosen_cand.employee_id})",
                     "reason": "; ".join(chosen_cand.reasons),
                     "evidence_ids": [ev_roster.evidence_code],
-                    "confidence": 0.95,
+                    "confidence": derive_confidence(
+                        [{"measured": bool(roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                        is_synthetic=plant.is_synthetic,
+                    )[0],
                     "expected_benefit": f"Provides eligible {req_skill} maintenance coverage (OT estimate {sym}{chosen_cand.est_ot_cost:,.0f}).",
                     "risks_constraints": "Current overtime/reassignment policy and rest/certification checks apply; no HRMS write is performed.",
                     "owner_role": "Workforce Coordinator",

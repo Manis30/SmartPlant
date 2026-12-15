@@ -13,6 +13,7 @@
 - Allow-listed digital recheck actions now use recommendation evidence confidence.
 - Workforce change cases now use persisted source-event confidence.
 - Workforce absence recommendations now fail closed on stale or unavailable live-roster confidence.
+- Correlated workforce approval recommendations now use current roster evidence confidence.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 
