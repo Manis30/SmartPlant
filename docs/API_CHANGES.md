@@ -94,3 +94,4 @@ Workforce absence case, priority, and replacement-action confidence now derive f
 Correlated maintenance staffing actions now derive confidence from current roster freshness and candidate eligibility.
 Allow-listed digital recheck actions now derive confidence from the recommendation's evidence references and plant mode.
 Workforce change cases now derive case confidence from their persisted source event.
+Workforce absence recommendations now report unavailable confidence when the live roster is stale or unavailable.

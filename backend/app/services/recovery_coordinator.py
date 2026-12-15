@@ -3568,7 +3568,10 @@ def _process_workforce_absence_event_core(
                      f"roster status is {'fresh' if roster_fresh else 'stale or unavailable'} and the event remains advisory."
             ),
             "evidence_ids": [ev_roster.evidence_code],
-            "confidence": 0.92 if roster_fresh else 0.55,
+            "confidence": derive_confidence(
+                [{"measured": roster_fresh, "quality": "good" if roster_fresh else "stale"}],
+                is_synthetic=plant.is_synthetic,
+            )[0],
             "expected_benefit": (
                 f"Addresses the staffing gap on {emp.line_id or emp.department}; estimated cover cost "
                 f"{sym}{estimated_cover_cost:,.2f} (not actual payroll cost)."
