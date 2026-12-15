@@ -5466,7 +5466,10 @@ def _process_workforce_change_event_core(
         priority_score=prio_score,
         priority_rank_label=prio_label,
         priority_breakdown=prio_breakdown,
-        confidence=0.91,
+        confidence=derive_confidence(
+            [{"measured": bool(src_ev.id), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         business_impact={
             "currency_code": plant.currency_code,
             "currency_symbol": sym,

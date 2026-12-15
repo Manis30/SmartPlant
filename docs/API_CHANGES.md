@@ -93,3 +93,4 @@ EHS case-level confidence and priority scoring now use the recorded incident evi
 Workforce absence case, priority, and replacement-action confidence now derive from the persisted absence source event.
 Correlated maintenance staffing actions now derive confidence from current roster freshness and candidate eligibility.
 Allow-listed digital recheck actions now derive confidence from the recommendation's evidence references and plant mode.
+Workforce change cases now derive case confidence from their persisted source event.

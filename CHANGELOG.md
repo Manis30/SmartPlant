@@ -11,6 +11,7 @@
 - Workforce absence cases, priorities, and replacement actions now use source-event evidence confidence.
 - Correlated maintenance staffing actions now use current roster freshness and eligibility confidence.
 - Allow-listed digital recheck actions now use recommendation evidence confidence.
+- Workforce change cases now use persisted source-event confidence.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 
