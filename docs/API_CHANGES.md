@@ -90,3 +90,4 @@ Human-reported EHS findings now derive confidence from the recorded incident evi
 EHS clearance recommendations and their approval-gated actions now use the same evidence-derived confidence value.
 Workforce replacement actions and recovery-priority confidence now reflect current eligible-worker evidence rather than fixed constants.
 EHS case-level confidence and priority scoring now use the recorded incident evidence instead of fixed confidence constants.
+Workforce absence case, priority, and replacement-action confidence now derive from the persisted absence source event.

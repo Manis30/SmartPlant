@@ -3824,7 +3824,10 @@ def _process_workforce_absence_event_core(
         max_urgency_weight=1.3,
         est_downtime_min=15,
         est_cost_exposure=est_cost,
-        confidence=0.92,
+        confidence=derive_confidence(
+            [{"measured": bool(src_ev.id), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         sources=[f"Roster shift {emp.shift_id}", f"Absence {emp.id}"],
     )
 
@@ -3844,7 +3847,10 @@ def _process_workforce_absence_event_core(
         priority_score=prio_score,
         priority_rank_label=prio_label,
         priority_breakdown=prio_breakdown,
-        confidence=0.92,
+        confidence=derive_confidence(
+            [{"measured": bool(src_ev.id), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         business_impact={
             "currency_code": plant.currency_code,
             "currency_symbol": sym,
@@ -3993,7 +3999,10 @@ def _process_workforce_absence_event_core(
         recommendation_id=rec_id,
         expected_benefit=case.recommendations[0]["expected_benefit"],
         risks_constraints=case.recommendations[0]["risks_constraints"],
-        confidence=0.92,
+        confidence=derive_confidence(
+            [{"measured": bool(src_ev.id), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,
