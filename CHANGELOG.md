@@ -39,3 +39,4 @@
 - P2-A3: live intake freshness windows and future skew now use validated plant configuration; synthetic age offsets remain demo-only.
 - P2-A4: added deterministic evidence-completeness confidence derivation with explicit confidence basis labels.
 - Recovery verification windows now schedule an idempotent due-time check, so closure does not depend on another MES event arriving.
+- P2-B1: plants now expose an explicit production evidence source mode (`mes`, `counter`, or `manual`) for readiness and pilot configuration.

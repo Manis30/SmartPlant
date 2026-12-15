@@ -30,6 +30,7 @@ class Plant(Base):
     )
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False)
     operating_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="synthetic_development")
+    production_source_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mes")
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
