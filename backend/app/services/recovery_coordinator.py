@@ -5615,7 +5615,10 @@ def _process_workforce_change_event_core(
             title=case.title,
             summary=case.recommendations[0]["reason"],
             severity=severity,
-            confidence=0.91,
+            confidence=derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=case.is_synthetic,
+            )[0],
             evidence_ids=[ev.evidence_code],
             metrics={
                 "event_type": payload.event_type,
@@ -5626,6 +5629,10 @@ def _process_workforce_change_event_core(
                 "staffing_risk_level": staffing_risk["risk_level"],
                 "staffing_risk_score": staffing_risk["risk_score"],
                 "affected_total_gap": coverage["total_gap"],
+                "confidence_basis": derive_confidence(
+                    [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                    is_synthetic=case.is_synthetic,
+                )[1],
             },
             is_deterministic=True,
             created_at_utc=event_ts,
