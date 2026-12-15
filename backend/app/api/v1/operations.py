@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, func, select, text
 from sqlalchemy.orm import Session
@@ -53,6 +54,28 @@ from app.services.recovery_coordinator import compute_plant_value_summary
 from app.services.serializers import serialize_case_summary
 
 router = APIRouter()
+
+
+@router.get("/metrics", response_class=PlainTextResponse)
+def metrics(
+    metrics_token: str | None = Header(default=None, alias="X-Metrics-Token"),
+    db: Session = Depends(get_db),
+) -> str:
+    settings = get_settings()
+    if not settings.metrics_enabled or not settings.metrics_token:
+        raise HTTPException(status_code=404, detail="Metrics endpoint is disabled.")
+    if metrics_token != settings.metrics_token:
+        raise HTTPException(status_code=401, detail="Invalid metrics token.")
+    worker = get_worker_health_summary(db)
+    queue = worker.get("queue", {})
+    lines = [
+        f"smartplant_ingest_jobs_total {queue.get('total_jobs', 0)}",
+        f"smartplant_ingest_jobs_pending {queue.get('pending_jobs', 0)}",
+        f"smartplant_ingest_dead_letters {queue.get('dead_letters', 0)}",
+        f"smartplant_ingest_expired_leases {queue.get('expired_leases', 0)}",
+        f"smartplant_workers_active {worker.get('active_workers', 0)}",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 @router.get("/data-readiness")

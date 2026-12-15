@@ -79,3 +79,4 @@ MES observations used for impact attribution are now selected by plant, affected
 Plant and adapter status responses add `production_source_mode` as an additive field. Valid modes are `mes`, `counter`, and `manual`; the value is descriptive until the corresponding source is configured.
 Added `POST /api/v1/production/manual-observation`. The authenticated recorder must provide a distinct confirmer issuer and subject; the observation is stored as confirmed evidence and never directly closes a case.
 Added `GET /api/v1/energy/detect`. It returns deterministic opportunities and blocked reasons from configured line SEC evidence; it does not create cases, actions, or approvals.
+Added `GET /api/v1/metrics`, disabled by default and protected by `X-Metrics-Token` when enabled. It exposes only operational gauges and no plant payloads or personal data.

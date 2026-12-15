@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     notification_allowed_hosts: str = Field(default="", alias="NOTIFICATION_ALLOWED_HOSTS")
     enable_external_cmms: bool = Field(default=False, alias="ENABLE_EXTERNAL_CMMS")
     cmms_allowed_hosts: str = Field(default="", alias="CMMS_ALLOWED_HOSTS")
+    metrics_enabled: bool = Field(default=False, alias="METRICS_ENABLED")
+    metrics_token: str = Field(default="", alias="METRICS_TOKEN")
 
     # Domo AI Service Layer (optional — deterministic fallback when unset/unavailable)
     domo_instance_url: str = Field(default="", alias="DOMO_INSTANCE_URL")
