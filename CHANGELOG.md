@@ -7,6 +7,7 @@
 - Human-reported EHS findings now use evidence-backed confidence with an explicit basis.
 - EHS clearance recommendations and approval-gated actions now inherit evidence-derived confidence.
 - Workforce replacement actions and recovery priority now use current eligibility evidence for confidence.
+- EHS case confidence and priority scoring now use recorded incident evidence.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 

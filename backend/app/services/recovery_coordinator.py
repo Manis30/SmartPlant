@@ -5921,7 +5921,10 @@ def _open_ehs_human_case_core(
         max_urgency_weight=1.5,
         est_downtime_min=30 if severity == "Critical" else 10,
         est_cost_exposure=est_cost if severity == "Critical" else est_cost * 0.25,
-        confidence=0.95,
+        confidence=derive_confidence(
+            [{"measured": bool(ev.evidence_code), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         sources=[f"Human EHS report ({actor.role})", f"Zone {zone_id} ({zone.name})"],
     )
 
@@ -5942,7 +5945,10 @@ def _open_ehs_human_case_core(
             priority_score=prio_score,
             priority_rank_label=prio_label,
             priority_breakdown=prio_breakdown,
-            confidence=0.95,
+            confidence=derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=src_ev.is_synthetic,
+            )[0],
             business_impact={
                 "currency_code": plant.currency_code,
                 "currency_symbol": sym,
