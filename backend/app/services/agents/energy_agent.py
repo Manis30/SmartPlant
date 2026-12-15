@@ -56,6 +56,7 @@ def assess_idle_load_with_boundary(
     and meter telemetry quality is 'good'.
     """
     plant = get_plant(db, plant_id)
+    tmap = get_threshold_map(db, plant_id)
     if not plant.is_synthetic:
         return EnergyIdleAssessment(
             supported=False,
@@ -127,7 +128,8 @@ def assess_idle_load_with_boundary(
             unsupported_reasons.append(f"{l.id} ({mb.meter_code}): reading quality '{q}' blocks idle claim")
             continue
         standby_kw = round(l.base_kw * l.standby_frac, 2)
-        avoid_kw = round(standby_kw * 0.80, 2)
+        avoidable_fraction = get_num_config(tmap, "avoidable_standby_fraction", 0.80)
+        avoid_kw = round(standby_kw * avoidable_fraction, 2)
         total_idle_kw += standby_kw
         avoidable_kw += avoid_kw
         boundaries_used.append(mb.meter_code)

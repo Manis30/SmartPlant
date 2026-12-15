@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc
 from app.models import Alarm, IncidentCase, ProductionLine, RecoveryVerificationWindow, SourceEvent, TagMapping, TelemetryReading
+from app.services.config_service import get_num_config, get_threshold_map
 
 _MAX_ROWS = 1000
 
@@ -45,18 +46,22 @@ def assess_series(
     }
 
 
-def _production_is_running(event: SourceEvent, line: ProductionLine) -> bool | None:
+def _production_is_running(event: SourceEvent, line: ProductionLine, *, min_factor: float, min_rate_fraction: float) -> bool | None:
     payload = event.payload or {}
     factor, units = payload.get("output_factor"), payload.get("units_per_hour_actual")
     if event.quality_status != "good" or not isinstance(factor, (float, int)) or not isinstance(units, (float, int)):
         return None
-    return payload.get("status") == "running" and factor >= 0.85 and units >= line.rated_uph * 0.8
+    return payload.get("status") == "running" and factor >= min_factor and units >= line.rated_uph * min_rate_fraction
 
 
 def assess_recovery_history(
     db: Session, case: IncidentCase, window: RecoveryVerificationWindow, *, end: datetime,
 ) -> list[dict[str, Any]]:
     start = ensure_utc(window.started_at_utc)
+    tmap = get_threshold_map(db, case.plant_id)
+    min_factor = get_num_config(tmap, "recovery_min_output_factor", 0.85)
+    min_rate_fraction = get_num_config(tmap, "recovery_min_rate_fraction", 0.8)
+    run_state_min_value = get_num_config(tmap, "run_state_min_value", 0.5)
     options = {"start": start, "end": end, "max_gap": window.max_gap_seconds}
     checks = []
     for line_id in sorted(set(case.affected_lines or [])):
@@ -68,7 +73,7 @@ def assess_recovery_history(
                 SourceEvent.source_domain == "production", SourceEvent.is_synthetic.is_(False),
                 SourceEvent.dedupe_status == "accepted", SourceEvent.occurred_at_utc.between(start, end),
             ).order_by(SourceEvent.occurred_at_utc, SourceEvent.id).limit(_MAX_ROWS + 1)).all()
-            points = [(row.occurred_at_utc, _production_is_running(row, line), row.id) for row in rows]
+            points = [(row.occurred_at_utc, _production_is_running(row, line, min_factor=min_factor, min_rate_fraction=min_rate_fraction), row.id) for row in rows]
         checks.append(assess_series(f"{line_id} MES recovery history", points, **options))
 
     alarm_sensors = db.scalars(select(Alarm.sensor_id).where(
@@ -89,7 +94,7 @@ def assess_recovery_history(
             for row in readings:
                 good = None if row.quality_flag != "good" or row.value is None else (
                     (low is None or row.value >= low) and (high is None or row.value <= high)
-                    and (sensor.rule_code != "R7" or row.value >= 0.5)
+                    and (sensor.rule_code != "R7" or row.value >= run_state_min_value)
                 )
                 points.append((row.ts_utc, good, str(row.id)))
         checks.append(assess_series(f"{sensor_id} continuous recovery", points, **options))

@@ -36,3 +36,4 @@ For workforce coverage, configure the eligibility thresholds and ranking values 
 ### MES downtime attribution
 
 Live plants must configure `downtime_attribution_lead_s` between 1 and 86,400 seconds. SmartPlant uses this window to attribute MES line observations to a case without linking the source event or changing case activity timestamps.
+Live plants must configure `recovery_min_output_factor`, `recovery_min_rate_fraction`, `run_state_min_value`, and `avoidable_standby_fraction`; missing values block the affected evaluation instead of using code literals.
