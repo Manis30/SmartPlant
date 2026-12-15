@@ -236,6 +236,10 @@ class ServiceAccountCreateRequest(_MasterRow):
     expires_at_utc: datetime
 
 
+class ServiceAccountRotateRequest(BaseModel):
+    expires_at_utc: datetime
+
+
 class PayrollSettlementRequest(_MasterRow):
     settlement_id: str = Field(min_length=1, max_length=128)
     case_id: str = Field(min_length=1, max_length=36)
@@ -736,6 +740,40 @@ def revoke_integration_service_account(
         )
         db.commit()
     return {"id": account.id, "active": account.is_active, "revoked_at_utc": account.revoked_at_utc.isoformat() if account.revoked_at_utc else None}
+
+
+@router.post("/integrations/service-accounts/{account_id}/rotate")
+def rotate_integration_service_account(
+    account_id: str,
+    body: ServiceAccountRotateRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    if actor.auth_mode != "oidc":
+        raise HTTPException(status_code=403, detail="Service account rotation requires OIDC.")
+    assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
+    old = db.get(IntegrationServiceAccount, account_id)
+    if not old or old.plant_id != plant_id or not old.is_active:
+        raise HTTPException(status_code=404, detail="Active service account not found for plant.")
+    expires = ensure_utc(body.expires_at_utc)
+    if expires <= utcnow():
+        raise HTTPException(status_code=422, detail="Replacement expiry must be in the future.")
+    prefix = f"sp_ingest_{secrets.token_hex(6)}"
+    token = f"{prefix}.{secrets.token_urlsafe(32)}"
+    replacement = IntegrationServiceAccount(
+        id=str(uuid.uuid4()), plant_id=plant_id, name=old.name, source_domain=old.source_domain,
+        token_prefix=prefix, token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        created_by_role=actor.role, created_by_name=actor.actor_name, expires_at_utc=expires,
+        rotated_from_id=old.id,
+    )
+    old.expires_at_utc = min(ensure_utc(old.expires_at_utc), utcnow() + timedelta(minutes=15))
+    db.add(replacement)
+    log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
+              kind="integration_service_account_rotated", message=f"Rotated ingestion service account '{old.name}'.",
+              details={"old_account_id": old.id, "replacement_account_id": replacement.id, "source_domain": old.source_domain})
+    db.commit()
+    return {"id": replacement.id, "rotated_from_id": old.id, "source_domain": replacement.source_domain, "token": token, "token_display": "shown_once", "expires_at_utc": expires.isoformat()}
 
 
 @router.put("/integrations/master-data")
