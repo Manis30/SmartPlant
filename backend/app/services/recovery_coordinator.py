@@ -879,7 +879,10 @@ def execute_allowed_digital_tool(
                 recommendation_id=recommendation_id,
                 expected_benefit=p.get("expected_benefit"),
                 risks_constraints="Reversible digital follow-up check only; no equipment writes",
-                confidence=0.9,
+                confidence=derive_confidence(
+                    [{"measured": bool(p.get("evidence_ids")), "quality": "good" if p.get("evidence_ids") else "unknown"}],
+                    is_synthetic=case.is_synthetic,
+                )[0],
                 status="Assigned",
                 auto_executed=True,
                 due_utc=ensure_utc(now_utc) + timedelta(minutes=15),
