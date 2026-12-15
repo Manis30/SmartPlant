@@ -50,7 +50,7 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                     continue
                 case = db.get(IncidentCase, job.case_id)
                 action = db.get(WorkAction, job.work_action_id) if job.work_action_id else None
-                if not case or case.status == "Closed" or not action or action.status in {"Completed", "Failed", "Superseded"}:
+                if not case or case.status == "Closed" or (job.job_type != "recovery_window_check" and (not action or action.status in {"Completed", "Failed", "Superseded"})):
                     job.status = "cancelled"
                     job.completed_at_utc = now_utc
                     job.locked_until_utc = None
@@ -71,6 +71,12 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                     ),
                     plant_id=plant_id,
                 )
+                if job.job_type == "recovery_window_check":
+                    job.status = "completed"
+                    job.completed_at_utc = now_utc
+                    job.locked_until_utc = None
+                    db.commit()
+                    continue
                 if result.get("equipment_recovered") and result.get("production_recovered"):
                     commitment = db.scalar(select(ActionCommitment).where(ActionCommitment.work_action_id == action.id))
                     action.status = "Superseded"

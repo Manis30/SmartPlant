@@ -7236,6 +7236,15 @@ def _run_recovery_verification_core(
                 last_checked_at_utc=now_utc, max_gap_seconds=max_gap, checks=evidence_checks,
             )
             db.add(window)
+            window_job_key = f"recovery-window:{window.id}"
+            if not db.scalar(select(ScheduledJob.id).where(ScheduledJob.plant_id == case.plant_id, ScheduledJob.dedupe_key == window_job_key)):
+                db.add(ScheduledJob(
+                    id=str(uuid.uuid4()), plant_id=case.plant_id, case_id=case.id,
+                    work_action_id=None, job_type="recovery_window_check", dedupe_key=window_job_key,
+                    status="queued", run_at_utc=window.target_at_utc,
+                    payload={"verification_window_id": window.id}, attempts=0, max_attempts=5,
+                    created_at_utc=ensure_utc(now_utc),
+                ))
         elif window is not None:
             history = assess_recovery_history(db, case, window, end=now_utc)
             window.last_checked_at_utc = now_utc

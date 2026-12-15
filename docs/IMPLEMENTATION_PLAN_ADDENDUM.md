@@ -62,3 +62,4 @@ Plant value summaries filter by the selected plant and its data provenance. Rati
 Passing the current checks opens a recorded window. A later verification checks fresh MES and utility histories inside the window, including sample gaps and relapses, alongside the current Workforce, EHS and action checks. Live Energy cases also require a completed measurement quality check. Cases remain open when history is missing or its bounded scan limit is exceeded. Confirmed relapse can enter the existing approval-aware retry flow.
 
 The API checks live cases already in verification when MES supplies a new status and applies a per-case check interval. The database keeps the latest verification window and its evidence references. Additional case checks can come from subsequent source events or an authorized operator.
+Recovery windows schedule a bounded `recovery_window_check` job at the target time. The worker invokes verification without requiring a new production event.
