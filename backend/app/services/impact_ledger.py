@@ -32,6 +32,7 @@ from app.services.agents.energy_agent import assess_idle_load_with_boundary
 from app.services.agents.workforce_agent import verify_workforce_coverage_recovery
 from app.services.config_service import get_plant
 from app.services.plant_clock import plant_now_utc
+from app.services.production_attribution import attribute_line_observations
 
 
 def _acquire_impact_lock(db: Session, plant_id: str, case_id: str) -> None:
@@ -79,21 +80,8 @@ def recalculate_case_impact_ledger(
     closed_utc = ensure_utc(case.closed_at_utc) if case.closed_at_utc else None
 
     src_events = db.scalars(select(SourceEvent).where(SourceEvent.case_id == case.id)).all()
-    line_transitions = (
-        db.scalars(
-            select(LineStateTransition)
-            .join(SourceEvent, SourceEvent.id == LineStateTransition.source_event_id)
-            .where(
-                LineStateTransition.plant_id == case.plant_id,
-                SourceEvent.case_id == case.id,
-                LineStateTransition.line_id.in_(list(case.affected_lines or [])),
-                LineStateTransition.quality_status == "good",
-            )
-            .order_by(LineStateTransition.observed_at_utc)
-        ).all()
-        if case.affected_lines
-        else []
-    )
+    attributed_transitions = attribute_line_observations(db, case=case, now_utc=ref_utc)
+    line_transitions = [row for rows in attributed_transitions.values() for row in rows]
     evidences = db.scalars(select(EvidenceRef).where(EvidenceRef.case_id == case.id)).all()
     verifs = db.scalars(
         select(VerificationRecord).where(VerificationRecord.case_id == case.id).order_by(VerificationRecord.attempt.desc())

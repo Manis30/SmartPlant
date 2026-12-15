@@ -75,3 +75,4 @@ Plant and adapter status responses add `operating_mode`. This is additive; `is_s
 Added `POST /api/v1/manual-issues` for authenticated advisory issue reports. Reports are plant-scoped, identity-stamped, auditable, and never treated as executed work.
 
 Added `GET /api/v1/manual-issues`, returning at most 200 latest plant-scoped reports with provenance.
+MES observations used for impact attribution are now selected by plant, affected line, synthetic/live provenance, quality, and configured time window. Source events are not relinked to cases, so verification holds are not superseded by every MES sample.

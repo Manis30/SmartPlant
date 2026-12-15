@@ -33,3 +33,6 @@ Use a private JSON file that has this shape. The values below illustrate the for
 The initial permission example allows plant configuration. A site supplies explicit approval and execution capabilities and action policies if required. The provision command creates a live plant and never loads synthetic fixtures.
 
 For workforce coverage, configure the eligibility thresholds and ranking values reported in readiness, including `workforce_roster_max_age_seconds` and `workforce_overtime_multiplier`. Add skill definitions and asset requirements before assigning maintenance actions. Use matching skill codes in roster uploads. Existing open staffing actions that lack a recorded requirement need reassessment before authorization.
+### MES downtime attribution
+
+Live plants must configure `downtime_attribution_lead_s` between 1 and 86,400 seconds. SmartPlant uses this window to attribute MES line observations to a case without linking the source event or changing case activity timestamps.

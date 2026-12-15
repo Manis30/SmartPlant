@@ -116,7 +116,7 @@ def ingest_production_context_event(
             scrap_units_total=body.scrap_units_total,
             planned_stop=body.planned_stop,
             stop_reason_code=body.stop_reason_code,
-            quality_status="good",
+            quality_status=source_event.quality_status or "good",
             is_synthetic=bool(plant.is_synthetic),
         )
     )

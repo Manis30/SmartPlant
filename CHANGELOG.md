@@ -34,3 +34,4 @@
 
 - **WP-01** runs HTTP tests as the API login and fixture and background operations as the worker. Database coverage checks inspect forced row security on tenant tables.
 - **WP-00** added the [backend API change log](docs/API_CHANGES.md) so client developers can find contract changes and migration instructions starting from `5d7ceb9`.
+- P2-A1: MES line observations are attributed to affected cases by plant, line, provenance, and bounded time without mutating case activity or verification windows.
