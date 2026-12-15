@@ -3925,7 +3925,10 @@ def _process_workforce_absence_event_core(
             "title": f"Deploy {chosen.name} ({chosen.employee_id}) to {emp.line_id or emp.department}" if chosen else "Escalate unfilled shift gap",
             "reason": "; ".join(chosen.reasons) if chosen else f"No eligible {skill} candidate met rest/OT/cert rules",
             "evidence_ids": [ev.evidence_code],
-            "confidence": 0.92,
+            "confidence": derive_confidence(
+                [{"measured": bool(chosen and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                is_synthetic=plant.is_synthetic,
+            )[0],
             "expected_benefit": f"Eliminates staffing gap on {emp.line_id or emp.department} ({cost_description})",
             "risks_constraints": "Overtime, shift moves, and reassignments require manager approval.",
             "owner_role": owner_role,

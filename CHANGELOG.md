@@ -15,6 +15,7 @@
 - Workforce absence recommendations now fail closed on stale or unavailable live-roster confidence.
 - Correlated workforce approval recommendations now use current roster evidence confidence.
 - Equipment-recovery staffing recommendations now use current eligibility and roster freshness confidence.
+- Workforce absence deployment recommendations now fail closed without a fresh eligible candidate.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 
