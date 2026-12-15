@@ -9,6 +9,7 @@
 - Workforce replacement actions and recovery priority now use current eligibility evidence for confidence.
 - EHS case confidence and priority scoring now use recorded incident evidence.
 - Workforce absence cases, priorities, and replacement actions now use source-event evidence confidence.
+- Correlated maintenance staffing actions now use current roster freshness and eligibility confidence.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 

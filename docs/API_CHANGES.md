@@ -91,3 +91,4 @@ EHS clearance recommendations and their approval-gated actions now use the same 
 Workforce replacement actions and recovery-priority confidence now reflect current eligible-worker evidence rather than fixed constants.
 EHS case-level confidence and priority scoring now use the recorded incident evidence instead of fixed confidence constants.
 Workforce absence case, priority, and replacement-action confidence now derive from the persisted absence source event.
+Correlated maintenance staffing actions now derive confidence from current roster freshness and candidate eligibility.

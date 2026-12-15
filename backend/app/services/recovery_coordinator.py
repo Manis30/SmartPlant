@@ -1965,7 +1965,10 @@ def _process_utility_sensor_event_core(
                     recommendation_id=wf_rec_id,
                     expected_benefit=f"Provides eligible {req_skill} maintenance coverage",
                     risks_constraints="Requires human approval for overtime/reassignment.",
-                    confidence=0.95,
+                    confidence=derive_confidence(
+                        [{"measured": bool(chosen_cand and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                        is_synthetic=plant.is_synthetic,
+                    )[0],
                     status="Pending Approval",
                     due_utc=action_deadline,
                     requester_issuer=actor.issuer,
