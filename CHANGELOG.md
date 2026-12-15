@@ -37,3 +37,4 @@
 - P2-A1: MES line observations are attributed to affected cases by plant, line, provenance, and bounded time without mutating case activity or verification windows.
 - P2-A3: recovery running-state thresholds, R7 minimum, and synthetic idle-load fraction are now configuration keys with validated live-plant behavior.
 - P2-A3: live intake freshness windows and future skew now use validated plant configuration; synthetic age offsets remain demo-only.
+- P2-A4: added deterministic evidence-completeness confidence derivation with explicit confidence basis labels.
