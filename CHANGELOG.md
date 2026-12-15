@@ -41,3 +41,4 @@
 - Recovery verification windows now schedule an idempotent due-time check, so closure does not depend on another MES event arriving.
 - P2-B1: plants now expose an explicit production evidence source mode (`mes`, `counter`, or `manual`) for readiness and pilot configuration.
 - P2-B1: added two-person-confirmed manual production observations for plants without MES; observations remain advisory and cannot close a case directly.
+- P2-B2: added read-only deterministic live-energy opportunity detection using configured SEC drift and explicit blocked reasons.

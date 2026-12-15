@@ -644,3 +644,20 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
         "power_factor": pf_list,
         "mv_records": mvs,
     }
+
+
+def detect_energy_opportunities(db: Session, now_utc: datetime, plant_id: str = "PL-01") -> dict[str, Any]:
+    """Detect configured SEC drift without creating a case or action."""
+    plant = get_plant(db, plant_id)
+    overview = compute_energy_overview(db, now_utc, plant_id=plant_id)
+    tmap = get_threshold_map(db, plant_id)
+    threshold = get_num_config(tmap, "energy_detection_drift_pct", 10.0)
+    opportunities = []
+    blocked = []
+    for line in overview["line_sec"]:
+        drift = line.get("drift_pct")
+        if drift is None:
+            blocked.append({"line_id": line["line_id"], "reason": "missing_current_or_agreed_baseline"})
+        elif abs(float(drift)) >= threshold:
+            opportunities.append({"line_id": line["line_id"], "drift_pct": drift, "value_stage": "estimated", "reason": "configured_SEC_drift_threshold_breached"})
+    return {"plant_id": plant_id, "status": "detected" if opportunities else "ready_no_opportunity", "threshold_pct": threshold, "opportunities": opportunities, "blocked": blocked, "is_synthetic": plant.is_synthetic}

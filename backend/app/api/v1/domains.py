@@ -66,7 +66,7 @@ from app.schemas.api import (
     ManualIssueReportRequest,
     ManualProductionObservationRequest,
 )
-from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
+from app.services.agents.energy_agent import compute_energy_overview, detect_energy_opportunities, evaluate_energy_mv
 from app.services.event_ingest_queue import (
     enqueue_event_job, find_ingest_job, ingest_job_hash, list_ingest_jobs, serialize_ingest_job,
 )
@@ -1027,6 +1027,16 @@ def energy_overview(
             for m in ov["mv_records"]
         ],
     }
+
+
+@router.get("/energy/detect")
+def detect_energy(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    """Read-only deterministic energy opportunity detection from configured evidence."""
+    return detect_energy_opportunities(db, _sim_now(db, plant_id), plant_id=plant_id)
 
 
 @router.post("/energy/mv/{mv_id}/evaluate")
