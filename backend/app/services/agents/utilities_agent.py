@@ -17,7 +17,7 @@ from app.models import (
     TelemetryReading,
     UtilityAsset,
 )
-from app.services.config_service import get_downstream_impact_map, get_num_config, get_plant, get_threshold_map
+from app.services.config_service import MissingPlantConfiguration, get_downstream_impact_map, get_num_config, get_plant, get_threshold_map
 
 RULE_NAMES = {
     "R1": "Low compressed air pressure",
