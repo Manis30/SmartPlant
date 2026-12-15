@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Correlated energy and workforce findings now use deterministic evidence-based confidence and record the confidence basis in finding metrics.
+- Workforce staffing-gap and reassessment findings now use evidence-based confidence with an explicit basis.
 
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 

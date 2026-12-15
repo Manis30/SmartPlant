@@ -85,3 +85,4 @@ Workforce analytics returns an additive `disabled` response when live-plant empl
 Added `POST /api/v1/integrations/service-accounts/{id}/rotate`. It returns a replacement token once, links `rotated_from_id`, shortens the old credential to a 15-minute overlap, and requires OIDC plus configuration permission.
 `GET /api/v1/audit/integrity` now requires the Plant Manager role and accepts bounded `offset`/`limit` pagination (default 500, maximum 2,000). The response adds pagination metadata; existing integrity fields remain compatible.
 Correlated energy and workforce findings now derive confidence from measured evidence quality and include a `confidence_basis` metric; unavailable live evidence is no longer represented by a fabricated confidence score.
+Workforce staffing-gap and reassessment findings now use the same evidence-based confidence contract and expose their confidence basis.

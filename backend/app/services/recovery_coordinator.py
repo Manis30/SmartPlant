@@ -3950,7 +3950,10 @@ def _process_workforce_absence_event_core(
             title=case.title,
             summary=case.recommendations[0]["reason"],
             severity="High" if staffing_risk.get("risk_level") == "high" else "Medium",
-            confidence=0.92,
+            confidence=derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=plant.is_synthetic,
+            )[0],
             evidence_ids=[ev.evidence_code],
             metrics={
                 "eligible": len(eligible),
@@ -3960,6 +3963,10 @@ def _process_workforce_absence_event_core(
                 "staffing_risk_score": staffing_risk.get("risk_score"),
                 "unplanned_absences_30d": staffing_risk.get("metrics_window", {}).get("unplanned_absences_30d", 0),
                 "separations_90d": staffing_risk.get("metrics_window", {}).get("separations_90d", 0),
+                "confidence_basis": derive_confidence(
+                    [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                    is_synthetic=plant.is_synthetic,
+                )[1],
             },
             is_deterministic=True,
             created_at_utc=ensure_utc(now_utc),
@@ -5008,7 +5015,10 @@ def _process_workforce_change_event_core(
                         else f"Staffing coverage improved/updated, but threshold remains unmet (gap={case_cov['total_gap']})."
                     ),
                     severity="Low" if case_met else "Medium",
-                    confidence=0.92,
+                    confidence=derive_confidence(
+                        [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                        is_synthetic=False,
+                    )[0],
                     evidence_ids=[ev.evidence_code],
                     metrics={
                         "event_type": payload.event_type,
@@ -5017,6 +5027,10 @@ def _process_workforce_change_event_core(
                         "staffing_risk_level": case_risk["risk_level"],
                         "staffing_risk_score": case_risk["risk_score"],
                         "coverage_met": case_met,
+                        "confidence_basis": derive_confidence(
+                            [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                            is_synthetic=False,
+                        )[1],
                     },
                     is_deterministic=True,
                     created_at_utc=event_ts,
