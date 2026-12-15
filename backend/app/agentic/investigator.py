@@ -1,6 +1,7 @@
 """Read-only, bounded investigation of evidence already attached to one plant case."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -73,7 +74,7 @@ class InvestigationReport(BaseModel):
     missing_evidence: list[str]
     summary: str
     confidence_basis: str
-    fallback_used: Literal[True] = True
+    fallback_used: bool = True
     truncated: bool
 
 
@@ -232,9 +233,10 @@ def investigate_case(db: Session, *, plant_id: str, case_id: str, now_utc: datet
         support = _finding_citations(bounded_findings, citations, rule.triggers, rule.evidence_types)
         if not support:
             continue
-        trigger_times = {}
+        trigger_times: dict[tuple[str, str | None, str | None], datetime] = {}
         for finding in bounded_findings:
-            source = sources.get((finding.metrics or {}).get("source_event_id"))
+            src_id = (finding.metrics or {}).get("source_event_id")
+            source = sources.get(src_id) if isinstance(src_id, str) else None
             if source is None or finding.finding_type not in rule.triggers or not set(finding.evidence_ids or ()).intersection(support):
                 continue
             stream = (source.source_domain, source.source_id, source.asset_id)
@@ -242,7 +244,8 @@ def investigate_case(db: Session, *, plant_id: str, case_id: str, now_utc: datet
             trigger_times[stream] = max(observed, trigger_times.get(stream, observed))
         challenge_findings = []
         for finding in bounded_findings:
-            source = sources.get((finding.metrics or {}).get("source_event_id"))
+            src_id = (finding.metrics or {}).get("source_event_id")
+            source = sources.get(src_id) if isinstance(src_id, str) else None
             if source is None or finding.finding_type not in rule.challenges:
                 continue
             earlier = trigger_times.get((source.source_domain, source.source_id, source.asset_id))
@@ -278,6 +281,17 @@ def investigate_case(db: Session, *, plant_id: str, case_id: str, now_utc: datet
     )
 
 
+_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_.-])")
+
+
+def _extract_numeric_tokens(text: str, *, strip_tokens: set[str]) -> set[str]:
+    cleaned = text
+    for tok in sorted(strip_tokens, key=len, reverse=True):
+        if tok:
+            cleaned = cleaned.replace(tok, " ")
+    return {m.group(0).lstrip("+") for m in _NUM_TOKEN_RE.finditer(cleaned)}
+
+
 def _validate_candidate_report(candidate: InvestigationReport, *, authoritative: InvestigationReport) -> None:
     if candidate.case_id != authoritative.case_id or candidate.plant_id != authoritative.plant_id:
         raise ValueError("investigation_scope_mismatch")
@@ -287,9 +301,36 @@ def _validate_candidate_report(candidate: InvestigationReport, *, authoritative:
             raise ValueError("investigation_unknown_or_cross_tenant_support_evidence")
         if not set(hyp.contradicting_evidence_ids).issubset(allowed_evidence):
             raise ValueError("investigation_unknown_or_cross_tenant_contradicting_evidence")
-    allowed_numbers = set(allowed_evidence)
+    allowed_procs = {(p.document_code, p.version) for p in authoritative.procedure_references}
+    for proc in candidate.procedure_references:
+        if (proc.document_code, proc.version) not in allowed_procs:
+            raise ValueError("investigation_unknown_or_cross_tenant_procedure_reference")
+
+    strip_tokens = set(allowed_evidence)
+    strip_tokens.add(authoritative.case_id)
+    strip_tokens.add(authoritative.plant_id)
     for rec in authoritative.related_records:
-        allowed_numbers.add(rec.record_id)
+        strip_tokens.add(rec.record_id)
+    for proc in authoritative.procedure_references:
+        strip_tokens.add(proc.document_code)
+
+    allowed_numbers = {"0", "1", str(len(authoritative.citations)), str(len(authoritative.hypotheses))}
+    auth_texts = [authoritative.summary, authoritative.confidence_basis]
+    for hyp in authoritative.hypotheses:
+        auth_texts.extend([hyp.title, hyp.confidence_basis, *hyp.suggested_checks, *hyp.falsifiers])
+    for proc in authoritative.procedure_references:
+        allowed_numbers.add(str(proc.version))
+    for txt in auth_texts:
+        allowed_numbers.update(_extract_numeric_tokens(txt, strip_tokens=strip_tokens))
+
+    cand_texts = [candidate.summary, candidate.confidence_basis]
+    for hyp in candidate.hypotheses:
+        cand_texts.extend([hyp.title, hyp.confidence_basis, *hyp.suggested_checks, *hyp.falsifiers])
+    for txt in cand_texts:
+        ungrounded = _extract_numeric_tokens(txt, strip_tokens=strip_tokens) - allowed_numbers
+        if ungrounded:
+            raise ValueError(f"investigation_unsupported_numerical_claim:{','.join(sorted(ungrounded))}")
+
     summary_words = candidate.summary.split()
     if len(summary_words) > 120:
         raise ValueError("investigation_summary_exceeds_120_words")

@@ -19,6 +19,8 @@ def attribute_line_observations(
     This deliberately does not set ``SourceEvent.case_id`` or update case activity.
     MES samples arriving during a verification hold must not supersede that hold.
     """
+    if not case.affected_lines:
+        return {}
     tmap = get_threshold_map(db, case.plant_id)
     lead_s = get_num_config(tmap, "downtime_attribution_lead_s", 900.0)
     start = ensure_utc(case.opened_at_utc) - timedelta(seconds=lead_s)

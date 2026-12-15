@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -14,6 +13,7 @@ from app.models import (
     Certification,
     ComplianceRule,
     Employee,
+    IncidentCase,
     PermitToWorkStatus,
     Plant,
     ProactiveBrief,
@@ -48,12 +48,15 @@ def generate_daily_brief(
 
     tariffs = db.scalars(select(TariffSchedule).where(TariffSchedule.plant_id == plant.id)).all()
     open_maint = db.scalars(
-        select(WorkAction).where(
-            WorkAction.plant_id == plant.id,
+        select(WorkAction)
+        .join(IncidentCase, IncidentCase.id == WorkAction.case_id)
+        .where(
+            IncidentCase.plant_id == plant.id,
             WorkAction.action_kind == "ut_restore",
             WorkAction.status.in_(("Assigned", "In Progress", "Pending Approval")),
             WorkAction.is_synthetic.is_(plant.is_synthetic),
-        ).limit(20)
+        )
+        .limit(20)
     ).all()
     horizon_end = ensure_utc(now_utc) + timedelta(days=7)
     expiring_permits = db.scalars(
@@ -80,7 +83,7 @@ def generate_daily_brief(
     payload = {
         "period_key": period_key,
         "tariff_windows": [
-            {"band": t.band_name, "from_hour": t.from_hour, "to_hour": t.to_hour, "rate_per_kwh": t.rate_per_kwh}
+            {"band": t.name, "from_hour": t.from_hour, "to_hour": t.to_hour, "rate_per_kwh": t.rate_per_kwh}
             for t in tariffs
         ],
         "maintenance_windows": [

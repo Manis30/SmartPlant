@@ -116,14 +116,14 @@ def deliver_notification_batch(limit: int = 20) -> int:
                 status, error_category = "unknown", type(exc).__name__.lower()[:64]
 
         with SessionLocal() as db:
-            delivery = db.get(NotificationDelivery, delivery_id)
-            if not delivery:
+            delivery_row = db.get(NotificationDelivery, delivery_id)
+            if not delivery_row:
                 continue
-            delivery.status = status
-            delivery.response_code = response_code
-            delivery.error_category = error_category
+            delivery_row.status = status
+            delivery_row.response_code = response_code
+            delivery_row.error_category = error_category
             if status == "delivered":
-                delivery.delivered_at_utc = utcnow()
+                delivery_row.delivered_at_utc = utcnow()
             db.commit()
         if status != "delivered":
             logger.warning(

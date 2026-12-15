@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,7 +59,8 @@ def _require_ehs_role(actor: ActorContext) -> None:
 
 def _record_response(row: EhsAssuranceRecord) -> AssuranceRecordResponse:
     return AssuranceRecordResponse(
-        id=row.id, incident_id=row.incident_id, plant_id=row.plant_id, record_kind=row.record_kind,
+        id=row.id, incident_id=row.incident_id, plant_id=row.plant_id,
+        record_kind=cast(Literal["risk_assessment", "inspection", "investigation"], row.record_kind),
         matrix_version=row.matrix_version, evidence_ids=row.evidence_ids, result=row.result,
         observed_at_utc=row.observed_at_utc, created_at_utc=row.created_at_utc, is_synthetic=row.is_synthetic,
     )

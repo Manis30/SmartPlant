@@ -397,16 +397,16 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
     ]
     data["affected_line_details"] = [
         {
-            "id": l.id,
-            "name": l.name,
-            "status": l.status,
-            "output_factor": l.output_factor,
-            "units_per_hour_actual": l.units_per_hour_actual,
-            "rated_uph": l.rated_uph,
-            "current_kw": l.current_kw,
-            "status_reason": l.status_reason,
+            "id": line.id,
+            "name": line.name,
+            "status": line.status,
+            "output_factor": line.output_factor,
+            "units_per_hour_actual": line.units_per_hour_actual,
+            "rated_uph": line.rated_uph,
+            "current_kw": line.current_kw,
+            "status_reason": line.status_reason,
         }
-        for l in lines
+        for line in lines
     ]
     data["affected_orders"] = [
         {
@@ -436,5 +436,5 @@ def serialize_case_detail(db: Session, c: IncidentCase, tz: str) -> dict[str, An
     ).all()
     if not ledger_rows:
         ledger_rows = recalculate_case_impact_ledger(db, case=c)
-    data["impact_ledger"] = serialize_case_impact_ledger(ledger_rows, tz, currency_code)
+    data["impact_ledger"] = serialize_case_impact_ledger(list(ledger_rows), tz, currency_code)
     return data

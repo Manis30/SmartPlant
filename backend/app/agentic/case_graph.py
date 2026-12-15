@@ -1,14 +1,17 @@
 """Checkpointed advisory 12-stage case graph. Authoritative operations stay in existing services."""
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime
-from typing import Any, TypedDict
+from typing import Any
+from typing_extensions import TypedDict
 
 from sqlalchemy import case as sql_case, func, select, text
 from sqlalchemy.orm import Session
 
 from app.agentic.investigator import investigate_case_bounded
+from app.core.security import ActorContext
 from app.core.time_utils import utcnow
 from app.db.session import set_plant_scope
 from app.models import (
@@ -17,6 +20,7 @@ from app.models import (
     AuditEvent,
     EvidenceRef,
     IncidentCase,
+    RecoveryVerificationWindow,
     SourceEvent,
     VerificationRecord,
     WorkAction,
@@ -26,6 +30,7 @@ from app.services.recovery_coordinator import _acquire_xact_lock
 
 _VERSION = "2"
 _LIMIT = 24
+_MAX_GRAPH_STEPS = 20
 CASE_GRAPH_STAGES = (
     "ingest_correlate",
     "investigate",
@@ -58,8 +63,12 @@ class CaseGraphState(TypedDict, total=False):
     verdicts: list[dict[str, Any]]
     approval_state: list[dict[str, Any]]
     tier_decision: list[dict[str, Any]]
+    autonomy_decision: dict[str, Any]
+    authorization_checks: list[dict[str, Any]]
     execution_results: list[dict[str, str]]
     verification_results: list[dict[str, str]]
+    learned_action_ids: list[str]
+    stale_plan_invalidated: bool
     missing_evidence: list[str]
     investigation: dict[str, Any]
     truncated: bool
@@ -78,9 +87,7 @@ def collect_case_state(db: Session, case: IncidentCase, outbox_id: int) -> CaseG
         EvidenceRef.case_id == case.id, EvidenceRef.is_synthetic.is_(case.is_synthetic),
         EvidenceRef.quality_flag == "good",
     ).order_by(EvidenceRef.captured_at_utc.desc(), EvidenceRef.id.desc()).limit(_LIMIT + 1)).all()
-    approvals = db.scalars(select(ApprovalRecord).where(
-        ApprovalRecord.case_id == case.id,
-    ).order_by(
+    approvals = db.scalars(select(ApprovalRecord).where(ApprovalRecord.case_id == case.id).order_by(
         sql_case((ApprovalRecord.status == "Pending", 0), else_=1),
         ApprovalRecord.created_at_utc.desc(), ApprovalRecord.id.desc(),
     ).limit(_LIMIT + 1)).all()
@@ -142,63 +149,338 @@ def collect_case_state(db: Session, case: IncidentCase, outbox_id: int) -> CaseG
         "verification_results": [
             {"id": row.id, "domain": row.domain, "status": row.status} for row in checks[:_LIMIT]
         ],
+        "stale_plan_invalidated": False,
         "step_count": 0,
         "errors": [],
         "truncated": any(len(items) > _LIMIT for items in (sources, evidence, approvals, actions, checks)),
     }
 
 
-def build_case_graph(checkpointer, *, snapshot: CaseGraphState, steps: list[tuple[str, datetime, datetime]]):
+def _record_step(
+    steps: list[tuple[str, datetime, datetime]],
+    step_details: dict[str, dict[str, Any]] | None,
+    node: str,
+    started: datetime,
+    detail: dict[str, Any],
+) -> int:
+    steps.append((node, started, utcnow()))
+    if step_details is not None:
+        step_details[node] = detail
+    return len(steps)
+
+
+def build_case_graph(
+    checkpointer: Any,
+    *,
+    snapshot: CaseGraphState,
+    steps: list[tuple[str, datetime, datetime]],
+    db: Session | None = None,
+    actor: ActorContext | None = None,
+    step_details: dict[str, dict[str, Any]] | None = None,
+) -> Any:
     from langgraph.graph import END, START, StateGraph
     from langgraph.types import interrupt
 
-    def ingest_correlate(_state: CaseGraphState) -> CaseGraphState:
+    def _case_row() -> IncidentCase | None:
+        if db is None:
+            return None
+        return db.scalar(
+            select(IncidentCase).where(
+                IncidentCase.id == snapshot["case_id"],
+                IncidentCase.plant_id == snapshot["plant_id"],
+            )
+        )
+
+    def ingest_correlate(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("ingest_correlate", started, utcnow()))
-        return {**snapshot, "step_count": len(steps)}
+        prior_sources = set(state.get("source_event_ids") or ())
+        prior_evidence = set(state.get("evidence_ids") or ())
+        new_sources = set(snapshot.get("source_event_ids") or ())
+        new_evidence = set(snapshot.get("evidence_ids") or ())
+        new_evidence_arrived = bool(
+            (prior_sources and new_sources != prior_sources)
+            or (prior_evidence and new_evidence != prior_evidence)
+        )
+        refreshed = dict(snapshot)
+        if db is not None:
+            case = _case_row()
+            if case is not None:
+                refreshed = dict(collect_case_state(db, case, int(snapshot.get("outbox_id") or 0)))
+                if snapshot.get("investigation"):
+                    refreshed["investigation"] = snapshot["investigation"]
+                if new_evidence_arrived and isinstance(case.business_impact, dict) and case.business_impact.get("recovery_option_plan"):
+                    impact = dict(case.business_impact)
+                    impact["recovery_plan_stale_on_new_evidence"] = True
+                    case.business_impact = impact
+        raw_sources = refreshed.get("source_event_ids")
+        raw_evidence = refreshed.get("evidence_ids")
+        step_num = _record_step(
+            steps,
+            step_details,
+            "ingest_correlate",
+            started,
+            {
+                "source_count": len(raw_sources) if isinstance(raw_sources, list) else 0,
+                "evidence_count": len(raw_evidence) if isinstance(raw_evidence, list) else 0,
+                "new_evidence_arrived": new_evidence_arrived,
+            },
+        )
+        return {
+            **refreshed,  # type: ignore[typeddict-item]
+            "stale_plan_invalidated": new_evidence_arrived,
+            "step_count": step_num,
+        }
 
     def investigate(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        missing = []
+        errors = list(state.get("errors") or ())
+        investigation_data = dict(state.get("investigation") or {})
+        truncated = bool(state.get("truncated", False))
+        missing = list(investigation_data.get("missing_evidence") or ())
+        if db is not None and not investigation_data:
+            case = _case_row()
+            if case is not None:
+                rep = investigate_case_bounded(
+                    db, plant_id=case.plant_id, case_id=case.id, now_utc=started, allow_llm=False,
+                )
+                investigation_data = rep.model_dump(mode="json")
+                missing = list(rep.missing_evidence)
+                truncated = truncated or rep.truncated
         if not state.get("source_event_ids"):
             missing.append("no_accepted_source_event")
         if not state.get("evidence_ids"):
             missing.append("no_good_quality_case_evidence")
         if not state.get("ranked_plan_id"):
             missing.append("no_available_ranked_plan")
-        missing.extend(state.get("investigation", {}).get("missing_evidence", []))
-        steps.append(("investigate", started, utcnow()))
+        if len(steps) >= _MAX_GRAPH_STEPS - 2:
+            truncated = True
+            errors.append("graph_step_budget_approached")
+        step_num = _record_step(
+            steps,
+            step_details,
+            "investigate",
+            started,
+            {
+                "hypothesis_count": len(investigation_data.get("hypotheses") or ()),
+                "missing_evidence_count": len(dict.fromkeys(missing)),
+                "truncated": truncated,
+            },
+        )
         return {
             **state,
+            "investigation": investigation_data,
             "missing_evidence": list(dict.fromkeys(missing)),
+            "truncated": truncated,
+            "errors": errors,
             "outcome": "under_review",
-            "step_count": len(steps),
+            "step_count": step_num,
         }
 
     def propose(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("propose", started, utcnow()))
-        return {"step_count": len(steps)}
+        options = list(state.get("options") or ())
+        recommendations: list[dict[str, Any]] = []
+        if db is not None:
+            from app.services.recovery_coordinator import _validate_recommendations
+
+            case = _case_row()
+            if case is not None and case.recommendations:
+                recommendations = _validate_recommendations(list(case.recommendations))
+                case.recommendations = recommendations
+        step_num = _record_step(
+            steps,
+            step_details,
+            "propose",
+            started,
+            {"recommendation_count": len(recommendations), "option_count": len(options)},
+        )
+        return {"options": options, "step_count": step_num}
 
     def optimize(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("optimize", started, utcnow()))
-        return {"step_count": len(steps)}
+        solver_rows = list(state.get("solver_results") or ())
+        checked_rows: list[dict[str, Any]] = []
+        if db is not None:
+            from app.optimization.checker import check_load_schedule
+            from app.optimization.load_shift import LoadAssignment, LoadShiftProblem
+
+            case = _case_row()
+            if case is not None:
+                audits = db.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.plant_id == case.plant_id,
+                        AuditEvent.case_id == case.id,
+                        AuditEvent.kind.in_((
+                            "load_shift_scenario_evaluated",
+                            "shift_cover_scenario_evaluated",
+                            "maintenance_window_scenario_evaluated",
+                        )),
+                    ).order_by(AuditEvent.id.desc()).limit(5)
+                ).all()
+                for row in audits:
+                    raw_details = row.details
+                    details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+                    raw_result = details.get("result")
+                    result_obj: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
+                    raw_inputs = details.get("inputs")
+                    inputs: dict[str, Any] = raw_inputs if isinstance(raw_inputs, dict) else {}
+                    item: dict[str, Any] = {
+                        "audit_event_id": row.id,
+                        "kind": row.kind,
+                        "input_hash": details.get("input_hash"),
+                        "status": result_obj.get("status"),
+                        "objective_numerator": result_obj.get("objective_numerator"),
+                        "cost_minor": result_obj.get("cost_minor"),
+                    }
+                    raw_problem = inputs.get("problem")
+                    raw_assignments = result_obj.get("assignments")
+                    if row.kind == "load_shift_scenario_evaluated" and isinstance(raw_problem, dict) and isinstance(raw_assignments, list):
+                        try:
+                            prob = LoadShiftProblem.model_validate(raw_problem)
+                            assigns = [LoadAssignment.model_validate(a) for a in raw_assignments]
+                            chk = check_load_schedule(prob, assigns)
+                            item["independent_check_ok"] = len(chk.reasons) == 0
+                            item["independent_reasons"] = chk.reasons
+                        except Exception as exc:
+                            item["independent_check_ok"] = False
+                            item["independent_reasons"] = [type(exc).__name__]
+                    checked_rows.append(item)
+        final_solvers = checked_rows if checked_rows else solver_rows
+        step_num = _record_step(
+            steps,
+            step_details,
+            "optimize",
+            started,
+            {"solver_runs_evaluated": len(final_solvers)},
+        )
+        return {"solver_results": final_solvers, "step_count": step_num}
 
     def critique(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("critique", started, utcnow()))
-        return {"step_count": len(steps)}
+        verdicts: list[dict[str, Any]] = list(state.get("verdicts") or ())
+        if db is not None:
+            from app.agentic.safety_critic import critique_option
+
+            case = _case_row()
+            if case is not None:
+                actions = db.scalars(
+                    select(WorkAction).where(
+                        WorkAction.case_id == case.id,
+                        WorkAction.is_synthetic.is_(case.is_synthetic),
+                        WorkAction.status.notin_(["Superseded", "Failed"]),
+                    ).order_by(WorkAction.created_at_utc.asc())
+                ).all()
+                actions_by_rec: dict[str, list[WorkAction]] = {}
+                for act in actions:
+                    if act.recommendation_id:
+                        actions_by_rec.setdefault(act.recommendation_id, []).append(act)
+                critiqued: list[dict[str, Any]] = []
+                for rec in list(case.recommendations or []):
+                    if not isinstance(rec, dict):
+                        continue
+                    rec_id = str(rec.get("id") or "")
+                    rec_actions = actions_by_rec.get(rec_id)
+                    linked: list[WorkAction | None] = list(rec_actions) if rec_actions else [None]
+                    for crit_act in linked:
+                        res = critique_option(db, case=case, recommendation=rec, now_utc=started, action=crit_act)
+                        critiqued.append({
+                            "recommendation_id": rec_id,
+                            "action_id": crit_act.id if crit_act else None,
+                            "status": res.status,
+                            "issues": [i.model_dump(mode="json") for i in res.issues],
+                            "policy_version": res.policy_version,
+                            "rule_version": res.rule_version,
+                            "evaluated_evidence_ids": res.evaluated_evidence_ids,
+                        })
+                verdicts = critiqued
+        blocked_count = sum(1 for v in verdicts if v.get("status") != "feasible")
+        step_num = _record_step(
+            steps,
+            step_details,
+            "critique",
+            started,
+            {"verdicts_evaluated": len(verdicts), "non_feasible_count": blocked_count},
+        )
+        return {"verdicts": verdicts, "step_count": step_num}
 
     def rank(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("rank", started, utcnow()))
-        return {"step_count": len(steps)}
+        ranked_id = state.get("ranked_plan_id")
+        plan_hash = state.get("plan_snapshot_hash")
+        options = list(state.get("options") or ())
+        if db is not None:
+            from app.services.recovery_coordinator import _rank_and_persist_case_recovery_plan
+
+            case = _case_row()
+            if case is not None and (case.recommendations or case.options_compared):
+                plan = _rank_and_persist_case_recovery_plan(db, case=case, now_utc=started)
+                ranked_id = plan.get("plan_id")
+                plan_hash = plan.get("plan_snapshot_hash")
+                options = list(plan.get("ranked_options") or ())[:_LIMIT]
+                if isinstance(case.business_impact, dict) and case.business_impact.get("recovery_plan_stale_on_new_evidence"):
+                    bi = dict(case.business_impact)
+                    bi.pop("recovery_plan_stale_on_new_evidence", None)
+                    case.business_impact = bi
+        step_num = _record_step(
+            steps,
+            step_details,
+            "rank",
+            started,
+            {"ranked_plan_id": ranked_id, "ranked_options_count": len(options)},
+        )
+        return {
+            "ranked_plan_id": ranked_id,
+            "plan_snapshot_hash": plan_hash,
+            "options": options,
+            "step_count": step_num,
+        }
 
     def route(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("route", started, utcnow()))
-        return {"step_count": len(steps)}
+        tier_decision = list(state.get("tier_decision") or ())
+        autonomy_decision: dict[str, Any] = {"halted": False, "requires_approval": False}
+        if db is not None:
+            from app.agentic.autonomy import is_execution_halted
+            from app.services.config_service import get_action_policy
+
+            case = _case_row()
+            if case is not None:
+                actions = db.scalars(
+                    select(WorkAction).where(
+                        WorkAction.case_id == case.id,
+                        WorkAction.is_synthetic.is_(case.is_synthetic),
+                        WorkAction.status.notin_(["Superseded", "Failed"]),
+                    ).order_by(WorkAction.created_at_utc.asc()).limit(_LIMIT)
+                ).all()
+                decisions: list[dict[str, Any]] = []
+                any_halted = False
+                any_approval = False
+                for act in actions:
+                    pkey = act.restricted_action_type or act.action_kind
+                    policy = get_action_policy(db, case.plant_id, pkey)
+                    halted, halt_reason = is_execution_halted(db, plant_id=case.plant_id, domain=act.domain, action_kind=pkey)
+                    any_halted = any_halted or halted
+                    any_approval = any_approval or bool(act.requires_approval)
+                    decisions.append({
+                        "action_id": act.id,
+                        "action_kind": act.action_kind,
+                        "restricted_action_type": act.restricted_action_type,
+                        "requires_approval": act.requires_approval,
+                        "policy_tier": int(policy.tier) if policy else None,
+                        "autonomy_mode": policy.autonomy_mode if policy else "supervised",
+                        "halted": halted,
+                        "halt_reason": halt_reason,
+                    })
+                tier_decision = decisions
+                autonomy_decision = {"halted": any_halted, "requires_approval": any_approval}
+        step_num = _record_step(
+            steps,
+            step_details,
+            "route",
+            started,
+            {"action_routes": len(tier_decision), **autonomy_decision},
+        )
+        return {"tier_decision": tier_decision, "autonomy_decision": autonomy_decision, "step_count": step_num}
 
     def choose_route(state: CaseGraphState) -> str:
         return (
@@ -209,36 +491,181 @@ def build_case_graph(checkpointer, *, snapshot: CaseGraphState, steps: list[tupl
 
     def await_approval(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("await_approval", started, utcnow()))
-        interrupt({"reason": "await_authenticated_approval", "case_id": state["case_id"],
-                   "approval_ids": [row["id"] for row in state["approval_state"] if row["status"] == "Pending"]})
+        pending_ids = [row["id"] for row in state.get("approval_state", []) if row["status"] == "Pending"]
+        _record_step(
+            steps,
+            step_details,
+            "await_approval",
+            started,
+            {"pending_approval_ids": pending_ids},
+        )
+        interrupt({
+            "reason": "await_authenticated_approval",
+            "case_id": state["case_id"],
+            "approval_ids": pending_ids,
+            "plan_snapshot_hash": state.get("plan_snapshot_hash"),
+        })
         # Resume is only a wake-up. ingest_correlate refreshes authoritative DB state.
         return {}
 
     def execute(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("execute", started, utcnow()))
-        return {"step_count": len(steps)}
+        exec_results = list(state.get("execution_results") or ())
+        auth_checks: list[dict[str, Any]] = []
+        if db is not None:
+            from app.agentic.safety_critic import build_execution_authorization
+
+            case = _case_row()
+            if case is not None:
+                graph_actor = actor or ActorContext(
+                    role="Plant Manager",
+                    actor_name="CaseGraph Supervisor",
+                    plant_id=case.plant_id,
+                    is_synthetic_role_switch=False,
+                    auth_mode="system",
+                    allowed_plant_ids=(case.plant_id,),
+                )
+                actions = db.scalars(
+                    select(WorkAction).where(
+                        WorkAction.case_id == case.id,
+                        WorkAction.is_synthetic.is_(case.is_synthetic),
+                    ).order_by(WorkAction.created_at_utc.desc()).limit(_LIMIT)
+                ).all()
+                exec_results = [{"id": a.id, "status": a.status} for a in actions]
+                for a in actions:
+                    if a.status in {"Assigned", "In Progress"}:
+                        try:
+                            auth = build_execution_authorization(
+                                db, case=case, action=a, actor=graph_actor, now_utc=started,
+                            )
+                            auth_checks.append({"action_id": a.id, "authorized": True, "policy_version": auth.policy_version, "snapshot_hash": auth.plan_snapshot_hash})
+                        except ValueError as exc:
+                            auth_checks.append({"action_id": a.id, "authorized": False, "reason": str(exc)[:180]})
+        step_num = _record_step(
+            steps,
+            step_details,
+            "execute",
+            started,
+            {"execution_count": len(exec_results), "authorization_checks": auth_checks},
+        )
+        return {"execution_results": exec_results, "authorization_checks": auth_checks, "step_count": step_num}
 
     def verify(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("verify", started, utcnow()))
-        return {"step_count": len(steps)}
+        verif_results = list(state.get("verification_results") or ())
+        window_status: str | None = None
+        if db is not None:
+            case = _case_row()
+            if case is not None:
+                checks = db.scalars(
+                    select(VerificationRecord).where(VerificationRecord.case_id == case.id)
+                    .order_by(VerificationRecord.attempt.desc(), VerificationRecord.id.desc())
+                    .limit(_LIMIT)
+                ).all()
+                verif_results = [{"id": r.id, "domain": r.domain, "status": r.status} for r in checks]
+                window = db.scalar(
+                    select(RecoveryVerificationWindow).where(
+                        RecoveryVerificationWindow.case_id == case.id,
+                    ).order_by(RecoveryVerificationWindow.started_at_utc.desc()).limit(1)
+                )
+                if window is not None:
+                    window_status = window.status
+        step_num = _record_step(
+            steps,
+            step_details,
+            "verify",
+            started,
+            {"verification_records": len(verif_results), "window_status": window_status},
+        )
+        return {"verification_results": verif_results, "step_count": step_num}
 
     def close_or_reopen(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
+        case_status = state.get("case_status")
+        if db is not None:
+            from app.services.impact_ledger import recalculate_case_impact_ledger
+
+            case = _case_row()
+            if case is not None:
+                recalculate_case_impact_ledger(db, case=case, now_utc=started)
+                case_status = case.status
         outcome = (
-            "case_closed" if state.get("case_status") == "Closed"
+            "case_closed" if case_status == "Closed"
+            else "awaiting_verification" if case_status in {"Pending Verification", "Verifying"}
+            else "reopened" if case_status == "Verification Failed"
             else "observing_existing_actions" if state.get("execution_results")
             else "operator_review"
         )
-        steps.append(("close_or_reopen", started, utcnow()))
-        return {"outcome": outcome, "step_count": len(steps)}
+        step_num = _record_step(
+            steps,
+            step_details,
+            "close_or_reopen",
+            started,
+            {"case_status": case_status, "outcome": outcome},
+        )
+        return {"case_status": case_status or "", "outcome": outcome, "step_count": step_num}
 
     def learn(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
-        steps.append(("learn", started, utcnow()))
-        return {"step_count": len(steps)}
+        learned_ids: list[str] = []
+        if db is not None:
+            from app.agentic.autonomy import record_action_track_event
+
+            case = _case_row()
+            if case is not None and case.status in {"Closed", "Verification Failed"}:
+                actions = db.scalars(
+                    select(WorkAction).where(
+                        WorkAction.case_id == case.id,
+                        WorkAction.status.in_(["Completed", "Failed"]),
+                    )
+                ).all()
+                already_recorded = {
+                    row.details.get("work_action_id")
+                    for row in db.scalars(
+                        select(AuditEvent).where(
+                            AuditEvent.plant_id == case.plant_id,
+                            AuditEvent.case_id == case.id,
+                            AuditEvent.kind == "graph_track_recorded",
+                        )
+                    ).all()
+                    if isinstance(row.details, dict)
+                }
+                for act in actions:
+                    if act.id in already_recorded:
+                        continue
+                    event_name = "verified_success" if (case.status == "Closed" and act.status == "Completed") else "verified_failure"
+                    record_action_track_event(
+                        db,
+                        plant_id=case.plant_id,
+                        agent_name=f"CaseGraph/{act.domain}",
+                        action_kind=act.restricted_action_type or act.action_kind,
+                        event=event_name,
+                    )
+                    ev_hash = hashlib.sha256(
+                        f"graph_track:{case.plant_id}:{case.id}:{act.id}:{event_name}".encode("utf-8")
+                    ).hexdigest()
+                    db.add(
+                        AuditEvent(
+                            plant_id=case.plant_id,
+                            case_id=case.id,
+                            actor_role="CaseGraph Supervisor",
+                            actor_name="CaseGraph/learn",
+                            kind="graph_track_recorded",
+                            message=f"Recorded {event_name} track event for action {act.action_code}.",
+                            details={"work_action_id": act.id, "event": event_name},
+                            created_at_utc=started,
+                            event_hash=ev_hash,
+                        )
+                    )
+                    learned_ids.append(act.id)
+        step_num = _record_step(
+            steps,
+            step_details,
+            "learn",
+            started,
+            {"learned_action_ids": learned_ids},
+        )
+        return {"learned_action_ids": learned_ids, "step_count": step_num}
 
     graph = StateGraph(CaseGraphState)
     graph.add_node("ingest_correlate", ingest_correlate)
@@ -290,13 +717,20 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
     if case is None:
         return "case_missing"
     snapshot = collect_case_state(db, case, outbox_id)
-    investigation = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=started)
+    # Run bounded investigation with allow_llm=False inside transaction lock to guarantee no long DB lock holds during LLM I/O.
+    investigation = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=started, allow_llm=False)
     snapshot["investigation"] = investigation.model_dump(mode="json")
     steps: list[tuple[str, datetime, datetime]] = []
+    step_details: dict[str, dict[str, Any]] = {}
     connection = db.connection().connection.driver_connection
+    if connection is None:
+        raise RuntimeError("Missing underlying PostgreSQL driver connection for case graph checkpointing")
     saver = PostgresSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
-    graph = build_case_graph(saver, snapshot=snapshot, steps=steps)
-    config = {"configurable": {"thread_id": case.id}, "recursion_limit": 20}
+    # Disable psycopg pipeline mode when sharing SQLAlchemy's worker transaction connection;
+    # libpq pipeline mode leaves the shared driver connection non-idle across interleaved ORM queries.
+    saver.supports_pipeline = False
+    graph = build_case_graph(saver, snapshot=snapshot, steps=steps, db=db, step_details=step_details)
+    config: Any = {"configurable": {"thread_id": case.id}, "recursion_limit": _MAX_GRAPH_STEPS}
     prior = graph.get_state(config)
     if prior.values.get("plant_id", plant_id) != plant_id:
         raise ValueError("Stored graph thread has a different plant scope")
@@ -306,7 +740,7 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
     result = graph.invoke(Command(resume=True) if prior.next else snapshot, config, durability="sync")
     interrupted = bool(result.get("__interrupt__"))
     outcome = "awaiting_human_approval" if interrupted else str(result.get("outcome") or "operator_review")
-    partial = interrupted or bool(result.get("missing_evidence")) or snapshot["truncated"] or investigation.truncated
+    partial = interrupted or bool(result.get("missing_evidence")) or bool(result.get("truncated")) or investigation.truncated
     run = record_agent_run(
         db, plant_id=plant_id, case_id=case.id, agent_name=f"CaseGraph/v{_VERSION}",
         trigger_kind="case_graph_checkpoint", started_at_utc=started, ended_at_utc=utcnow(),
@@ -321,6 +755,7 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
     for idx, (node, node_start, node_end) in enumerate(steps, start=1):
         step_status = "partial" if node == "await_approval" else "succeeded"
         latency_ms = max(0.0, (node_end - node_start).total_seconds() * 1000.0)
+        node_detail = {"outbox_id": outbox_id, "outcome": outcome, **step_details.get(node, {})}
         db.add(
             AgentRunStep(
                 id=str(uuid.uuid4()),
@@ -333,8 +768,8 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
                 tool_calls_count=2 if node == "investigate" else 0,
                 tokens_used=0,
                 latency_ms=round(latency_ms, 3),
-                summary=f"Observed graph node {node} (outbox={outbox_id}).",
-                details={"outbox_id": outbox_id, "outcome": outcome},
+                summary=f"Executed graph node {node} (outbox={outbox_id}).",
+                details=node_detail,
                 is_synthetic=case.is_synthetic,
                 started_at_utc=node_start,
                 ended_at_utc=node_end,
@@ -345,6 +780,6 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
             agent_name=f"CaseGraph/{node}", trigger_kind="case_graph_node",
             started_at_utc=node_start, ended_at_utc=node_end,
             status=step_status,
-            summary=f"Observed graph node {node}.",
+            summary=f"Executed graph node {node}.",
         )
     return outcome

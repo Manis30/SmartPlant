@@ -246,12 +246,16 @@ def update_case_commitment(
         item.status = "Committed"
         if body.due_utc:
             item.due_utc = body.due_utc
-            db.get(WorkAction, item.work_action_id).due_utc = body.due_utc
+            action_row = db.get(WorkAction, item.work_action_id)
+            if action_row:
+                action_row.due_utc = body.due_utc
     elif body.operation == "reschedule":
         if item.status not in {"Requested", "Committed", "Overdue"} or not body.due_utc:
             raise HTTPException(status_code=400, detail="A new due_utc is required for an active commitment")
         item.due_utc = body.due_utc
-        db.get(WorkAction, item.work_action_id).due_utc = body.due_utc
+        action_row = db.get(WorkAction, item.work_action_id)
+        if action_row:
+            action_row.due_utc = body.due_utc
         item.status = "Committed"
     else:
         if item.status not in {"Committed", "Overdue"} or not body.evidence:
@@ -292,6 +296,8 @@ def verify_case_endpoint(
     try:
         res = run_recovery_verification(db, case_id=case_id, now_utc=_sim_now(db, plant_id), actor=actor, plant_id=plant_id)
         case = db.get(IncidentCase, case_id)
+        if not case:
+            raise HTTPException(status_code=404, detail="Case not found")
         plant = db.get(Plant, case.plant_id)
         return {"verification": res, "case": serialize_case_detail(db, case, plant.timezone if plant else "Asia/Kolkata")}
     except ValueError as exc:

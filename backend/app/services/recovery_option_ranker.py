@@ -132,7 +132,7 @@ def _evidence_data(
             blockers.append(f"Latest {row.evidence_type} source timestamp is stale or invalid.")
         if quality in {"unverified", "unknown", "partial"}:
             quality_factor = min(quality_factor, 0.65)
-    return rows, list(dict.fromkeys(blockers)), quality_factor, evidence_summary
+    return list(rows), list(dict.fromkeys(blockers)), quality_factor, evidence_summary
 
 
 def _workforce_check(
@@ -267,8 +267,8 @@ def _candidate_recommendations(db: Session, case: IncidentCase, now_utc: datetim
             continue
         recommendation_event_ids: set[str] = set()
         for evidence_id in recommendation.get("evidence_ids") or []:
-            roster = next((row for row in roster_rows if row.evidence_code == evidence_id), None)
-            payload = (roster.payload or {}) if roster else {}
+            roster_row = next((row for row in roster_rows if row.evidence_code == evidence_id), None)
+            payload = (roster_row.payload or {}) if roster_row else {}
             if payload.get("source_event_id"):
                 recommendation_event_ids.add(str(payload["source_event_id"]))
         matching = next((candidate for candidate in vendor_candidates.values() if recommendation_event_ids.intersection(candidate["_source_event_ids"])), None)
@@ -460,7 +460,7 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
         if not linked_actions:
             evidence_assets = {str((e.payload or {}).get("asset_id")) for e in evidence if (e.payload or {}).get("asset_id")}
             evidence_lines = {str((e.payload or {}).get("line_id")) for e in evidence if (e.payload or {}).get("line_id")}
-            action_query = select(WorkAction).where(
+            action_query: Any = select(WorkAction).where(
                 WorkAction.case_id == case.id,
                 WorkAction.domain == domain,
                 WorkAction.status.notin_(["Superseded", "Failed"]),
@@ -471,7 +471,7 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
                 action_query = action_query.where(WorkAction.line_id.in_(evidence_lines))
             else:
                 action_query = None
-            linked_actions = db.scalars(action_query).all() if action_query is not None else []
+            linked_actions = list(db.scalars(action_query).all()) if action_query is not None else []
         option["action_ids"] = [action.id for action in linked_actions]
         selected_workforce_evidence = next((
             row for row in evidence
@@ -500,9 +500,10 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
             option["status"] = "completed"
         else:
             active_actions = [action for action in linked_actions if action.status != "Completed"]
+            actions_to_critique: list[WorkAction | None] = list(active_actions) if active_actions else [None]
             verdicts = [
                 critique_option(db, case=case, recommendation=rec, now_utc=now_utc, action=action)
-                for action in (active_actions or [None])
+                for action in actions_to_critique
             ]
             option["safety_critic"] = [result.model_dump(mode="json") for result in verdicts]
             for result in verdicts:
@@ -563,11 +564,11 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
         "energy_impact": get_num_config(tmap, "recovery_rank_reference_energy_impact", 1000.0),
         "cost": get_num_config(tmap, "recovery_rank_reference_cost", 10000.0),
     }
-    feasible_metrics = [metrics for metrics, option in zip(all_metrics, options) if option["status"] == "feasible"]
+    feasible_metrics = [metrics for metrics, option in zip(all_metrics, options, strict=True) if option["status"] == "feasible"]
     for criterion in ("production_impact", "energy_impact", "cost"):
         values = [float(m[criterion]) for m in feasible_metrics if m.get(criterion) is not None and float(m[criterion]) >= 0]
         maxima[criterion] = max(values) if values else 0.0
-    for option, metrics in zip(options, all_metrics):
+    for option, metrics in zip(options, all_metrics, strict=True):
         components: dict[str, dict[str, Any]] = {}
         raw_scores = {
             "production_impact": min(1.0, float(metrics["production_impact"]) / reference_values["production_impact"]) if metrics["production_impact"] is not None and reference_values["production_impact"] > 0 else None,

@@ -161,10 +161,10 @@ def assess_idle_load_with_boundary(
     boundaries_used: list[str] = []
     unsupported_reasons: list[str] = []
 
-    for l in lines:
-        mb = get_meter_boundary(db, plant_id=plant_id, line_id=l.id)
+    for line in lines:
+        mb = get_meter_boundary(db, plant_id=plant_id, line_id=line.id)
         if not mb or not mb.supports_idle_calc:
-            unsupported_reasons.append(f"{l.id}: meter boundary missing or does not support idle load")
+            unsupported_reasons.append(f"{line.id}: meter boundary missing or does not support idle load")
             continue
 
         # Check latest meter load reading quality on the meter boundary's asset
@@ -179,7 +179,7 @@ def assess_idle_load_with_boundary(
             if mb.asset_id
             else None
         )
-        panel_sensor = panel_tag.id if panel_tag else f"S-L{l.short_code}-PNL-load"
+        panel_sensor = panel_tag.id if panel_tag else f"S-L{line.short_code}-PNL-load"
         latest = db.scalar(
             select(TelemetryReading)
             .where(
@@ -191,9 +191,9 @@ def assess_idle_load_with_boundary(
         )
         if not latest or latest.quality_flag != "good" or latest.value is None:
             q = latest.quality_flag if latest else "missing"
-            unsupported_reasons.append(f"{l.id} ({mb.meter_code}): reading quality '{q}' blocks idle claim")
+            unsupported_reasons.append(f"{line.id} ({mb.meter_code}): reading quality '{q}' blocks idle claim")
             continue
-        standby_kw = round(l.base_kw * l.standby_frac, 2)
+        standby_kw = round(line.base_kw * line.standby_frac, 2)
         avoidable_fraction = get_num_config(tmap, "avoidable_standby_fraction", 0.80)
         avoid_kw = round(standby_kw * avoidable_fraction, 2)
         total_idle_kw += standby_kw
@@ -201,7 +201,7 @@ def assess_idle_load_with_boundary(
         boundaries_used.append(mb.meter_code)
         per_line.append(
             {
-                "line_id": l.id,
+                "line_id": line.id,
                 "meter_code": mb.meter_code,
                 "standby_kw": standby_kw,
                 "avoidable_kw": avoid_kw,
@@ -482,11 +482,13 @@ def _evaluate_energy_mv_core(
         )
         conditions_match = conditions_match and bool(
             action
+            and action.started_at_utc is not None
+            and action.completed_at_utc is not None
             and baseline_agreed
             and ensure_utc(baseline.window_end_utc) <= ensure_utc(action.started_at_utc)
             and ensure_utc(post.window_start_utc) >= ensure_utc(action.completed_at_utc)
         )
-        if not conditions_match:
+        if not conditions_match or action is None or baseline.meter_kwh is None or post.meter_kwh is None:
             mv.status = "Pending"
             mv.quality_passed = False
             mv.rejection_reason = "Baseline and post-action windows do not match product, shift, rate band, meter boundary, line, duration, and ordering requirements."
@@ -496,7 +498,7 @@ def _evaluate_energy_mv_core(
             return _trace_mv_result("conditions_not_matched", "held_pending")
         baseline_units = float(baseline.production_units or 0.0)
         post_units = float(post.production_units or 0.0)
-        if baseline_units <= 0 or post_units <= 0 or (baseline.meter_kwh or 0) <= 0 or (post.meter_kwh or 0) <= 0:
+        if baseline_units <= 0 or post_units <= 0 or baseline.meter_kwh <= 0 or post.meter_kwh <= 0:
             mv.status = "Pending"
             mv.quality_passed = False
             mv.rejection_reason = "Comparable windows need positive metered energy and produced units."
@@ -644,21 +646,21 @@ def compute_energy_overview(db: Session, now_utc: datetime, plant_id: str = "PL-
     ).all()
 
     line_sec = []
-    for l in lines:
-        b = baselines.get(l.id)
+    for line in lines:
+        b = baselines.get(line.id)
         actual_sec = (
-            round(l.current_kw / l.units_per_hour_actual, 3)
-            if l.current_kw is not None and l.units_per_hour_actual > 0 else None
+            round(line.current_kw / line.units_per_hour_actual, 3)
+            if line.current_kw is not None and line.units_per_hour_actual > 0 else None
         )
         drift_pct = round(((actual_sec / b.baseline_sec) - 1.0) * 100.0, 2) if (
             actual_sec is not None and b and b.baseline_sec > 0
         ) else None
         line_sec.append(
             {
-                "line_id": l.id,
-                "name": l.name,
-                "status": l.status,
-                "current_kw": l.current_kw,
+                "line_id": line.id,
+                "name": line.name,
+                "status": line.status,
+                "current_kw": line.current_kw,
                 "actual_sec": actual_sec,
                 "baseline_sec": b.baseline_sec if b else None,
                 "target_sec": b.target_sec if b else None,

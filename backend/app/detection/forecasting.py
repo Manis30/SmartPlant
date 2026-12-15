@@ -19,7 +19,7 @@ def linear_slope(values: list[float]) -> float | None:
     denom = sum((x - mean_x) ** 2 for x in xs)
     if denom <= 0.0:
         return 0.0
-    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, values))
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, values, strict=True))
     return round(num / denom, 6)
 
 

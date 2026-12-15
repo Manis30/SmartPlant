@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import DateTime, and_, case, func, or_, select
+from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc, utcnow
@@ -147,9 +147,13 @@ def evaluate_workforce_candidates(
         if definition.requires_certification:
             required_certificates.add(required_skill)
         ot_multiplier = get_num_config(tmap, "workforce_overtime_multiplier", 0)
-        score_weights = tuple(get_num_config(tmap, f"workforce_score_{key}", 0) for key in (
-            "skill", "on_shift", "call_in", "same_line", "overtime_penalty",
-        ))
+        score_weights = (
+            get_num_config(tmap, "workforce_score_skill", 0),
+            get_num_config(tmap, "workforce_score_on_shift", 0),
+            get_num_config(tmap, "workforce_score_call_in", 0),
+            get_num_config(tmap, "workforce_score_same_line", 0),
+            get_num_config(tmap, "workforce_score_overtime_penalty", 0),
+        )
     local_day = now.astimezone(ZoneInfo(plant.timezone)).date()
     emp_ids = [e.id for e in employees]
     skills_rows = db.scalars(select(EmployeeSkill).where(EmployeeSkill.employee_id.in_(emp_ids))).all() if emp_ids else []
@@ -186,7 +190,7 @@ def evaluate_workforce_candidates(
             elif code in required_certificates and not any(_valid_certificate(cert, local_day) for cert in matching):
                 excl.append(f"No current certification for '{code}'")
 
-        rest_hours = emp.hours_since_last_shift
+        rest_hours: float | None = emp.hours_since_last_shift
         evidence_current = True
         if roster_max_age is not None:
             evidence_current = _fresh_snapshot(emp.ot_week_as_of_utc, now, roster_max_age)
@@ -730,7 +734,7 @@ def compute_workforce_analytics(
             .group_by(Employee.shift_id)
         ).all()
     }
-    by_shift_coverage = []
+    by_shift_coverage: list[dict[str, Any]] = []
     for sh in shifts:
         if shift_id and sh.id != shift_id:
             continue
@@ -802,7 +806,7 @@ def compute_workforce_analytics(
                 }
             )
 
-    plant_target = sum(s["target_available"] for s in by_shift_coverage)
+    plant_target = sum(int(s["target_available"]) for s in by_shift_coverage)
     plant_avail = int(emp_counts_row.available_now or 0)
     plant_gap = max(0, plant_target - plant_avail)
 
@@ -1074,7 +1078,7 @@ def assess_workforce_staffing_risk(
             )
         ).one()
         avail = int(counts.available or 0)
-        req_crew = int(ln.required_crew or min_per_line)
+        req_crew = int(ln.required_crew or default_min_per_line)
         gap = max(0, req_crew - avail)
         if gap > 0:
             max_gap = max(max_gap, gap)
@@ -1266,7 +1270,7 @@ def recalculate_affected_coverage(
     min_cov_pct = get_num_config(tmap, "min_line_coverage_pct", 100.0)
     default_min_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
     clean_shifts = sorted({s for s in shift_ids if s})
-    clean_lines = sorted({l for l in line_ids if l})
+    clean_lines = sorted({line_item for line_item in line_ids if line_item})
 
     if not clean_shifts or not clean_lines:
         return {
@@ -1518,9 +1522,9 @@ def verify_workforce_coverage_recovery(
 
     vendor_ids = sorted(
         {
-            (s.payload or {}).get("vendor_id")
+            str(s.payload.get("vendor_id"))
             for s in src_rows
-            if isinstance(s.payload, dict) and (s.payload or {}).get("vendor_id")
+            if isinstance(s.payload, dict) and isinstance(s.payload.get("vendor_id"), str) and s.payload.get("vendor_id")
         }
     )
 
@@ -1664,7 +1668,7 @@ def compute_absence_risk_baseline(
     filters = [
         WorkforceAbsenceRecord.plant_id == plant_id,
         WorkforceAbsenceRecord.is_synthetic.is_(plant.is_synthetic),
-        WorkforceAbsenceRecord.absence_date >= window_start.astimezone(ZoneInfo(plant.timezone)).date(),
+        WorkforceAbsenceRecord.absence_date_utc >= window_start,
     ]
     if shift_id:
         filters.append(WorkforceAbsenceRecord.shift_id == shift_id)
@@ -1731,7 +1735,14 @@ def build_pseudonymous_handover_summary(
         ).order_by(Employee.id).limit(20)
     ).all()
     pseudonymous_crew = [
-        {"person_id": e.id, "line_id": e.line_id, "availability": e.availability, "ot_week_hours": e.ot_week_hours}
+        {
+            "person_id": e.id,
+            "line_id": e.line_id,
+            "absent": e.absent,
+            "on_leave": e.on_leave,
+            "weekly_off": e.weekly_off,
+            "ot_week_hours": e.ot_week_hours,
+        }
         for e in on_shift
     ]
     deterministic_summary = (

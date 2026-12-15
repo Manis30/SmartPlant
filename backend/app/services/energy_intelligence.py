@@ -121,7 +121,7 @@ def fit_energy_baseline_model(
     coeffs = {d: round(float(beta[idx + 1]), 6) for idx, d in enumerate(drivers)}
     preds = [sum(beta[j] * xs[i][j] for j in range(cols)) for i in range(n)]
     y_mean = sum(ys) / n
-    sse = sum((y - yhat) ** 2 for y, yhat in zip(ys, preds))
+    sse = sum((y - yhat) ** 2 for y, yhat in zip(ys, preds, strict=True))
     sst = sum((y - y_mean) ** 2 for y in ys)
     r2 = 1.0 - (sse / sst) if sst > 1e-9 else 0.0
     rmse = math.sqrt(sse / n)
@@ -215,7 +215,7 @@ def compute_tariff_cost(
         rate = float(matched[0].rate_per_kwh)
         energy_cost += float(kwh) * rate
         total_kwh += float(kwh)
-        bands_used.append(matched[0].band_name)
+        bands_used.append(matched[0].name)
 
     inc_kva = max(0.0, float(peak_kva) - float(prior_peak_kva))
     demand_cost = inc_kva * float(demand_charge_per_kva) if demand_charge_per_kva is not None else 0.0
@@ -247,13 +247,14 @@ def calculate_scope2_emissions(
     """Compute Scope 2 CO2e only when a reviewed emissions_factor ComplianceRule with source_ref exists."""
     now = ensure_utc(now_utc or utcnow())
     rule, has_draft = get_active_reviewed_rule(db, plant_id=plant_id, category="emissions_factor", now_utc=now)
-    if rule is None or not isinstance((rule.parameters or {}).get("kg_co2_per_kwh"), (int, float)):
+    ef_val = (rule.parameters or {}).get("kg_co2_per_kwh") if rule else None
+    if rule is None or not isinstance(ef_val, (int, float)):
         return {
             "supported": False,
             "reason": "emissions_factor_draft_unreviewed" if has_draft else "emissions_factor_missing",
             "tco2e": None,
         }
-    ef = float(rule.parameters["kg_co2_per_kwh"])
+    ef = float(ef_val)
     return {
         "supported": True,
         "kwh": round(float(kwh), 3),

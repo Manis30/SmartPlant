@@ -34,7 +34,7 @@ def assess_series(
     elif len(times) < 2:
         reason = "insufficient_observations"
     else:
-        gaps = [times[0] - start, end - times[-1], *(b - a for a, b in zip(times, times[1:]))]
+        gaps = [times[0] - start, end - times[-1], *(b - a for a, b in zip(times, times[1:], strict=False))]
         if any(gap.total_seconds() > max_gap for gap in gaps):
             reason = "observation_gap"
     return {
@@ -62,7 +62,6 @@ def assess_recovery_history(
     min_factor = get_num_config(tmap, "recovery_min_output_factor", 0.85)
     min_rate_fraction = get_num_config(tmap, "recovery_min_rate_fraction", 0.8)
     run_state_min_value = get_num_config(tmap, "run_state_min_value", 0.5)
-    options = {"start": start, "end": end, "max_gap": window.max_gap_seconds}
     checks = []
     for line_id in sorted(set(case.affected_lines or [])):
         line = db.get(ProductionLine, line_id)
@@ -74,13 +73,13 @@ def assess_recovery_history(
                 SourceEvent.dedupe_status == "accepted", SourceEvent.occurred_at_utc.between(start, end),
             ).order_by(SourceEvent.occurred_at_utc, SourceEvent.id).limit(_MAX_ROWS + 1)).all()
             points = [(row.occurred_at_utc, _production_is_running(row, line, min_factor=min_factor, min_rate_fraction=min_rate_fraction), row.id) for row in rows]
-        checks.append(assess_series(f"{line_id} MES recovery history", points, **options))
+        checks.append(assess_series(f"{line_id} MES recovery history", points, start=start, end=end, max_gap=window.max_gap_seconds))
 
     alarm_sensors = db.scalars(select(Alarm.sensor_id).where(
         Alarm.plant_id == case.plant_id, Alarm.case_id == case.id,
     ).distinct().order_by(Alarm.sensor_id)).all()
     if case.primary_domain == "utilities" and not alarm_sensors:
-        checks.append(assess_series("Utility alarm telemetry history", [], **options))
+        checks.append(assess_series("Utility alarm telemetry history", [], start=start, end=end, max_gap=window.max_gap_seconds))
     for sensor_id in alarm_sensors:
         sensor = db.get(TagMapping, sensor_id)
         points = []
@@ -97,5 +96,5 @@ def assess_recovery_history(
                     and (sensor.rule_code != "R7" or row.value >= run_state_min_value)
                 )
                 points.append((row.ts_utc, good, str(row.id)))
-        checks.append(assess_series(f"{sensor_id} continuous recovery", points, **options))
+        checks.append(assess_series(f"{sensor_id} continuous recovery", points, start=start, end=end, max_gap=window.max_gap_seconds))
     return checks

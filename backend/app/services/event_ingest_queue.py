@@ -17,7 +17,6 @@ from app.db.session import SessionLocal
 from app.models import (
     AgentExecutionRun,
     EventIngestJob,
-    IncidentCase,
     Plant,
     SourceEvent,
     WorkerHeartbeat,

@@ -33,7 +33,6 @@ from app.models import (
     TagMapping,
     TelemetryReading,
     UtilityAsset,
-    WorkAction,
     Zone,
 )
 from app.services.event_bus import (
@@ -596,9 +595,9 @@ def operations_board(
         )
 
     open_cases = [c for c in cases if c.status != "Closed"]
-    stopped_lines = [l for l in lines if l.status == "stopped"]
+    stopped_lines = [line for line in lines if line.status == "stopped"]
     total_output_loss = sum(
-        round(l.rated_uph * (1.0 - l.output_factor), 1) for l in lines if l.output_factor < 1.0
+        round(line.rated_uph * (1.0 - line.output_factor), 1) for line in lines if line.output_factor < 1.0
     )
 
     roles = db.scalars(select(AppRolePermission).where(AppRolePermission.plant_id == plant_id)).all()
@@ -649,19 +648,19 @@ def operations_board(
         "zones": [{"id": z.id, "name": z.name, "kind": z.kind, "gx": z.gx, "gy": z.gy, "line_id": z.line_id} for z in zones],
         "lines": [
             {
-                "id": l.id,
-                "short_code": l.short_code,
-                "name": l.name,
-                "zone_id": l.zone_id,
-                "status": l.status,
-                "output_factor": l.output_factor,
-                "rated_uph": l.rated_uph,
-                "units_per_hour_actual": l.units_per_hour_actual,
-                "current_kw": l.current_kw,
-                "uses_compressed_air": l.uses_compressed_air,
-                "status_reason": l.status_reason,
+                "id": line.id,
+                "short_code": line.short_code,
+                "name": line.name,
+                "zone_id": line.zone_id,
+                "status": line.status,
+                "output_factor": line.output_factor,
+                "rated_uph": line.rated_uph,
+                "units_per_hour_actual": line.units_per_hour_actual,
+                "current_kw": line.current_kw,
+                "uses_compressed_air": line.uses_compressed_air,
+                "status_reason": line.status_reason,
             }
-            for l in lines
+            for line in lines
         ],
         "assets": [
             {"id": a.id, "name": a.name, "zone_id": a.zone_id, "asset_type": a.asset_type, "state": a.state, "owner_role": canonical_role(a.owner_role) or a.owner_role}

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
-from sqlalchemy import delete, desc, event as sa_event, func, or_, select, text
+from sqlalchemy import delete, event as sa_event, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -477,15 +477,17 @@ def fetch_outbox_events(
     limit: int = 100,
 ) -> list[LiveStreamOutbox]:
     safe_limit = max(1, min(100, limit))
-    return db.scalars(
-        select(LiveStreamOutbox)
-        .where(
-            LiveStreamOutbox.plant_id == plant_id,
-            LiveStreamOutbox.id > max(0, int(after_id)),
-        )
-        .order_by(LiveStreamOutbox.id.asc())
-        .limit(safe_limit)
-    ).all()
+    return list(
+        db.scalars(
+            select(LiveStreamOutbox)
+            .where(
+                LiveStreamOutbox.plant_id == plant_id,
+                LiveStreamOutbox.id > max(0, int(after_id)),
+            )
+            .order_by(LiveStreamOutbox.id.asc())
+            .limit(safe_limit)
+        ).all()
+    )
 
 
 def serialize_outbox_item(row: LiveStreamOutbox, tz: str) -> dict[str, Any]:

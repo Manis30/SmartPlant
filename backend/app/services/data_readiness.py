@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.time_utils import ensure_utc
 from app.models import (
@@ -68,7 +69,7 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
             TelemetryReading.quality_flag.label("quality_flag"),
             func.row_number().over(
                 partition_by=TelemetryReading.sensor_id,
-                order_by=(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id)),
+                order_by=cast("list[ColumnElement[Any]]", [desc(TelemetryReading.ts_utc), desc(TelemetryReading.id)]),
             ).label("row_number"),
         )
         .where(TelemetryReading.plant_id == plant.id, TelemetryReading.is_synthetic.is_(False))
@@ -140,7 +141,7 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
             SourceEvent.payload.label("payload"),
             func.row_number().over(
                 partition_by=SourceEvent.line_id,
-                order_by=(desc(SourceEvent.occurred_at_utc), desc(SourceEvent.received_at_utc)),
+                order_by=cast("list[ColumnElement[Any]]", [desc(SourceEvent.occurred_at_utc), desc(SourceEvent.received_at_utc)]),
             ).label("row_number"),
         )
         .where(
@@ -185,7 +186,8 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
     mv_meters = [meter for meter in meter_boundaries if meter.supports_mv]
     line_meter_assets: dict[str, set[str]] = {}
     for dependency in db.scalars(select(AssetDependency).where(AssetDependency.plant_id == plant.id, AssetDependency.downstream_line_id.is_not(None))).all():
-        line_meter_assets.setdefault(dependency.downstream_line_id, set()).add(dependency.upstream_asset_id)
+        if dependency.downstream_line_id:
+            line_meter_assets.setdefault(dependency.downstream_line_id, set()).add(dependency.upstream_asset_id)
     live_load_tags = [tag for tag in live_tags if tag.metric_key.lower() in {"load", "kw", "power"}]
     fresh_mv_meters = []
     for meter in mv_meters:
@@ -227,8 +229,8 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
     max_age_setting = config.get("workforce_roster_max_age_seconds")
     max_roster_age = max_age_setting.value_num if max_age_setting else None
     fresh_employees = 0
-    if valid_numeric_config("workforce_roster_max_age_seconds", max_roster_age):
-        cutoff = now - timedelta(seconds=max_roster_age)
+    if max_roster_age is not None and valid_numeric_config("workforce_roster_max_age_seconds", max_roster_age):
+        cutoff = now - timedelta(seconds=float(max_roster_age))
         fresh_employees = db.scalar(select(func.count(Employee.id)).where(
             Employee.plant_id == plant.id, Employee.is_active.is_(True), Employee.is_synthetic.is_(False),
             Employee.rest_hours_as_of_utc.between(cutoff, now), Employee.ot_week_as_of_utc.between(cutoff, now),
@@ -304,7 +306,8 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
         "R6": {"critical_current_factor"},
     }
     for tag in live_tags:
-        required.update(rule_config.get(tag.rule_code, ()))
+        if tag.rule_code:
+            required.update(rule_config.get(tag.rule_code, ()))
     missing = sorted(
         key for key in required if key not in configuration or not valid_numeric_config(key, configuration[key].value_num)
     )

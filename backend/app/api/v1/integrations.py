@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
+from app.api.v1.domains import _reject_live_feed_to_synthetic_plant
 from app.core.config import get_settings
 from app.core.security import (
     ActorContext,
@@ -39,7 +40,6 @@ from app.models import (
     AssetSkillRequirement,
     IncidentCase,
     IntegrationServiceAccount,
-    Plant,
     PlantCmmsRoute,
     PayrollSettlement,
     PermitToWorkStatus,
@@ -55,8 +55,6 @@ from app.models import (
     LineBaselineSec,
     TariffSchedule,
     TagMapping,
-    TelemetryReading,
-    SourceEvent,
     UtilityAsset,
     Vendor,
     Zone,
@@ -825,22 +823,22 @@ async def upsert_plant_master_data(
     if not any((body.zones, body.shifts, body.lines, body.assets, body.dependencies, body.sensors, body.orders, body.meters, body.tariffs, body.line_baselines, body.skills, body.asset_skills)):
         raise HTTPException(status_code=422, detail="At least one master-data collection must contain rows.")
     data = body.model_dump(mode="python")
-    collections = {
+    collections: dict[str, tuple[Any, str]] = {
         "zones": (Zone, "id"), "shifts": (Shift, "id"), "lines": (ProductionLine, "id"), "assets": (UtilityAsset, "id"),
         "sensors": (TagMapping, "id"), "orders": (ProductionOrder, "id"), "meters": (MeterBoundary, "id"),
         "tariffs": (TariffSchedule, "id"),
     }
-    for name, (model, key) in collections.items():
-        ids = [row[key] for row in data[name]]
-        if len(ids) != len(set(ids)):
+    for name, (_model, key) in collections.items():
+        id_list = [row[key] for row in data[name]]
+        if len(id_list) != len(set(id_list)):
             raise HTTPException(status_code=422, detail=f"Duplicate IDs found in {name} collection.")
 
     incoming = {name: {row["id"] for row in data[name]} for name in collections}
     existing_by_name: dict[str, dict[str, Any]] = {}
     foreign_ids: dict[str, set[str]] = {}
     for name, (model, _) in collections.items():
-        ids = incoming[name]
-        rows = db.scalars(select(model).where(model.id.in_(ids))).all() if ids else []
+        id_set = incoming[name]
+        rows = db.scalars(select(model).where(model.id.in_(id_set))).all() if id_set else []
         existing_by_name[name] = {row.id: row for row in rows if row.plant_id == plant_id}
         foreign_ids[name] = {row.id for row in rows if row.plant_id != plant_id}
         if foreign_ids[name]:
@@ -923,7 +921,7 @@ async def upsert_plant_master_data(
 
     now = utcnow()
     counts: dict[str, dict[str, int]] = {}
-    field_sets = {
+    field_sets: dict[str, tuple[Any, tuple[str, ...]]] = {
         "zones": (Zone, ("id", "name", "kind", "gx", "gy", "line_id")),
         "shifts": (Shift, ("id", "name", "start_hour", "end_hour", "label")),
         "lines": (ProductionLine, ("id", "short_code", "name", "zone_id", "required_crew", "rated_uph", "base_kw", "standby_frac", "uses_compressed_air", "unit_name")),
@@ -1614,7 +1612,7 @@ def upsert_teams_notification_route(
     parsed = urlparse(webhook) if webhook else None
     if body.enabled and (not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password):
         raise HTTPException(status_code=400, detail="Teams webhook must be an HTTPS URL without embedded credentials.")
-    if body.enabled and settings.notification_allowed_hosts_list and parsed and parsed.hostname.lower() not in settings.notification_allowed_hosts_list:
+    if body.enabled and settings.notification_allowed_hosts_list and parsed and parsed.hostname and parsed.hostname.lower() not in settings.notification_allowed_hosts_list:
         raise HTTPException(status_code=403, detail="Teams webhook host is not in NOTIFICATION_ALLOWED_HOSTS.")
 
     route = db.get(PlantNotificationRoute, plant_id)

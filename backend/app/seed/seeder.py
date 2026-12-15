@@ -12,9 +12,11 @@ from sqlalchemy.orm import Session
 from app.core.time_utils import utcnow
 from app.models import (
     ActionCommitment,
+    ActionTrackRecord,
     Alarm,
     AgentExecutionRun,
     AgentFinding,
+    AgentRunStep,
     AppRolePermission,
     AppUser,
     ApprovalRecord,
@@ -26,29 +28,40 @@ from app.models import (
     CopilotMessage,
     CopilotSession,
     DataQualityEvent,
+    EhsAssuranceRecord,
     EhsIncident,
+    EhsRiskMatrix,
     Employee,
     EmployeeSkill,
+    EnergyBaselineModel,
     EnergyBaselineMv,
     EnergyMvWindowEvidence,
+    EquipmentConditionRecord,
     EventIngestJob,
     EvidenceRef,
     IncidentCase,
     LineBaselineSec,
+    LineStateTransition,
     LiveStreamOutbox,
     LiveStreamWatermark,
     MaintenanceHistorySeed,
+    ManualIssueReport,
+    ManualProductionObservation,
     MeterBoundary,
     Notification,
+    NotificationDelivery,
     Plant,
     PlantActionPolicy,
     PayrollSettlement,
     PermitToWorkStatus,
+    ProactiveBrief,
     ProductionLine,
     ProductionOrder,
+    RecoveryVerificationWindow,
     RuleThreshold,
-    ScheduledJob,
     SafetyHistorySeed,
+    ShadowDecision,
+    ScheduledJob,
     Shift,
     ShiftHandover,
     SimulationRun,
@@ -632,29 +645,29 @@ def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
             ("PL01-SEP-07", "Vikas Tiwari (Separated)", "QA Inspector", "Quality", "LN-4", "SH-B", "contractor", "PL01-VND-05", date(2025, 8, 1), datetime(2026, 11, 24, 10, 15, tzinfo=timezone.utc), "contract_end", True, "Vendor assignment concluded (synthetic)"),
             ("PL01-SEP-08", "Harish Gowda (Separated)", "Compressor Technician", "Utilities", "LN-1", "SH-C", "contractor", "PL01-VND-01", date(2025, 5, 19), datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc), "voluntary_resignation", True, "Recent Shift-C utilities departure creating coverage pressure (synthetic)"),
         ]
-        for eid, ename, role, dept, lid, shid, etype, vid, hdate, sep_utc, cat, vol, notes in pl01_sep_specs:
-            if not db.get(Employee, eid):
+        for sep_eid, ename, role, dept, opt_lid, shid, etype, opt_vid, hdate, sep_utc, cat, vol, notes in pl01_sep_specs:
+            if not db.get(Employee, sep_eid):
                 db.add(Employee(
-                    id=eid, plant_id="PL-01", name=ename, role=role, department=dept,
-                    line_id=lid, shift_id=shid, employment_type=etype, vendor_id=vid,
+                    id=sep_eid, plant_id="PL-01", name=ename, role=role, department=dept,
+                    line_id=opt_lid, shift_id=shid, employment_type=etype, vendor_id=opt_vid,
                     hire_date=hdate, is_active=False, ot_week_hours=0.0, hours_since_last_shift=48.0,
                     is_synthetic=True,
                 ))
-            idem = f"seed:PL-01:attr:{eid}"
+            idem = f"seed:PL-01:attr:{sep_eid}"
             exists = db.scalar(select(WorkforceAttritionRecord.id).where(WorkforceAttritionRecord.plant_id == "PL-01", WorkforceAttritionRecord.idempotency_key == idem))
             if not exists:
                 db.add(WorkforceAttritionRecord(
                     id=str(uuid.uuid5(uuid.NAMESPACE_DNS, idem)),
                     plant_id="PL-01",
-                    employee_id=eid,
+                    employee_id=sep_eid,
                     employee_name=ename,
                     role=role,
                     department=dept,
-                    line_id=lid,
+                    line_id=opt_lid,
                     shift_id=shid,
                     employment_type=etype,
-                    vendor_id=vid,
-                    vendor_name=vendor_map[vid].name if vid and vid in vendor_map else None,
+                    vendor_id=opt_vid,
+                    vendor_name=vendor_map[opt_vid].name if opt_vid and opt_vid in vendor_map else None,
                     separation_date_utc=sep_utc,
                     category=cat,
                     voluntary=vol,
@@ -728,19 +741,19 @@ def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
             ("P2-E014", "Lucas Bennett", "Millwright", "Maintenance", "P2-LN-2", "P2-SH-C", "direct", None, date(2021, 10, 3), [("Mechanical Maintenance", 4), ("LOTO", 4)], True),
             ("P2-E015", "Sofia Rossi", "Press Operator", "Production", "P2-LN-1", "P2-SH-C", "contractor", "PL02-VND-03", date(2025, 9, 9), [("Press Operation", 3)], False),
         ]
-        for eid, ename, role, dept, lid, shid, etype, vid, hdate, skills, add_loto in extra_p2_emps:
-            if not db.get(Employee, eid):
+        for p2_eid, ename, role, dept, p2_lid, shid, etype, p2_vid, hdate, skills, add_loto in extra_p2_emps:
+            if not db.get(Employee, p2_eid):
                 db.add(Employee(
-                    id=eid, plant_id="PL-02", name=ename, role=role, department=dept,
-                    line_id=lid, shift_id=shid, employment_type=etype, vendor_id=vid,
+                    id=p2_eid, plant_id="PL-02", name=ename, role=role, department=dept,
+                    line_id=p2_lid, shift_id=shid, employment_type=etype, vendor_id=p2_vid,
                     hire_date=hdate, is_active=True, ot_week_hours=4.0, hours_since_last_shift=12.0,
                     is_synthetic=True,
                 ))
                 db.flush()
                 for sname, lvl in skills:
-                    db.add(EmployeeSkill(employee_id=eid, skill_name=sname, level=lvl))
+                    db.add(EmployeeSkill(employee_id=p2_eid, skill_name=sname, level=lvl))
                 if add_loto:
-                    db.add(Certification(employee_id=eid, cert_name="NFPA 70E / LOTO Qualified", skill_name="LOTO", expires_on="2027-06-30", expired=False))
+                    db.add(Certification(employee_id=p2_eid, cert_name="NFPA 70E / LOTO Qualified", skill_name="LOTO", expires_on="2027-06-30", expired=False))
 
         # Backfill hire_date and optional synthetic aggregate gender on PL-02 employees
         p2_active = db.scalars(
@@ -758,29 +771,29 @@ def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
             ("PL02-SEP-03", "Trevor Cole (Separated)", "Electrical Contractor", "Maintenance", "P2-LN-2", "P2-SH-C", "contractor", "PL02-VND-04", date(2025, 1, 20), datetime(2026, 9, 8, 14, 0, tzinfo=timezone.utc), "voluntary_resignation", True, "Contractor reassigned by vendor (synthetic)"),
             ("PL02-SEP-04", "Mia Foster (Separated)", "QA Specialist", "Quality", "P2-LN-1", "P2-SH-B", "contractor", "PL02-VND-05", date(2025, 6, 1), datetime(2026, 11, 18, 17, 0, tzinfo=timezone.utc), "contract_end", True, "Vendor rotation ended (synthetic)"),
         ]
-        for eid, ename, role, dept, lid, shid, etype, vid, hdate, sep_utc, cat, vol, notes in pl02_sep_specs:
-            if not db.get(Employee, eid):
+        for sep2_eid, ename, role, dept, opt_lid2, shid, etype, opt_vid2, hdate, sep_utc, cat, vol, notes in pl02_sep_specs:
+            if not db.get(Employee, sep2_eid):
                 db.add(Employee(
-                    id=eid, plant_id="PL-02", name=ename, role=role, department=dept,
-                    line_id=lid, shift_id=shid, employment_type=etype, vendor_id=vid,
+                    id=sep2_eid, plant_id="PL-02", name=ename, role=role, department=dept,
+                    line_id=opt_lid2, shift_id=shid, employment_type=etype, vendor_id=opt_vid2,
                     hire_date=hdate, is_active=False, ot_week_hours=0.0, hours_since_last_shift=48.0,
                     is_synthetic=True,
                 ))
-            idem = f"seed:PL-02:attr:{eid}"
+            idem = f"seed:PL-02:attr:{sep2_eid}"
             exists = db.scalar(select(WorkforceAttritionRecord.id).where(WorkforceAttritionRecord.plant_id == "PL-02", WorkforceAttritionRecord.idempotency_key == idem))
             if not exists:
                 db.add(WorkforceAttritionRecord(
                     id=str(uuid.uuid5(uuid.NAMESPACE_DNS, idem)),
                     plant_id="PL-02",
-                    employee_id=eid,
+                    employee_id=sep2_eid,
                     employee_name=ename,
                     role=role,
                     department=dept,
-                    line_id=lid,
+                    line_id=opt_lid2,
                     shift_id=shid,
                     employment_type=etype,
-                    vendor_id=vid,
-                    vendor_name=vendor_map[vid].name if vid and vid in vendor_map else None,
+                    vendor_id=opt_vid2,
+                    vendor_name=vendor_map[opt_vid2].name if opt_vid2 and opt_vid2 in vendor_map else None,
                     separation_date_utc=sep_utc,
                     category=cat,
                     voluntary=vol,
@@ -801,9 +814,9 @@ def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
             ("P2-E010", "P2-SH-B", "P2-LN-1", datetime(2026, 12, 8, 19, 30, tzinfo=timezone.utc), "sick_leave", False, "Recent QA contractor sick call (synthetic)"),
             ("P2-E007", "P2-SH-A", "P2-LN-1", datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc), "emergency_leave", False, "Current morning contractor call-off (synthetic)"),
         ]
-        for i, (eid, sh_id, ln_id, dt_utc, cat, planned, reason) in enumerate(p2_abs_specs):
-            emp = db.get(Employee, eid)
-            if not emp:
+        for i, (abs_eid, sh_id, opt_ln_id, dt_utc, cat, planned, reason) in enumerate(p2_abs_specs):
+            abs_emp = db.get(Employee, abs_eid)
+            if not abs_emp:
                 continue
             idem = f"seed:PL-02:abs:{i:03d}"
             exists = db.scalar(select(WorkforceAbsenceRecord.id).where(WorkforceAbsenceRecord.plant_id == "PL-02", WorkforceAbsenceRecord.idempotency_key == idem))
@@ -811,11 +824,11 @@ def _seed_vendors_absences_attrition(db: Session, plant_id: str) -> None:
                 db.add(WorkforceAbsenceRecord(
                     id=str(uuid.uuid5(uuid.NAMESPACE_DNS, idem)),
                     plant_id="PL-02",
-                    employee_id=emp.id,
-                    vendor_id=emp.vendor_id,
-                    shift_id=emp.shift_id or sh_id,
-                    line_id=emp.line_id or ln_id,
-                    employment_type=emp.employment_type or "direct",
+                    employee_id=abs_emp.id,
+                    vendor_id=abs_emp.vendor_id,
+                    shift_id=abs_emp.shift_id or sh_id,
+                    line_id=abs_emp.line_id or opt_ln_id,
+                    employment_type=abs_emp.employment_type or "direct",
                     absence_date_utc=dt_utc,
                     category=cat,
                     planned=planned,
@@ -895,31 +908,31 @@ def seed_plant_data(db: Session) -> dict[str, int]:
         )
     db.flush()
 
-    for l in lines_rows:
+    for line_row in lines_rows:
         db.add(
             ProductionLine(
-                id=l["id"],
+                id=line_row["id"],
                 plant_id=plant.id,
-                short_code=l["short"],
-                name=l["name"],
-                zone_id=l["zone"],
-                required_crew=_as_int(l.get("required"), 4),
-                rated_uph=float(l["rate"]),
-                base_kw=float(l["baseKw"]),
-                standby_frac=float(l["standbyFrac"]),
-                uses_compressed_air=_as_bool(l.get("air")),
-                unit_name=l.get("unit") or "units",
+                short_code=line_row["short"],
+                name=line_row["name"],
+                zone_id=line_row["zone"],
+                required_crew=_as_int(line_row.get("required"), 4),
+                rated_uph=float(line_row["rate"]),
+                base_kw=float(line_row["baseKw"]),
+                standby_frac=float(line_row["standbyFrac"]),
+                uses_compressed_air=_as_bool(line_row.get("air")),
+                unit_name=line_row.get("unit") or "units",
                 status="running",
                 output_factor=1.0,
-                current_kw=round(float(l["baseKw"]) * 0.74, 2),
-                units_per_hour_actual=float(l["rate"]),
+                current_kw=round(float(line_row["baseKw"]) * 0.74, 2),
+                units_per_hour_actual=float(line_row["rate"]),
             )
         )
     db.flush()
 
     asset_rows = _parse_sheet(raw["Utility_Assets"])
     asset_ids = {a["id"] for a in asset_rows}
-    line_ids = {l["id"] for l in lines_rows}
+    line_ids = {line_row["id"] for line_row in lines_rows}
     for a in asset_rows:
         db.add(
             UtilityAsset(
@@ -1078,10 +1091,13 @@ def seed_plant_data(db: Session) -> dict[str, int]:
         val = r.get("value")
         val_num = None
         val_text = None
-        try:
-            val_num = float(val)
-        except (TypeError, ValueError):
-            val_text = str(val) if val is not None else ""
+        if val is not None:
+            try:
+                val_num = float(val)
+            except (TypeError, ValueError):
+                val_text = str(val)
+        else:
+            val_text = ""
         cat = "sla" if "sla" in key or "period" in key else "energy" if any(k in key for k in ("power", "sec")) else "workforce" if any(k in key for k in ("overtime", "rest")) else "rule"
         db.add(RuleThreshold(plant_id=plant.id, key=key, category=cat, value_num=val_num, value_text=val_text, unit=r.get("unit") or "", description=setting))
 
@@ -1134,8 +1150,8 @@ def seed_plant_data(db: Session) -> dict[str, int]:
     for ct in _parse_sheet(raw["Certifications"]):
         db.add(Certification(employee_id=ct["emp"], cert_name=ct["cert"], skill_name=ct["skill"], expires_on=ct["expires"], expired=_as_bool(ct.get("expired"))))
 
-    for u in _parse_sheet(raw["Users"]):
-        db.add(AppUser(id=u["id"], plant_id=plant.id, role=u["role"], name=u["name"], employee_id=u.get("emp") or None))
+    for usr in _parse_sheet(raw["Users"]):
+        db.add(AppUser(id=usr["id"], plant_id=plant.id, role=usr["role"], name=usr["name"], employee_id=usr.get("emp") or None))
     _seed_role_permissions(db, plant.id)
 
     _seed_baseline_readings(db, plant.id, SIM_BASE_UTC)
@@ -1179,7 +1195,7 @@ def _seed_baseline_readings(db: Session, plant_id: str, ts_utc: datetime) -> Non
     if not plant or not plant.is_synthetic:
         raise ValueError("Synthetic data setup requires a synthetic plant.")
     tags = db.scalars(select(TagMapping).where(TagMapping.plant_id == plant_id)).all()
-    lines = {l.id: l for l in db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()}
+    lines = {line.id: line for line in db.scalars(select(ProductionLine).where(ProductionLine.plant_id == plant_id)).all()}
     asset_line = {}
     deps = db.scalars(select(AssetDependency).where(AssetDependency.plant_id == plant_id)).all()
     for d in deps:
@@ -1202,17 +1218,17 @@ def _seed_baseline_readings(db: Session, plant_id: str, ts_utc: datetime) -> Non
                 is_synthetic=True,
             )
         )
-    for l in lines.values():
-        if not l.is_synthetic:
+    for line in lines.values():
+        if not line.is_synthetic:
             continue
-        l.state_source = "synthetic_seed"
-        l.state_observed_at_utc = ts_utc
-        l.source_updated_at_utc = ts_utc
-        l.status = "running"
-        l.output_factor = 1.0
-        l.current_kw = round(l.base_kw * 0.74, 2)
-        l.units_per_hour_actual = l.rated_uph
-        l.status_reason = None
+        line.state_source = "synthetic_seed"
+        line.state_observed_at_utc = ts_utc
+        line.source_updated_at_utc = ts_utc
+        line.status = "running"
+        line.output_factor = 1.0
+        line.current_kw = round(line.base_kw * 0.74, 2)
+        line.units_per_hour_actual = line.rated_uph
+        line.status_reason = None
 
 
 def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
@@ -1226,6 +1242,7 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
     db.execute(delete(CopilotMessage).where(CopilotMessage.session_id.in_(session_ids_stmt)))
     db.execute(delete(CopilotSession).where(CopilotSession.plant_id == plant_id))
     db.execute(delete(ShiftHandover).where(ShiftHandover.plant_id == plant_id))
+    db.execute(delete(NotificationDelivery).where(NotificationDelivery.plant_id == plant_id))
     db.execute(delete(Notification).where(Notification.plant_id == plant_id))
     db.execute(delete(WorkforceCandidateEval).where(WorkforceCandidateEval.case_id.in_(case_ids_stmt)))
     db.execute(
@@ -1240,7 +1257,13 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
             WorkforceAttritionRecord.source_system != "synthetic_seed",
         )
     )
+    db.execute(delete(EhsAssuranceRecord).where(EhsAssuranceRecord.plant_id == plant_id))
     db.execute(delete(EhsIncident).where(EhsIncident.plant_id == plant_id))
+    db.execute(delete(EhsRiskMatrix).where(EhsRiskMatrix.plant_id == plant_id))
+    db.execute(delete(ManualIssueReport).where(ManualIssueReport.plant_id == plant_id))
+    db.execute(delete(ManualProductionObservation).where(ManualProductionObservation.plant_id == plant_id))
+    db.execute(delete(LineStateTransition).where(LineStateTransition.plant_id == plant_id))
+    db.execute(delete(RecoveryVerificationWindow).where(RecoveryVerificationWindow.plant_id == plant_id))
     db.execute(delete(PayrollSettlement).where(PayrollSettlement.case_id.in_(case_ids_stmt)))
     db.execute(delete(PermitToWorkStatus).where(PermitToWorkStatus.case_id.in_(case_ids_stmt)))
     db.execute(delete(EnergyMvWindowEvidence).where(EnergyMvWindowEvidence.case_id.in_(case_ids_stmt)))
@@ -1248,6 +1271,12 @@ def reset_runtime_state(db: Session, plant_id: str = "PL-01") -> None:
     db.execute(delete(CaseImpactEntry).where(CaseImpactEntry.case_id.in_(case_ids_stmt)))
     db.execute(delete(CmmsWorkRequestDraft).where(CmmsWorkRequestDraft.case_id.in_(case_ids_stmt)))
     db.execute(delete(ActionCommitment).where(ActionCommitment.case_id.in_(case_ids_stmt)))
+    db.execute(delete(AgentRunStep).where(AgentRunStep.plant_id == plant_id))
+    db.execute(delete(ShadowDecision).where(ShadowDecision.plant_id == plant_id))
+    db.execute(delete(ActionTrackRecord).where(ActionTrackRecord.plant_id == plant_id))
+    db.execute(delete(ProactiveBrief).where(ProactiveBrief.plant_id == plant_id))
+    db.execute(delete(EnergyBaselineModel).where(EnergyBaselineModel.plant_id == plant_id))
+    db.execute(delete(EquipmentConditionRecord).where(EquipmentConditionRecord.plant_id == plant_id))
     db.execute(delete(AgentExecutionRun).where(AgentExecutionRun.plant_id == plant_id))
     db.execute(delete(EventIngestJob).where(EventIngestJob.plant_id == plant_id))
     max_cleared_outbox = db.scalar(

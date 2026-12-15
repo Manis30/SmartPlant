@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import desc, select
@@ -222,7 +221,7 @@ def evaluate_sensor_event(
             owner_role=asset.owner_role if asset else "Production Line Supervisor",
         )
 
-    breached_at = []
+    breached_at: list[datetime] = []
     for reading in recent:
         if reading.quality_flag != "good" or reading.value is None:
             break

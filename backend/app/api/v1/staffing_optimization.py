@@ -166,7 +166,7 @@ def evaluate_shift_cover(
             )) or capacity < need.minutes:
                 excluded["current_assignable_minutes_unavailable_or_insufficient"] += 1
                 continue
-            vendor = vendors.get(employee.vendor_id) if employee.employment_type == "contractor" else None
+            vendor = vendors.get(employee.vendor_id) if (employee.employment_type == "contractor" and employee.vendor_id) else None
             if employee.employment_type == "contractor" and vendor is None:
                 excluded["vendor_capacity_unverified_or_exceeded"] += 1
                 continue

@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from app.core.time_utils import ensure_utc, to_plant_local_iso
 from app.models import (
-    AgentFinding,
     ApprovalRecord,
     CaseImpactEntry,
     EhsIncident,
@@ -17,7 +16,6 @@ from app.models import (
     EnergyBaselineMv,
     EvidenceRef,
     IncidentCase,
-    LineStateTransition,
     LineBaselineSec,
     ProductionLine,
     ProductionOrder,
@@ -299,9 +297,9 @@ def recalculate_case_impact_ledger(
     #    - 'verified' ONLY with defensible baseline + interval counter + recovery measurement
     if lines:
         order_by_line = {o.line_id: o for o in orders}
-        live_loss_uph = round(sum(max(0.0, l.rated_uph - l.units_per_hour_actual) for l in lines), 2)
+        live_loss_uph = round(sum(max(0.0, line.rated_uph - line.units_per_hour_actual) for line in lines), 2)
         bi_loss_uph = float(bi.get("output_loss_uph") or 0.0)
-        line_ids_used = [l.id for l in lines]
+        line_ids_used = [line.id for line in lines]
 
         # Preserve measured MES output separately from estimated lost capacity.
         # Counters are usable only when each line is monotonic and the observations
@@ -315,12 +313,12 @@ def recalculate_case_impact_ledger(
             good_values = [t.good_units_total for t in rows if t.good_units_total is not None]
             scrap_values = [t.scrap_units_total for t in rows if t.scrap_units_total is not None]
             if len(good_values) >= 2:
-                if any(b < a for a, b in zip(good_values, good_values[1:])):
+                if any(b < a for a, b in zip(good_values, good_values[1:], strict=False)):
                     measured_valid = False
                 else:
                     measured_good += good_values[-1] - good_values[0]
             if len(scrap_values) >= 2:
-                if any(b < a for a, b in zip(scrap_values, scrap_values[1:])):
+                if any(b < a for a, b in zip(scrap_values, scrap_values[1:], strict=False)):
                     measured_valid = False
                 else:
                     measured_scrap += scrap_values[-1] - scrap_values[0]
@@ -660,7 +658,7 @@ def recalculate_case_impact_ledger(
             plant_id=case.plant_id,
         )
         if idle.supported:
-            has_cost = has_tariff and idle.tariff_rate > 0
+            has_cost = has_tariff and idle.tariff_rate is not None and idle.tariff_rate > 0
             desired["energy_idle_waste"] = {
                 "domain": "energy",
                 "label": "Boundary-Supported Idle Energy Waste",
@@ -683,7 +681,7 @@ def recalculate_case_impact_ledger(
                     "production_stop_ts_utc": stop_ts.isoformat() if stop_ts else None,
                     "production_resume_ts_utc": resume_ts.isoformat() if resume_ts else None,
                 },
-                "source_record_ids": idle.meter_boundaries_used + [l.id for l in lines],
+                "source_record_ids": idle.meter_boundaries_used + [line.id for line in lines],
                 "unavailable_reason": None if has_cost else "Active tariff rate unavailable; energy cost omitted.",
             }
         else:
@@ -713,8 +711,9 @@ def recalculate_case_impact_ledger(
             "window_end_utc": ensure_utc(mv.window_end_utc).isoformat() if mv.window_end_utc else None,
             "evaluated_at_utc": ensure_utc(mv.evaluated_at_utc).isoformat() if mv.evaluated_at_utc else None,
         }
+        has_cost = has_tariff and mv.status == "Verified" and mv.measured_savings is not None
+        mv_cost = float(mv.measured_savings) if has_cost and mv.measured_savings is not None else None
         if mv.status == "Verified" and mv.quality_passed and mv.boundary_supported and mv.measured_savings_kwh is not None:
-            has_cost = has_tariff and mv.measured_savings is not None
             desired[m_key] = {
                 "domain": "energy",
                 "label": f"Verified Energy M&V Savings ({mv.mv_code})",
@@ -722,15 +721,15 @@ def recalculate_case_impact_ledger(
                 "status": "verified",
                 "value_num": float(mv.measured_savings_kwh),
                 "unit": "kWh",
-                "financial_value": float(mv.measured_savings) if has_cost else None,
-                "currency_code": plant.currency_code if has_cost else None,
-                "cost_basis": "TariffSchedule active rate x verified post-action kWh savings" if has_cost else None,
+                "financial_value": mv_cost,
+                "currency_code": plant.currency_code if mv_cost is not None else None,
+                "cost_basis": "TariffSchedule active rate x verified post-action kWh savings" if mv_cost is not None else None,
                 "calculation_method": mv.methodology,
                 "window_start_utc": ensure_utc(mv.window_start_utc) if mv.window_start_utc else opened_utc,
                 "window_end_utc": ensure_utc(mv.window_end_utc) if mv.window_end_utc else ensure_utc(mv.evaluated_at_utc or ref_utc),
                 "source_timestamps": mv_timestamps,
                 "source_record_ids": src_ids,
-                "unavailable_reason": None if has_cost else "Tariff basis unavailable for verified kWh.",
+                "unavailable_reason": None if mv_cost is not None else "Tariff basis unavailable for verified kWh.",
             }
         elif mv.status == "Rejected":
             desired[m_key] = {
@@ -751,7 +750,8 @@ def recalculate_case_impact_ledger(
                 "unavailable_reason": mv.rejection_reason or "M&V quality or meter boundary check failed.",
             }
         else:
-            has_cost = has_tariff and mv.est_cost is not None and mv.est_cost > 0
+            est_cost_val = float(mv.est_cost) if has_tariff and mv.est_cost is not None and mv.est_cost > 0 else None
+            has_cost = est_cost_val is not None
             has_estimate = mv.est_kwh is not None or has_cost
             desired[m_key] = {
                 "domain": "energy",
@@ -760,7 +760,7 @@ def recalculate_case_impact_ledger(
                 "status": "pending",
                 "value_num": mv.est_kwh,
                 "unit": "kWh",
-                "financial_value": float(mv.est_cost) if has_cost else None,
+                "financial_value": est_cost_val,
                 "currency_code": plant.currency_code if has_cost else None,
                 "cost_basis": "Preliminary tariff-based estimate; excluded from verified savings until M&V passes" if has_cost else None,
                 "calculation_method": mv.methodology,
@@ -856,7 +856,7 @@ def recalculate_case_impact_ledger(
                 source_timestamps=spec["source_timestamps"],
                 source_record_ids=spec["source_record_ids"],
                 unavailable_reason=spec["unavailable_reason"],
-                double_count_key=f"{spec['domain']}:{spec['measure_key']}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}",
+                double_count_key=f"{spec['domain']}:{key}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}",
                 baseline_reference=(spec.get("source_record_ids") or [None])[0],
                 confidence_basis=spec["value_stage"],
                 recalculated_at_utc=ref_utc,
@@ -879,7 +879,7 @@ def recalculate_case_impact_ledger(
             row.source_timestamps = spec["source_timestamps"]
             row.source_record_ids = spec["source_record_ids"]
             row.unavailable_reason = spec["unavailable_reason"]
-            row.double_count_key = f"{spec['domain']}:{spec['measure_key']}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}"
+            row.double_count_key = f"{spec['domain']}:{key}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}"
             row.baseline_reference = (spec.get("source_record_ids") or [None])[0]
             row.confidence_basis = spec["value_stage"]
             row.recalculated_at_utc = ref_utc
@@ -925,9 +925,9 @@ def serialize_case_impact_ledger(entries: list[CaseImpactEntry], tz: str, curren
     financial_exposure = {
         stage: round(
             sum(
-                float(i["financial_value"])
+                float(fv)
                 for i in by_stage[stage]
-                if i["financial_value"] is not None and i["measure_key"] in exposure_keys
+                if isinstance((fv := i["financial_value"]), (int, float)) and i["measure_key"] in exposure_keys
             ),
             2,
         )
@@ -936,9 +936,9 @@ def serialize_case_impact_ledger(entries: list[CaseImpactEntry], tz: str, curren
     financial_savings = {
         stage: round(
             sum(
-                float(i["financial_value"])
+                float(fv)
                 for i in by_stage[stage]
-                if i["financial_value"] is not None and i["measure_key"].startswith("energy_mv:")
+                if isinstance((fv := i["financial_value"]), (int, float)) and isinstance((mk := i["measure_key"]), str) and mk.startswith("energy_mv:")
             ),
             2,
         )

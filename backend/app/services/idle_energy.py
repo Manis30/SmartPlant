@@ -47,7 +47,9 @@ def metered_segments(
         ):
             raise IdleEvidenceUnavailable("meter_quality_or_unit_invalid")
     segments = []
-    for left, right in zip(readings, readings[1:]):
+    for left, right in zip(readings, readings[1:], strict=False):
+        if left.value is None or right.value is None:
+            raise IdleEvidenceUnavailable("meter_quality_or_unit_invalid")
         a, b = ensure_utc(left.ts_utc), ensure_utc(right.ts_utc)
         if not 0 < (b - a).total_seconds() <= max_gap_seconds:
             raise IdleEvidenceUnavailable("meter_observation_gap_or_duplicate")
@@ -151,7 +153,7 @@ def measure_idle_window(
         SourceEvent.dedupe_status == "accepted",
     )
     mes = _bracketed(db, mes_query, LineStateTransition.observed_at_utc, LineStateTransition.id, start, end)
-    if any(not 0 < (b.observed_at_utc - a.observed_at_utc).total_seconds() <= max_gap for a, b in zip(mes, mes[1:])):
+    if any(not 0 < (b.observed_at_utc - a.observed_at_utc).total_seconds() <= max_gap for a, b in zip(mes, mes[1:], strict=False)):
         raise IdleEvidenceUnavailable("mes_observation_gap_or_duplicate")
     mode = {(row.planned_stop, row.stop_reason_code) for row in mes}
     if len(mode) != 1 or any(

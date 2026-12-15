@@ -118,7 +118,7 @@ def report_manual_issue(
         id=str(uuid.uuid4()), plant_id=plant_id, location=body.location,
         description=body.description, severity=body.severity, line_id=body.line_id,
         asset_id=body.asset_id, reported_by_issuer=actor.issuer,
-        reported_by_subject=actor.subject, is_synthetic=plant.is_synthetic,
+        reported_by_subject=actor.subject or actor.actor_name, is_synthetic=plant.is_synthetic,
     )
     db.add(row)
     log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
@@ -489,12 +489,12 @@ def import_production_csv(
             raise HTTPException(status_code=422, detail="CSV contains an order code that is not configured for its line.")
 
     results = []
-    for row in parsed_rows:
+    for prod_row in parsed_rows:
         try:
-            result = ingest_production_context_event(db, plant_id=plant_id, body=row, actor=actor)
+            result = ingest_production_context_event(db, plant_id=plant_id, body=prod_row, actor=actor)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        results.append({"line_id": row.line_id, "idempotency_key": row.idempotency_key, **result})
+        results.append({"line_id": prod_row.line_id, "idempotency_key": prod_row.idempotency_key, **result})
     return {
         "plant_id": plant_id,
         "received": len(parsed_rows),
@@ -662,6 +662,7 @@ def request_cmms_work_request_submission(
         db,
         case,
         event_kind="cmms_submission_queued",
+        to_status=case.status,
         actor_role=actor.role,
         actor_name=actor.actor_name,
         summary=f"CMMS draft {draft.id} was explicitly queued for external submission.",
@@ -766,6 +767,7 @@ def retry_known_failed_cmms_submission(
         db,
         case,
         event_kind="cmms_submission_retry_queued",
+        to_status=case.status,
         actor_role=actor.role,
         actor_name=actor.actor_name,
         summary=f"CMMS draft {draft.id} was manually requeued after a known-unsent failure.",
@@ -866,19 +868,21 @@ def import_telemetry_csv(
 
     plant = get_plant(db, plant_id)
     results = []
-    for row in parsed:
-        tag = tags[row.sensor_id]
-        ts = ensure_utc(row.source_ts_utc)
+    for util_row in parsed:
+        tag = tags[util_row.sensor_id]
+        if util_row.source_ts_utc is None:
+            raise HTTPException(status_code=422, detail="All source timestamps must be within the accepted 24-hour lateness window.")
+        ts = ensure_utc(util_row.source_ts_utc)
         synthetic = plant.is_synthetic and actor.is_synthetic_role_switch
         payload = {
-            "sensor_id": row.sensor_id,
-            "values": row.values,
-            "quality_flag": row.quality_flag,
+            "sensor_id": util_row.sensor_id,
+            "values": util_row.values,
+            "quality_flag": util_row.quality_flag,
             "age_offset_s": 0,
             "write_telemetry": True,
             "event_ts_utc": ts.isoformat(),
             "source_metadata": _source_metadata(
-                row,
+                util_row,
                 fallback_source=f"{tag.source_protocol}:{tag.id}",
                 source_ts_utc=ts,
                 is_synthetic=synthetic,
@@ -889,12 +893,12 @@ def import_telemetry_csv(
             plant_id=plant_id,
             source_domain="utilities",
             event_type="UTILITY_SIGNAL_CHECK",
-            idempotency_key=row.idempotency_key or "",
+            idempotency_key=util_row.idempotency_key or "",
             request_payload=payload,
             actor=actor,
             now_utc=current_time,
         )
-        results.append({"sensor_id": row.sensor_id, "idempotency_key": row.idempotency_key, "job_id": job.id, "created": created, "conflict": is_conflict})
+        results.append({"sensor_id": util_row.sensor_id, "idempotency_key": util_row.idempotency_key, "job_id": job.id, "created": created, "conflict": is_conflict})
     db.commit()
     return {
         "plant_id": plant_id,
@@ -1173,18 +1177,18 @@ def workforce_overview(
     shifts = db.scalars(select(Shift).where(Shift.plant_id == plant_id)).all()
 
     staffing = []
-    for l in lines:
+    for line in lines:
         present = [
             e
             for e in employees
-            if e.shift_id == target_shift and e.line_id == l.id and not e.on_leave and not e.absent and not e.weekly_off
+            if e.shift_id == target_shift and e.line_id == line.id and not e.on_leave and not e.absent and not e.weekly_off
         ]
-        gap = max(0, l.required_crew - len(present))
+        gap = max(0, line.required_crew - len(present))
         staffing.append(
             {
-                "line_id": l.id,
-                "line_name": l.name,
-                "required": l.required_crew,
+                "line_id": line.id,
+                "line_name": line.name,
+                "required": line.required_crew,
                 "present": len(present),
                 "gap": gap,
             }
@@ -1995,11 +1999,11 @@ def acknowledge_handover(
     if handover.acknowledged_at_utc is None:
         handover.acknowledged_at_utc = utcnow()
         handover.acknowledged_by_issuer = actor.issuer
-        handover.acknowledged_by_subject = actor.subject
+        handover.acknowledged_by_subject = actor.subject or actor.actor_name
         log_audit(db, plant_id=plant_id, actor_role=actor.role, actor_name=actor.actor_name,
                   kind="handover_acknowledged", message=f"Acknowledged shift handover {handover.handover_code}.",
                   at_utc=handover.acknowledged_at_utc,
-                  details={"handover_code": handover.handover_code, "issuer": actor.issuer, "subject": actor.subject})
+                  details={"handover_code": handover.handover_code, "issuer": actor.issuer, "subject": handover.acknowledged_by_subject})
         db.commit()
     return {"handover_code": handover.handover_code, "acknowledged_at_utc": handover.acknowledged_at_utc.isoformat(),
             "acknowledged_by_issuer": handover.acknowledged_by_issuer, "acknowledged_by_subject": handover.acknowledged_by_subject}

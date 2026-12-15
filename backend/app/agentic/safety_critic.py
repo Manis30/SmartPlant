@@ -2,14 +2,27 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc
-from app.models import EhsIncident, Employee, EvidenceRef, IncidentCase, PermitToWorkStatus, ProductionLine, SourceEvent, UtilityAsset, Vendor, WorkAction
+from app.models import (
+    ApprovalRecord,
+    EhsIncident,
+    Employee,
+    EvidenceRef,
+    IncidentCase,
+    PermitToWorkStatus,
+    ProductionLine,
+    SourceEvent,
+    UtilityAsset,
+    Vendor,
+    WorkAction,
+)
 from app.services.config_service import MissingPlantConfiguration, get_action_policy, get_threshold_map, valid_numeric_config
 
 RESTRICTED_ACTIONS = frozenset({
@@ -41,6 +54,31 @@ class SafetyVerdict(BaseModel):
 
     status: Literal["feasible", "blocked", "needs_review"]
     issues: list[SafetyIssue]
+    policy_version: int = 1
+    rule_version: str = "deterministic_v2"
+    evaluated_evidence_ids: list[str] = Field(default_factory=list)
+
+
+class ExecutionAuthorization(BaseModel):
+    """Fail-closed execution contract binding case, action, snapshot hash, policy, and Safety Critic verdict."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plant_id: str
+    case_id: str
+    action_id: str
+    action_kind: str
+    restricted_action_type: str | None = None
+    plan_snapshot_hash: str
+    approval_id: str | None = None
+    approval_status: Literal["Approved", "NotRequired"]
+    safety_verdict: Literal["feasible"]
+    policy_version: int
+    rule_version: str = "deterministic_v2"
+    authorized_by_role: str
+    authorized_by_subject: str | None = None
+    authorized_at_utc: datetime
+    advisory_only: Literal[True] = True
 
 
 def _evidence_issues(db: Session, case: IncidentCase, ids: list[str], now: datetime) -> list[SafetyIssue]:
@@ -122,6 +160,7 @@ def critique_option(
     domain = action.domain if action else recommendation.get("domain")
     restricted = action.restricted_action_type if action else recommendation.get("restricted_action_type")
     approval = action.requires_approval if action else recommendation.get("approval_required")
+    policy_version = 1
     now = ensure_utc(now_utc)
     if domain not in {"utilities", "energy", "workforce", "ehs"}:
         add("unknown_domain", "case", "Action domain is unknown.")
@@ -133,16 +172,20 @@ def critique_option(
         add("unknown_action_kind", "work_action", "Action kind is not registered for live work.")
     if (action and action.action_kind in _PROHIBITED) or restricted in _PROHIBITED:
         add("prohibited_control", "action_policy", "Advisory-only policy prohibits control or surveillance operations.")
+    if recommendation.get("solver_status") in {"INFEASIBLE", "MODEL_INVALID"} or recommendation.get("independent_check_ok") is False:
+        add("solver_or_independent_check_failed", "optimization_checker", "Independent deterministic check rejected this schedule or resource plan.")
     if restricted and (restricted not in RESTRICTED_ACTIONS or not approval):
         add("unknown_or_ungated_restriction", "action_policy", "The restriction is unknown or is missing an approval gate.")
     elif approval:
         policy = get_action_policy(db, case.plant_id, restricted) if restricted else None
+        if policy is not None:
+            policy_version = int(policy.version)
         if policy is None or policy.tier < 2 or not policy.approver_roles or (not case.is_synthetic and not policy.executor_roles):
             add("restricted_policy_unavailable", "action_policy", "A current restricted-action policy with authorized roles is required.")
         if action is None and not case.is_synthetic:
             add("action_binding_unavailable", "work_action", "Bind a specific action before this restricted option can proceed.", "review")
+    ids = list(dict.fromkeys([*(recommendation.get("evidence_ids") or ()), *((action.evidence_ids or []) if action else ())]))
     if not case.is_synthetic or not action:
-        ids = list(dict.fromkeys([*(recommendation.get("evidence_ids") or ()), *((action.evidence_ids or []) if action else ())]))
         issues.extend(_evidence_issues(db, case, ids, now))
 
     if not case.is_synthetic:
@@ -177,11 +220,99 @@ def critique_option(
         elif physical:
             add("permit_scope_unverified", "permit_mirror", "A scoped action is needed to evaluate permit and LOTO evidence.", "review")
         _check_compliance_rules(db, plant_id=case.plant_id, domain=domain, physical=physical, now=now, add=add)
-    status = (
+    status: Literal["feasible", "blocked", "needs_review"] = (
         "blocked" if any(item.severity == "block" for item in issues)
         else "needs_review" if issues else "feasible"
     )
-    return SafetyVerdict(status=status, issues=issues)
+    return SafetyVerdict(
+        status=status,
+        issues=issues,
+        policy_version=policy_version,
+        evaluated_evidence_ids=ids,
+    )
+
+
+def build_execution_authorization(
+    db: Session,
+    *,
+    case: IncidentCase,
+    action: WorkAction,
+    actor: ActorContext,
+    now_utc: datetime,
+    kill_switch_check: bool = True,
+) -> ExecutionAuthorization:
+    """Validate Safety Critic, kill switch, policy version, and approval snapshot before execution."""
+    from app.agentic.autonomy import is_execution_halted
+    from app.services.recovery_coordinator import _action_plan_snapshot_hash
+
+    if action.case_id != case.id or action.is_synthetic != case.is_synthetic:
+        raise ValueError("Execution authorization denied: action and case scope mismatch.")
+    if action.action_kind in _PROHIBITED or action.restricted_action_type in _PROHIBITED:
+        raise ValueError("Advisory-only policy blocks control writes or camera surveillance actions.")
+
+    if kill_switch_check:
+        halted, reason = is_execution_halted(
+            db,
+            plant_id=case.plant_id,
+            domain=action.domain,
+            action_kind=action.restricted_action_type or action.action_kind,
+        )
+        if halted:
+            raise ValueError(f"Execution halted by safety kill switch: {reason}")
+
+    snapshot_hash = _action_plan_snapshot_hash(action)
+    policy_key = action.restricted_action_type or action.action_kind
+    policy = get_action_policy(db, case.plant_id, policy_key)
+    policy_version = int(policy.version) if policy is not None else 1
+
+    needs_approval = bool(action.requires_approval or (action.restricted_action_type in RESTRICTED_ACTIONS))
+    approval_id: str | None = None
+    approval_status: Literal["Approved", "NotRequired"] = "NotRequired"
+    if needs_approval:
+        approved_rec = db.scalar(
+            select(ApprovalRecord).where(
+                ApprovalRecord.action_id == action.id,
+                ApprovalRecord.status == "Approved",
+            )
+        )
+        if not approved_rec or not approved_rec.plan_snapshot_hash:
+            raise ValueError(
+                f"Backend tool policy blocks '{action.restricted_action_type or 'restricted'}' without an action-bound approval."
+            )
+        if not policy or policy.tier < 2 or not policy.approver_roles or approved_rec.policy_version != policy.version:
+            raise ValueError("Current restricted-action policy is missing or changed after approval.")
+        if approved_rec.plan_snapshot_hash != snapshot_hash:
+            raise ValueError("Action details changed after approval. Request approval for the current action plan.")
+        approval_id = approved_rec.id
+        approval_status = "Approved"
+
+    rec_payload: dict[str, Any] = {
+        "domain": action.domain,
+        "restricted_action_type": action.restricted_action_type,
+        "approval_required": needs_approval,
+        "evidence_ids": list(action.evidence_ids or []),
+    }
+    verdict = critique_option(db, case=case, recommendation=rec_payload, now_utc=now_utc, action=action)
+    if verdict.status != "feasible":
+        reasons = "; ".join(issue.message for issue in verdict.issues) or verdict.status
+        raise ValueError(f"Execution blocked by Safety Critic ({verdict.status}): {reasons}")
+
+    return ExecutionAuthorization(
+        plant_id=case.plant_id,
+        case_id=case.id,
+        action_id=action.id,
+        action_kind=action.action_kind,
+        restricted_action_type=action.restricted_action_type,
+        plan_snapshot_hash=snapshot_hash,
+        approval_id=approval_id,
+        approval_status=approval_status,
+        safety_verdict="feasible",
+        policy_version=policy_version,
+        rule_version=verdict.rule_version,
+        authorized_by_role=actor.role,
+        authorized_by_subject=actor.subject,
+        authorized_at_utc=ensure_utc(now_utc),
+    )
 
 
 def _check_compliance_rules(db: Session, *, plant_id: str, domain: str | None, physical: bool, now: datetime, add) -> None:

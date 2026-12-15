@@ -1,13 +1,22 @@
-# Evaluation Baseline
+# Evaluation Framework (WP-02)
 
-Scenario definitions S01-S18 and a seeded report builder live under `backend/sim/`. From `backend/`, use `python -m sim.run --suite smoke` to generate a definition report or add `--format markdown` for a reviewable report.
+Scenario definitions **S01–S18** and executable seeded evaluators live under `backend/sim/`.
 
-To replay the implemented S14 fixture, use `python -m sim.run --suite smoke --replay-url http://127.0.0.1:8000 --queued` against a disposable backend seeded with synthetic PL-01, with demo auth enabled and external integrations disabled. The queued mode requires the worker. Leaving off `--queued` exercises synchronous intake. The runner requires a loopback origin and the API's synthetic demo preflight before sending events. Use the same seed, reported `--run-id`, and `--start-utc` to repeat the same payloads within the supported ingestion window.
+## Suites & Commands
 
-S14 currently submits a compressor pressure anomaly, energy opportunity, staffing shortfall, and work-permit concern through existing ingestion paths. The source fixtures use a seeded operator absence and an EHS report, so they do not establish that electrician certification or permit expiry detection works. The harness checks for one case, individually traceable source records, findings for all four domains, approval-gated EHS work, an open case, and stable persisted artifact IDs on replay. A failed check produces a nonzero exit. Scenarios that only have definitions remain marked unexecuted, and S14 checks do not establish solver quality, closure, or verified financial outcomes.
+From `backend/`:
 
-Required future coverage includes seeded cross-domain scenarios, stale and duplicate event handling, cross-tenant evidence rejection, prompt-injection resistance, approval interruption recovery, worker restart recovery, independent solver checking, and deterministic fallback when the model gateway is unavailable.
+- **Definition Report (no side effects)**:
+  `python -m sim.run --suite smoke` or `python -m sim.run --suite full --format markdown`
+- **Offline Deterministic Evaluation (S01–S18 Sentinels, Redaction, Tenant Guard, LLM Outage Fallback)**:
+  `python -m sim.run --suite smoke --evaluate-detectors`
+  `python -m sim.run --suite full --evaluate-detectors`
+- **End-to-End API / Worker Replay Evaluation (`PL-01` & `PL-02` isolation)**:
+  `python -m sim.run --suite smoke --replay-url http://127.0.0.1:8000 [--queued]`
+  `python -m sim.run --suite full --replay-url http://127.0.0.1:8000 [--queued]`
 
-Offline detector verification over seeded synthetic generator streams (`sim/generators.py` & `sim/metrics.py`) is available via `python -m sim.run --suite full --evaluate-detectors --format markdown` from `backend/`. Unit/integration suites for the v2 modules also live in `backend/tests/test_v2_modules.py`.
+## Coverage Distinctions
 
-No tests, scenario replays, builds, migrations, benchmarks, or deployment checks were executed for this increment.
+- **Offline deterministic checks (`evaluation_mode="offline_deterministic"`)**: Validate all 9 registered statistical Sentinels (`detector_registry`), untrusted free-text projection/redaction (`S09`, `S16`), cross-plant tool denial & audit logging (`S17`), overtime/rest/certification filters (`S11`, `S12`, `S13`), EU/India tariff structures (`S01`, `S04`), and fail-closed `deterministic_fallback` during LLM outage (`S18`).
+- **End-to-end API/Worker evaluations (`evaluation_mode="api_end_to_end"`)**: Route events through `/api/v1/events/utility`, `/api/v1/energy/trigger`, `/api/v1/workforce/absence`, `/api/v1/ehs/incidents`, and `/api/v1/cases/{id}` (plus `/api/v1/events/jobs/{id}` when `--queued` is used). Verifies idempotent correlation (`S14`), stale-telemetry rejection (`S15`), prompt-injection non-escalation (`S16`), cross-tenant HTTP isolation (`S17`), and approval-gated restrictions across all scenarios.
+- All outputs remain explicitly labelled `is_synthetic=True` and do not represent live factory measurements or verified ROI.

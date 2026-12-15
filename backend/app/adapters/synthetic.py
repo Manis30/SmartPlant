@@ -61,7 +61,7 @@ class SyntheticMesAdapter:
         return {
             "plant_id": plant_id,
             "at_utc": at_utc.isoformat(),
-            "lines": [{"id": l.id, "status": l.status, "rated_uph": l.rated_uph} for l in lines],
+            "lines": [{"id": line.id, "status": line.status, "rated_uph": line.rated_uph} for line in lines],
             "orders": [{"id": o.id, "order_code": o.order_code, "urgency_tier": o.urgency_tier} for o in orders],
             "is_synthetic": True,
         }

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import desc, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.agentic.scheduling import GRAPH_JOB_TYPE
 from app.core.security import ActorContext
@@ -42,11 +43,11 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
             .with_for_update(skip_locked=True)
             .limit(50)
         ).all()
-        for job in rows:
-            job.status = "processing"
-            job.attempts += 1
-            job.locked_until_utc = now_utc + timedelta(seconds=90)
-            leased.append(job.id)
+        for row in rows:
+            row.status = "processing"
+            row.attempts += 1
+            row.locked_until_utc = now_utc + timedelta(seconds=90)
+            leased.append(row.id)
         db.commit()
 
     for job_id in leased:
@@ -98,7 +99,7 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                     job.locked_until_utc = None
                     db.commit()
                     continue
-                if result.get("equipment_recovered") and result.get("production_recovered"):
+                if result.get("equipment_recovered") and result.get("production_recovered") and action is not None:
                     commitment = db.scalar(select(ActionCommitment).where(ActionCommitment.work_action_id == action.id))
                     action.status = "Superseded"
                     action.notes = list(action.notes or []) + [
@@ -156,31 +157,31 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                 db.commit()
         except Exception as exc:
             with SessionLocal() as db:
-                job = db.get(ScheduledJob, job_id)
-                if not job:
+                failed_job = db.get(ScheduledJob, job_id)
+                if not failed_job:
                     continue
-                job.last_error_category = type(exc).__name__.lower()[:64]
-                job.locked_until_utc = None
-                if job.attempts >= job.max_attempts:
-                    job.status = "failed_terminal"
-                    job.completed_at_utc = now_utc
+                failed_job.last_error_category = type(exc).__name__.lower()[:64]
+                failed_job.locked_until_utc = None
+                if failed_job.attempts >= failed_job.max_attempts:
+                    failed_job.status = "failed_terminal"
+                    failed_job.completed_at_utc = now_utc
                     _emit_owner_notification_once(
                         db,
                         plant_id=plant_id,
-                        case_id=job.case_id,
+                        case_id=failed_job.case_id,
                         target_roles=["Plant Manager", "Production Line Supervisor"],
                         severity="critical",
-                        subject=f"SCHEDULED CHECK FAILED: {job.id}",
+                        subject=f"SCHEDULED CHECK FAILED: {failed_job.id}",
                         body=(
                             "The advisory case graph reached terminal failure. Review the case and its agent trace."
-                            if job.job_type == GRAPH_JOB_TYPE
+                            if failed_job.job_type == GRAPH_JOB_TYPE
                             else "The automated recovery recheck reached terminal failure. Review the case and run verification manually."
                         ),
                         now_utc=now_utc,
                     )
                 else:
-                    job.status = "queued"
-                    job.run_at_utc = now_utc + timedelta(seconds=min(900, 30 * (2 ** job.attempts)))
+                    failed_job.status = "queued"
+                    failed_job.run_at_utc = now_utc + timedelta(seconds=min(900, 30 * (2 ** failed_job.attempts)))
                 db.commit()
             logger.warning("Scheduled follow-through job failed (job_id=%s, error_type=%s)", job_id, type(exc).__name__)
     return len(leased)
@@ -365,7 +366,7 @@ def run_followthrough_sweep(now_utc: datetime | None = None) -> int:
                     subject=f"FOLLOW-UP {commitment.chase_count}: {action.action_code} is overdue",
                     body=(
                         f"{commitment.owner_name}, commitment for {action.title} is overdue. "
-                        f"Due {commitment.due_utc.isoformat()}. Update the commitment or record completion evidence."
+                        f"Due {commitment.due_utc.isoformat() if commitment.due_utc else 'N/A'}. Update the commitment or record completion evidence."
                     ),
                     now_utc=sweep_time,
                 )
@@ -482,12 +483,13 @@ def evaluate_action_verification_outcome(
     )
     completed_at = action.completed_at_utc or action.created_at_utc
     elapsed = (now_utc - completed_at).total_seconds()
-    min_wait = int(rule["min_wait_seconds"])  # type: ignore[arg-type]
-    if elapsed < min_wait:
+    min_wait = rule.get("min_wait_seconds", 60)
+    min_wait_s = int(min_wait) if isinstance(min_wait, (int, float)) else 60
+    if elapsed < min_wait_s:
         return {
             "outcome": "inconclusive",
             "reason": "minimum_waiting_period_not_elapsed",
-            "wait_remaining_seconds": int(min_wait - elapsed),
+            "wait_remaining_seconds": int(min_wait_s - elapsed),
         }
 
     ok, detail_msg, _ver_rec = run_recovery_verification(

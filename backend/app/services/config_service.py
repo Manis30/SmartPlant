@@ -123,7 +123,7 @@ def get_num_config(tmap: dict[str, RuleThreshold], key: str, default: float) -> 
     live = isinstance(tmap, ThresholdMap) and not tmap.is_synthetic
     if row is not None and row.value_num is not None and (not live or valid_numeric_config(key, row.value_num)):
         return float(row.value_num)
-    if live:
+    if isinstance(tmap, ThresholdMap) and not tmap.is_synthetic:
         raise MissingPlantConfiguration(tmap.plant_id, key)
     return default
 

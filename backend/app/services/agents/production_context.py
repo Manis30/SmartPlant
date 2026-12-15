@@ -112,18 +112,18 @@ def assess_production_context(
     tier_rank = {"Standard": 1, "High": 2, "Critical": 3}
     impacted_orders: list[dict[str, Any]] = []
 
-    for l in lines:
-        if l.id not in usable_line_ids:
+    for line in lines:
+        if line.id not in usable_line_ids:
             continue
-        if l.status == "stopped":
-            stopped.append(l.id)
+        if line.status == "stopped":
+            stopped.append(line.id)
             factor_loss = 1.0
         else:
-            exposed.append(l.id)
-            factor_loss = max(0.0, 1.0 - l.output_factor)
-        loss_uph += round(l.rated_uph * factor_loss, 1)
+            exposed.append(line.id)
+            factor_loss = max(0.0, 1.0 - line.output_factor)
+        loss_uph += round(line.rated_uph * factor_loss, 1)
 
-        ord_rec = order_by_line.get(l.id)
+        ord_rec = order_by_line.get(line.id)
         if ord_rec:
             rev_hr += round(ord_rec.revenue_per_hour * factor_loss, 0)
             if ord_rec.contribution_margin_per_hour is not None and ord_rec.margin_basis_reference:
@@ -138,7 +138,7 @@ def assess_production_context(
                 {
                     "order_id": ord_rec.id,
                     "order_code": ord_rec.order_code,
-                    "line_id": l.id,
+                    "line_id": line.id,
                     "customer": ord_rec.customer_name,
                     "product": ord_rec.product_name,
                     "remaining_qty": max(0, ord_rec.target_qty - ord_rec.completed_qty),
@@ -205,13 +205,13 @@ def verify_production_recovery(
     all_resumed = not missing_ids
     still_stopped: list[str] = []
 
-    for l in lines:
+    for line in lines:
         if not plant.is_synthetic:
             event = db.scalar(
                 select(SourceEvent)
                 .where(
                     SourceEvent.plant_id == plant_id,
-                    SourceEvent.line_id == l.id,
+                    SourceEvent.line_id == line.id,
                     SourceEvent.source_domain == "production",
                     SourceEvent.is_synthetic.is_(False),
                     SourceEvent.dedupe_status == "accepted",
@@ -229,19 +229,19 @@ def verify_production_recovery(
             )
             if not complete or age is None or age < -30 or age > LIVE_PRODUCTION_STATE_MAX_AGE_SECONDS:
                 all_resumed = False
-                still_stopped.append(f"{l.id} (live MES state missing, incomplete, or stale)")
-                checks.append({"name": f"{l.id} current MES state", "ok": False, "detail": "No recent complete live MES snapshot; production recovery cannot be confirmed."})
+                still_stopped.append(f"{line.id} (live MES state missing, incomplete, or stale)")
+                checks.append({"name": f"{line.id} current MES state", "ok": False, "detail": "No recent complete live MES snapshot; production recovery cannot be confirmed."})
                 continue
-        resumed = l.status == "running" and l.output_factor >= 0.85 and l.units_per_hour_actual >= l.rated_uph * 0.8
+        resumed = line.status == "running" and line.output_factor >= 0.85 and line.units_per_hour_actual >= line.rated_uph * 0.8
         if not resumed:
             all_resumed = False
-            still_stopped.append(f"{l.id} ({l.status}, {l.units_per_hour_actual:.1f}/{l.rated_uph:.0f} {l.unit_name}/h)")
+            still_stopped.append(f"{line.id} ({line.status}, {line.units_per_hour_actual:.1f}/{line.rated_uph:.0f} {line.unit_name}/h)")
         checks.append(
             {
-                "name": f"{l.id} output resumed",
+                "name": f"{line.id} output resumed",
                 "ok": resumed,
-                "detail": f"Status={l.status}, output={l.units_per_hour_actual:.1f}/{l.rated_uph:.0f} {l.unit_name}/h (factor {l.output_factor:.2f})"
-                + (f" — {l.status_reason}" if l.status_reason else ""),
+                "detail": f"Status={line.status}, output={line.units_per_hour_actual:.1f}/{line.rated_uph:.0f} {line.unit_name}/h (factor {line.output_factor:.2f})"
+                + (f" — {line.status_reason}" if line.status_reason else ""),
             }
         )
 

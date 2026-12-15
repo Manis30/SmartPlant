@@ -30,7 +30,7 @@ def emit_sentinel_signal(
         dedupe_status="accepted", quality_status=quality,
     ).on_conflict_do_nothing(
         index_elements=[SourceEvent.plant_id, SourceEvent.source_domain, SourceEvent.idempotency_key],
-        index_where=SourceEvent.claims_idempotency_key,
+        index_where=SourceEvent.claims_idempotency_key.is_(True),
     ).returning(SourceEvent.id)
     event_id = db.scalar(statement)
     if event_id is None:

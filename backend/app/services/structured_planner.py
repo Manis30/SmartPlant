@@ -116,7 +116,7 @@ def review_case_plan(
     ).all()
     by_id = {action.id: action for action in actions}
     by_code = {action.action_code: action for action in actions}
-    fallback_sequence = _fallback_sequence(actions, by_id)
+    fallback_sequence = _fallback_sequence(list(actions), by_id)
     active_actions = [
         action
         for action in actions
@@ -204,10 +204,10 @@ def review_case_plan(
             candidate = _PlannerOutput.model_validate(_extract_json(generated.text))
             if not set(candidate.missing_evidence_categories).issubset(candidate_categories):
                 raise ValueError("planner_suggested_inapplicable_evidence_category")
-            _validate_model_plan(candidate, actions=actions, by_code=by_code, by_id=by_id)
+            _validate_model_plan(candidate, actions=list(actions), by_code=by_code, by_id=by_id)
             selected = candidate
             model_result_accepted = True
-        except (ValueError, ValidationError, json.JSONDecodeError) as exc:
+        except (ValueError, ValidationError, json.JSONDecodeError):
             failure_category = "planner_output_validation_failed"
 
     blocked_codes = sorted(
@@ -239,6 +239,7 @@ def review_case_plan(
         db,
         case,
         event_kind="structured_plan_reviewed",
+        to_status=case.status,
         actor_role=actor_role,
         actor_name=actor_name,
         summary=f"Structured plan review completed via {review['source']}; no action state was changed.",

@@ -23,7 +23,6 @@ from app.models import (
     SimulationRun,
 )
 from app.seed.seeder import reset_runtime_state, seed_plant_data
-from app.services.domo_client import DomoAIClient
 
 
 @pytest.fixture(autouse=True)

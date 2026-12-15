@@ -59,6 +59,7 @@ class IntegrationServiceAccount(Base):
     __table_args__ = (
         UniqueConstraint("token_prefix", name="uq_integration_service_account_prefix"),
         Index("ix_integration_service_account_plant_scope", "plant_id", "source_domain", "is_active"),
+        Index("ix_integration_service_accounts_rotated_from", "rotated_from_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -74,7 +75,7 @@ class IntegrationServiceAccount(Base):
     revoked_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_used_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    rotated_from_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    rotated_from_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
 
 class AppRolePermission(Base):
@@ -115,9 +116,6 @@ class Notification(Base):
     channel: Mapped[str] = mapped_column(String(64), default="In-app (synthetic)")
     read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
-    acknowledged_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    acknowledged_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    acknowledged_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class PlantNotificationRoute(Base):
@@ -230,6 +228,9 @@ class ShiftHandover(Base):
     draft_summary: Mapped[str] = mapped_column(Text, nullable=False)
     summary_source: Mapped[str] = mapped_column(String(32), default="deterministic_fallback")  # domo_ai or deterministic_fallback
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    acknowledged_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    acknowledged_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class CopilotSession(Base):

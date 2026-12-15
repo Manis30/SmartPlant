@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc, utcnow
-from app.models import IncidentCase, LineStateTransition, Plant, ProductionLine, ProductionOrder, SourceEvent
+from app.models import IncidentCase, LineStateTransition, Plant, ProductionLine, ProductionOrder
 from app.schemas.api import ProductionContextEventRequest
 from app.services.agent_observability import record_agent_run
 from app.services.config_service import MissingPlantConfiguration, get_num_config, get_threshold_map

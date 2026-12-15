@@ -20,8 +20,21 @@ _STOP_WORDS = {
 }
 
 
-def chunk_document_text(content: str, *, chunk_size: int = 600, overlap: int = 80) -> list[str]:
-    cleaned = "\n".join(line.strip() for line in content.splitlines() if line.strip())
+def _extract_pdf_text_literals(content: str) -> str:
+    """Extract readable ASCII/UTF-8 text strings from plain-text or raw %PDF text streams."""
+    if not content.lstrip().startswith("%PDF-"):
+        return content
+    parts = [
+        match.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+        for match in re.findall(r"\(([^()]{2,500})\)", content)
+    ]
+    cleaned = "\n".join(line.strip() for line in parts if line.strip() and not line.strip().startswith(("PDF", "endobj")))
+    return cleaned or content
+
+
+def chunk_document_text(content: str, *, chunk_size: int = 600, overlap: int = 80, doc_format: str = "markdown") -> list[str]:
+    normalized = _extract_pdf_text_literals(content) if doc_format.strip().lower() == "pdf" else content
+    cleaned = "\n".join(line.strip() for line in normalized.splitlines() if line.strip())
     if not cleaned:
         return []
     chunks: list[str] = []
@@ -40,7 +53,7 @@ def chunk_document_text(content: str, *, chunk_size: int = 600, overlap: int = 8
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na <= 0.0 or nb <= 0.0:
@@ -96,7 +109,8 @@ def ingest_knowledge_document(
     db.add(doc)
     db.flush()
 
-    chunks = chunk_document_text(doc.content)
+    chunks = chunk_document_text(doc.content, doc_format=doc_format)
+    doc_checksum = hashlib.sha256(doc.content.encode("utf-8")).hexdigest()
     if chunks:
         embed_res = llm_gateway.embed(chunks)
         for idx, text_chunk in enumerate(chunks):
@@ -118,6 +132,7 @@ def ingest_knowledge_document(
                         "domain": doc.domain,
                         "source_reference": doc.source_reference,
                         "doc_format": doc_format,
+                        "document_checksum": doc_checksum,
                     },
                     is_synthetic=is_synthetic,
                     created_at_utc=utcnow(),

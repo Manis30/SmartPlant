@@ -20,7 +20,7 @@ from app.llm.budgets import estimate_reservation, reserve_advisory_budget
 from app.llm.providers.domo import DomoChatResponse, DomoEmbeddingResult, domo_provider
 from app.llm.providers.json_fallback import JsonValidationResult, json_fallback_provider
 from app.llm.redaction import project_advisory_context
-from app.services.domo_client import NarrativeResult
+from app.services.domo_client import NarrativeResult, domo_client
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -120,7 +120,7 @@ class LLMGateway:
                 failure_category=budget_err,
                 fallback_used=True,
             )
-        result = domo_provider.generate_text(
+        result = domo_client.generate_advisory_text(
             purpose=purpose,
             system_prompt=system_prompt,
             evidence_context=context,

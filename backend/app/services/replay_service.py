@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -310,7 +310,7 @@ def _replay_mes_state(db: Session, sim: SimulationRun, line_ids: list[str], runn
         line = db.get(ProductionLine, line_id)
         if not line or line.plant_id != sim.plant_id or not line.is_synthetic:
             raise ValueError("Scenario line must belong to the synthetic plant.")
-        status = "running" if running else "stopped"
+        status: Literal["running", "degraded", "stopped"] = "running" if running else "stopped"
         ingest_production_context_event(
             db, plant_id=sim.plant_id, synthetic_replay=True,
             actor=ActorContext("Production Line Supervisor", "Synthetic MES replay", sim.plant_id),
@@ -604,6 +604,8 @@ def _step_replay_core(
 
     if step == 0 and key != "normal_operation":
         tag = db.get(TagMapping, comp_sensor)
+        if not tag:
+            raise ValueError(f"Compressor tag '{comp_sensor}' not found")
         lines = get_downstream_impact_map(db, tag.asset_id, plant_id)["lines"]
         _replay_mes_state(db, sim, lines, False, now)
 

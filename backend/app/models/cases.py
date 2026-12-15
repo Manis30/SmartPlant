@@ -350,6 +350,7 @@ class CaseImpactEntry(Base):
     __tablename__ = "case_impact_ledger"
     __table_args__ = (
         Index("uq_case_impact_plant_case_measure", "plant_id", "case_id", "measure_key", unique=True),
+        Index("ix_case_impact_double_count", "plant_id", "double_count_key"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)

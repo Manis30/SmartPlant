@@ -115,19 +115,19 @@ def evaluate_load_shift(
     tariffs = list(db.scalars(select(TariffSchedule).where(TariffSchedule.plant_id == plant_id).limit(101)))
     if len(tariffs) > 100:
         raise HTTPException(422, detail="Tariff schedule exceeds the supported row count.")
-    tariff_ids = []
-    rates = []
+    tariff_ids: list[str] = []
+    rates: list[int] = []
     for slot in range(len(body.baseline_watts)):
         instant = start + slot * _SLOT
         first = instant.astimezone(zone).hour
         last = (instant + _SLOT - timedelta(microseconds=1)).astimezone(zone).hour
-        active_start = [row for row in tariffs if _in_tariff(row, first)]
-        active_end = [row for row in tariffs if _in_tariff(row, last)]
+        active_start = [t for t in tariffs if _in_tariff(t, first)]
+        active_end = [t for t in tariffs if _in_tariff(t, last)]
         if len(active_start) != 1 or active_start != active_end:
             raise HTTPException(422, detail=f"Slot {slot} requires exactly one tariff for its full duration.")
-        row = active_start[0]
-        tariff_ids.append(row.id)
-        rates.append(_scaled(row.rate_per_kwh, label="tariff_rate_per_kwh"))
+        tariff_row = active_start[0]
+        tariff_ids.append(str(tariff_row.id))
+        rates.append(_scaled(tariff_row.rate_per_kwh, label="tariff_rate_per_kwh"))
 
     order_ids = sorted({load.production_order_id for load in body.loads if load.production_order_id})
     orders = {order.id: order for order in db.scalars(select(ProductionOrder).where(

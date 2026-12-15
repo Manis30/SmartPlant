@@ -122,47 +122,48 @@ def deliver_cmms_work_request_batch(limit: int = 10) -> int:
                 status, error_category = "unknown", type(exc).__name__.lower()[:64]
 
         with SessionLocal() as db:
-            draft = db.get(CmmsWorkRequestDraft, draft_id)
-            if not draft:
+            draft_row = db.get(CmmsWorkRequestDraft, draft_id)
+            if not draft_row:
                 continue
-            draft.status = status
-            draft.response_code = response_code
-            draft.error_category = error_category
+            draft_row.status = status
+            draft_row.response_code = response_code
+            draft_row.error_category = error_category
             if status == "accepted":
-                draft.accepted_at_utc = utcnow()
-            case = db.get(IncidentCase, draft.case_id)
+                draft_row.accepted_at_utc = utcnow()
+            case = db.get(IncidentCase, draft_row.case_id)
             if case:
                 summary = (
-                    f"Configured CMMS endpoint accepted draft {draft.id} (HTTP {response_code})."
+                    f"Configured CMMS endpoint accepted draft {draft_row.id} (HTTP {response_code})."
                     if status == "accepted"
-                    else f"CMMS draft {draft.id} ended with receipt status '{status}' ({error_category or 'no_error_category'})."
+                    else f"CMMS draft {draft_row.id} ended with receipt status '{status}' ({error_category or 'no_error_category'})."
                 )
                 append_case_event(
                     db,
                     case,
                     event_kind=f"cmms_submission_{status}",
+                    to_status=case.status,
                     actor_role="CMMS Connector",
                     actor_name="CMMS Delivery Worker",
                     summary=summary,
-                    details={"draft_id": draft.id, "response_code": response_code, "error_category": error_category},
+                    details={"draft_id": draft_row.id, "response_code": response_code, "error_category": error_category},
                     at_utc=utcnow(),
                 )
                 log_audit(
                     db,
-                    plant_id=draft.plant_id,
+                    plant_id=draft_row.plant_id,
                     case_id=case.id,
                     actor_role="CMMS Connector",
                     actor_name="CMMS Delivery Worker",
                     kind="cmms_submission_receipt",
                     message=summary,
-                    details={"draft_id": draft.id, "status": status, "response_code": response_code, "error_category": error_category},
+                    details={"draft_id": draft_row.id, "status": status, "response_code": response_code, "error_category": error_category},
                 )
                 live_bus.emit_durable(
                     db,
                     event_type="cmms_submission_receipt",
-                    plant_id=draft.plant_id,
+                    plant_id=draft_row.plant_id,
                     case_id=case.id,
-                    data={"draft_id": draft.id, "status": status, "response_code": response_code},
+                    data={"draft_id": draft_row.id, "status": status, "response_code": response_code},
                 )
             db.commit()
         if status != "accepted":

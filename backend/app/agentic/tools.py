@@ -272,7 +272,14 @@ def get_asset_context_tool(ctx: ToolCallContext, raw: dict[str, Any]) -> dict[st
     ctx.record_call("get_asset_context", {"asset_id": args.asset_id})
     return {
         "asset": {"id": asset.id, "name": asset.name, "asset_type": asset.asset_type} if asset else None,
-        "dependencies": [{"downstream_type": d.downstream_type, "downstream_id": d.downstream_id} for d in deps],
+        "dependencies": [
+            {
+                "downstream_asset_id": d.downstream_asset_id,
+                "downstream_line_id": d.downstream_line_id,
+                "dependency_type": d.dependency_type,
+            }
+            for d in deps
+        ],
         "meter_boundaries": [{"meter_code": m.meter_code, "line_id": m.line_id, "supports_idle_calc": m.supports_idle_calc} for m in meters],
     }
 
@@ -313,7 +320,17 @@ def get_production_context_tool(ctx: ToolCallContext, raw: dict[str, Any]) -> di
     ctx.record_call("get_production_context", {"line_id": args.line_id})
     return {
         "line": {"id": line.id, "status": line.status, "unit_name": line.unit_name} if line else None,
-        "orders": [{"id": o.id, "priority": o.priority, "due_hours": o.due_hours, "target_units": o.target_units} for o in orders],
+        "orders": [
+            {
+                "id": o.id,
+                "order_code": o.order_code,
+                "urgency_tier": o.urgency_tier,
+                "due_utc": o.due_utc.isoformat() if o.due_utc else None,
+                "target_qty": o.target_qty,
+                "status": o.status,
+            }
+            for o in orders
+        ],
     }
 
 
@@ -325,7 +342,7 @@ def get_tariff_window_tool(ctx: ToolCallContext, raw: dict[str, Any]) -> dict[st
     ctx.record_call("get_tariff_window", {"count": len(rows)})
     return {
         "tariffs": [
-            {"id": r.id, "band": r.band_name, "from_hour": r.from_hour, "to_hour": r.to_hour, "rate_per_kwh": r.rate_per_kwh}
+            {"id": r.id, "band": r.name, "from_hour": r.from_hour, "to_hour": r.to_hour, "rate_per_kwh": r.rate_per_kwh}
             for r in rows
         ]
     }
@@ -344,7 +361,14 @@ def get_roster_coverage_tool(ctx: ToolCallContext, raw: dict[str, Any]) -> dict[
     ctx.record_call("get_roster_coverage", {"count": len(emps)})
     return {
         "employees": [
-            {"person_id": e.id, "shift_id": e.shift_id, "line_id": e.line_id, "availability": e.availability}
+            {
+                "person_id": e.id,
+                "shift_id": e.shift_id,
+                "line_id": e.line_id,
+                "absent": e.absent,
+                "on_leave": e.on_leave,
+                "weekly_off": e.weekly_off,
+            }
             for e in emps
         ],
         "pseudonymous": True,

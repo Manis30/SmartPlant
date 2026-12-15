@@ -25,6 +25,15 @@ def compute_suite_metrics(scenarios: list[dict[str, Any]]) -> dict[str, Any]:
         if "detected" in (s.get("result", {}).get("checks") or {})
     ]
     recall = round(sum(det_checks) / len(det_checks), 4) if det_checks else None
+    modes: dict[str, int] = {}
+    total_checks = 0
+    passed_checks = 0
+    for item in executed:
+        mode = str(item.get("evaluation_mode") or "unknown")
+        modes[mode] = modes.get(mode, 0) + 1
+        checks = item.get("result", {}).get("checks") or {}
+        total_checks += len(checks)
+        passed_checks += sum(1 for ok in checks.values() if ok)
     return {
         "is_synthetic": True,
         "total_scenarios": len(scenarios),
@@ -32,6 +41,9 @@ def compute_suite_metrics(scenarios: list[dict[str, Any]]) -> dict[str, Any]:
         "not_executed_scenarios": len(scenarios) - len(executed),
         "passed_scenarios": passed,
         "failed_scenarios": failed,
+        "checks_total": total_checks,
+        "checks_passed": passed_checks,
+        "evaluation_modes": modes,
         "detector_recall_measured": recall,
         "gate_targets": dict(GATE_TARGETS),
     }
