@@ -2418,7 +2418,10 @@ def _process_utility_sensor_event_core(
                 "title": f"Approve {chosen_cand.restricted_action_type} for {chosen_cand.name} ({chosen_cand.employee_id})",
                 "reason": "; ".join(chosen_cand.reasons),
                 "evidence_ids": [ev_codes[-1]],
-                "confidence": 0.95,
+                "confidence": derive_confidence(
+                    [{"measured": bool(chosen_cand and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                    is_synthetic=plant.is_synthetic,
+                )[0],
                 "expected_benefit": f"Covers {req_skill} repair immediately (OT est. {sym}{chosen_cand.est_ot_cost:,.0f})",
                 "risks_constraints": "Subject to weekly OT cap and shift rest-hour policy; requires manager authorization.",
                 "owner_role": "Workforce Coordinator",
