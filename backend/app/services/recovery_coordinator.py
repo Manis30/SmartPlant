@@ -2299,9 +2299,12 @@ def _process_utility_sensor_event_core(
                     else f"Idle load calculation withheld: {energy_assess.reason}"
                 ),
                 severity="Medium" if energy_assess.supported else "Low",
-                confidence=0.9 if energy_assess.supported else 0.4,
+                confidence=derive_confidence(
+                    [{"measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown"}],
+                    is_synthetic=plant.is_synthetic,
+                )[0],
                 evidence_ids=[ev_meter.evidence_code],
-                metrics={"supported": energy_assess.supported, "est_kwh": energy_assess.est_kwh, "est_cost": energy_assess.est_cost},
+                metrics={"supported": energy_assess.supported, "est_kwh": energy_assess.est_kwh, "est_cost": energy_assess.est_cost, "confidence_basis": derive_confidence([{ "measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown" }], is_synthetic=plant.is_synthetic)[1]},
                 is_deterministic=True,
                 created_at_utc=ensure_utc(now_utc),
             )
@@ -2360,9 +2363,12 @@ def _process_utility_sensor_event_core(
                     else f"No on-shift eligible technician found ({len(excluded_cands)} excluded); escalation required."
                 ),
                 severity="Medium",
-                confidence=0.95 if chosen_cand else 0.7,
+                confidence=derive_confidence(
+                    [{"measured": bool(chosen_cand), "quality": "good" if chosen_cand else "unknown"}],
+                    is_synthetic=plant.is_synthetic,
+                )[0],
                 evidence_ids=[ev_wf.evidence_code],
-                metrics={"eligible_count": len(eligible_cands), "excluded_count": len(excluded_cands), "chosen": chosen_cand.employee_id if chosen_cand else None},
+                metrics={"eligible_count": len(eligible_cands), "excluded_count": len(excluded_cands), "chosen": chosen_cand.employee_id if chosen_cand else None, "confidence_basis": derive_confidence([{ "measured": bool(chosen_cand), "quality": "good" if chosen_cand else "unknown" }], is_synthetic=plant.is_synthetic)[1]},
                 is_deterministic=True,
                 created_at_utc=ensure_utc(now_utc),
             )
