@@ -93,6 +93,7 @@ from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
 from app.services.recovery_windows import assess_recovery_history
 from app.services.recovery_option_ranker import build_recovery_option_plan
+from app.services.confidence import derive_confidence
 
 AGENT_TOOLS_POLICY = {
     "auto_allowed_digital": [
@@ -1796,7 +1797,10 @@ def _process_utility_sensor_event_core(
                         if energy_assess.supported else f"Calculation unavailable: {energy_assess.reason}"
                     ),
                     severity="Medium" if energy_assess.supported else "Low",
-                    confidence=0.9 if energy_assess.supported else 0.4,
+                    confidence=derive_confidence(
+                        [{"measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown"}],
+                        is_synthetic=plant.is_synthetic,
+                    )[0],
                     evidence_ids=[ev_meter.evidence_code],
                     metrics={
                         "source_event_id": src_ev.id,
@@ -1805,6 +1809,10 @@ def _process_utility_sensor_event_core(
                         "est_cost": energy_assess.est_cost if energy_assess.supported else None,
                         "currency_code": plant.currency_code if energy_assess.supported else None,
                         "value_stage": "estimated" if energy_assess.supported else "unavailable",
+                        "confidence_basis": derive_confidence(
+                            [{"measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown"}],
+                            is_synthetic=plant.is_synthetic,
+                        )[1],
                     },
                     is_deterministic=True,
                     created_at_utc=ensure_utc(now_utc),
@@ -1823,7 +1831,10 @@ def _process_utility_sensor_event_core(
                     else f"No currently verified {req_skill} candidate; {len(exclusions)} excluded, roster {'fresh' if roster_fresh else 'stale or unavailable'}."
                 ),
                 severity="Medium",
-                confidence=0.95 if chosen_cand and roster_fresh else 0.5,
+                confidence=derive_confidence(
+                    [{"measured": bool(chosen_cand and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                    is_synthetic=plant.is_synthetic,
+                )[0],
                 evidence_ids=[ev_roster.evidence_code],
                 metrics={
                     "source_event_id": src_ev.id,
@@ -1833,6 +1844,10 @@ def _process_utility_sensor_event_core(
                     "selected_employee_id": chosen_cand.employee_id if chosen_cand else None,
                     "roster_fresh": roster_fresh,
                     "roster_age_seconds": roster_age_seconds,
+                    "confidence_basis": derive_confidence(
+                        [{"measured": bool(chosen_cand and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
+                        is_synthetic=plant.is_synthetic,
+                    )[1],
                 },
                 is_deterministic=True,
                 created_at_utc=ensure_utc(now_utc),

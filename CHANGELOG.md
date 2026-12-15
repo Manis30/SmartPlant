@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Correlated energy and workforce findings now use deterministic evidence-based confidence and record the confidence basis in finding metrics.
+
 - Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
 
 - WP-11: record immutable, plant-scoped MES line transitions with optional good-unit, scrap, planned-stop, and stop-reason observations. Impact calculations use only attributable same-line stop/resume evidence.
