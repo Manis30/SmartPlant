@@ -45,3 +45,4 @@
 - P2-C3: added an opt-in token-protected Prometheus metrics endpoint with bounded worker and ingest queue gauges.
 - Production readiness now rejects superuser, `BYPASSRLS`, or unknown database identities when `APP_ENV=production`.
 - Added `docs/RUNBOOK.md` for runtime roles, migrations, backups, credentials, queue failures, recovery windows, panel outages, readiness gaps, and tenant-isolation verification.
+- P2-D1: live utility sensors without an explicit configured rule definition now fail closed instead of using implicit code behavior.

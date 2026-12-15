@@ -159,6 +159,8 @@ def evaluate_sensor_event(
         raise ValueError(f"Unknown sensor '{sensor_id}'")
     asset = db.get(UtilityAsset, sensor.asset_id)
     plant = get_plant(db, plant_id)
+    if not plant.is_synthetic and not sensor.rule_code:
+        raise MissingPlantConfiguration(plant_id, f"rule_definition:{sensor.id}")
     tmap = get_threshold_map(db, plant_id)
     persist_s = int(get_num_config(tmap, "alarm_persistence", 3.0))
 

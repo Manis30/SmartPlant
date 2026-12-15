@@ -39,3 +39,4 @@ Live plants must configure `downtime_attribution_lead_s` between 1 and 86,400 se
 Live plants must configure `recovery_min_output_factor`, `recovery_min_rate_fraction`, `run_state_min_value`, and `avoidable_standby_fraction`; missing values block the affected evaluation instead of using code literals.
 Live intake also requires `ingest_max_future_skew_s`, `ingest_max_backfill_s`, and the utilities, energy, and panel backfill overrides. These settings control server-clock freshness checks.
 Live plants must declare `production_source_mode` as `mes`, `counter`, or `manual`. The mode describes the authoritative production evidence path and does not by itself create evidence or close a recovery case.
+Every live utility tag must reference an enabled, plant-approved rule definition. A missing rule definition blocks evaluation and produces a readiness gap; seeded R1–R7 behavior remains synthetic-only.
