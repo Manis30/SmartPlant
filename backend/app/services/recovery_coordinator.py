@@ -2490,7 +2490,10 @@ def _process_utility_sensor_event_core(
             recommendation_id=f"REC-{case_code}-2",
             expected_benefit=f"Provides eligible {req_skill} coverage",
             risks_constraints="Requires human approval for overtime/reassignment",
-            confidence=0.95,
+            confidence=derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=src_ev.is_synthetic,
+            )[0],
             status="Pending Approval",
             due_utc=action_deadline,
             requester_issuer=actor.issuer,
@@ -6018,9 +6021,19 @@ def _open_ehs_human_case_core(
             title=f"{inc.ehs_code}: {incident_type}",
             summary=f"{description}. Certified procedure authoritative: {inc.emergency_procedure_ref}.",
             severity=severity,
-            confidence=0.95,
+            confidence=derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=src_ev.is_synthetic,
+            )[0],
             evidence_ids=[ev.evidence_code],
-            metrics={"zone_id": zone_id, "capa_status": inc.capa_status},
+            metrics={
+                "zone_id": zone_id,
+                "capa_status": inc.capa_status,
+                "confidence_basis": derive_confidence(
+                    [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                    is_synthetic=src_ev.is_synthetic,
+                )[1],
+            },
             is_deterministic=True,
             created_at_utc=ensure_utc(now_utc),
         )
