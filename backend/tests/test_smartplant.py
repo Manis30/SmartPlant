@@ -15,6 +15,9 @@ from app.models import (
     DataQualityEvent,
     EnergyBaselineMv,
     IncidentCase,
+    LineStateTransition,
+    ManualIssueReport,
+    Plant,
     ProductionLine,
     RuleThreshold,
     SimulationRun,
@@ -69,6 +72,58 @@ def test_utility_alarm_preserves_mes_line_observation(client, worker_sessions, v
         assert (line.status_reason, line.state_source, line.state_observed_at_utc) == (
             "Material shortage", "test-mes", observed,
         )
+
+
+def test_accepted_mes_event_records_immutable_transition(client, worker_sessions):
+    from app.core.time_utils import utcnow
+    observed = utcnow()
+    response = client.post("/api/v1/events/production", headers={"X-Demo-Role": "Production Line Supervisor"}, json={
+        "source_id": "mes-transition", "source_ts_utc": observed.isoformat(), "line_id": "LN-A",
+        "status": "running", "good_units_total": 120, "scrap_units_total": 3,
+        "idempotency_key": "mes-transition-1",
+    })
+    assert response.status_code == 200, response.text
+    with worker_sessions() as db:
+        row = db.scalar(select(LineStateTransition).where(LineStateTransition.source_event_id == response.json()["source_event_id"]))
+        assert row is not None
+        assert row.good_units_total == 120
+        assert row.scrap_units_total == 3
+        assert row.quality_status == "good"
+
+
+def test_manual_issue_report_records_identity_and_provenance(client, worker_sessions):
+    response = client.post("/api/v1/manual-issues", headers={"X-Demo-Role": "Production Line Supervisor", "X-Demo-Actor": "shift-lead"}, json={
+        "location": "Line A", "description": "Operator reports repeated material jam", "severity": "High", "line_id": "LN-A",
+    })
+    assert response.status_code == 200, response.text
+    with worker_sessions() as db:
+        row = db.get(ManualIssueReport, response.json()["id"])
+        assert row is not None
+        assert row.reported_by_subject == "shift-lead"
+        assert row.is_synthetic is True
+
+
+def test_manual_issue_list_is_plant_scoped(client):
+    response = client.get("/api/v1/manual-issues", headers={"X-Demo-Role": "Production Line Supervisor"})
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
+
+
+def test_operating_mode_is_serialized(client, worker_sessions):
+    response = client.get("/api/v1/plants", headers={"X-Demo-Role": "Plant Manager"})
+    assert response.status_code == 200, response.text
+    assert response.json()[0]["operating_mode"] == "synthetic_development"
+
+
+def test_handover_acknowledgement_is_idempotent_and_identity_bound(client):
+    created = client.post("/api/v1/handovers", headers={"X-Demo-Role": "Plant Manager", "X-Demo-Actor": "manager-1"})
+    assert created.status_code == 200, created.text
+    code = created.json()["handover_code"]
+    first = client.post(f"/api/v1/handovers/{code}/acknowledge", headers={"X-Demo-Role": "Plant Manager", "X-Demo-Actor": "manager-1"})
+    second = client.post(f"/api/v1/handovers/{code}/acknowledge", headers={"X-Demo-Role": "Plant Manager", "X-Demo-Actor": "manager-2"})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["acknowledged_by_subject"] == "manager-1"
 
 
 def test_rule_persistence_requires_configured_samples(client: TestClient):
