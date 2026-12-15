@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Audit-integrity verification is now Plant Manager-only and paginated with a bounded query, preventing unbounded audit-history loading while preserving chain verification across pages.
+
 - WP-11: record immutable, plant-scoped MES line transitions with optional good-unit, scrap, planned-stop, and stop-reason observations. Impact calculations use only attributable same-line stop/resume evidence.
 - M&V with non-positive measured savings now records `Measured_NoSavings` instead of claiming verified benefit.
 - Production impact now records monotonic MES good-unit output separately from estimated lost capacity; counter resets block the measured output value.

@@ -94,16 +94,34 @@ def data_readiness(
 @router.get("/audit/integrity")
 def verify_audit_integrity(
     plant_id: str = Depends(resolve_plant_id),
+    offset: int = Query(default=0, ge=0, le=10_000_000),
+    limit: int = Query(default=500, ge=1, le=2_000),
     db: Session = Depends(get_db),
-    _actor: ActorContext = Depends(resolve_actor),
+    actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
-    """Verify the selected plant's full persisted audit-event hash chain."""
+    """Verify a bounded audit-chain page; full history is never loaded into memory."""
+    if canonical_role(actor.role) != "Plant Manager":
+        raise HTTPException(status_code=403, detail="Plant Manager role required to verify audit integrity")
+    total_events = db.scalar(
+        select(func.count(AuditEvent.id)).where(AuditEvent.plant_id == plant_id)
+    ) or 0
+    predecessor = None
+    if offset:
+        predecessor = db.scalar(
+            select(AuditEvent)
+            .where(AuditEvent.plant_id == plant_id)
+            .order_by(AuditEvent.id)
+            .offset(offset - 1)
+            .limit(1)
+        )
     events = db.scalars(
         select(AuditEvent)
         .where(AuditEvent.plant_id == plant_id)
         .order_by(AuditEvent.id)
+        .offset(offset)
+        .limit(limit)
     ).all()
-    expected_previous = GENESIS_HASH
+    expected_previous = predecessor.event_hash if predecessor else GENESIS_HASH
     first_invalid_event_id = None
     checked = 0
     for event in events:
@@ -118,8 +136,11 @@ def verify_audit_integrity(
     return {
         "plant_id": plant_id,
         "valid": first_invalid_event_id is None,
+        "offset": offset,
+        "limit": limit,
         "checked_events": checked,
-        "total_events": len(events),
+        "total_events": total_events,
+        "has_more": offset + len(events) < total_events,
         "first_invalid_event_id": first_invalid_event_id,
         "latest_verified_hash": expected_previous if checked else None,
     }
