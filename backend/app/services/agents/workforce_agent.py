@@ -121,6 +121,8 @@ def evaluate_workforce_candidates(
     """
     tmap = get_threshold_map(db, plant_id)
     plant = get_plant(db, plant_id)
+    if not plant.is_synthetic and not plant.employee_analytics_enabled:
+        return {"status": "disabled", "reason": "Employee analytics is disabled for this live plant by privacy policy.", "plant_id": plant_id, "items": []}
     max_ot_week = get_num_config(tmap, "max_overtime_per_week", 20.0)
     ot_shift_len = get_num_config(tmap, "overtime_shift_length", 8.0)
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)

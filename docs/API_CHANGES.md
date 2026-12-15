@@ -81,3 +81,4 @@ Added `POST /api/v1/production/manual-observation`. The authenticated recorder m
 Added `GET /api/v1/energy/detect`. It returns deterministic opportunities and blocked reasons from configured line SEC evidence; it does not create cases, actions, or approvals.
 Added `GET /api/v1/metrics`, disabled by default and protected by `X-Metrics-Token` when enabled. It exposes only operational gauges and no plant payloads or personal data.
 `GET /api/v1/ready` now performs an additional production-only runtime-role check. Development and test readiness behavior is unchanged.
+Workforce analytics returns an additive `disabled` response when live-plant employee analytics is turned off by privacy policy.
