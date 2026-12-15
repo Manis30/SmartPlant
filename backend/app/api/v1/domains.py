@@ -37,6 +37,7 @@ from app.models import (
     EventIngestJob,
     IncidentCase,
     ManualIssueReport,
+    ManualProductionObservation,
     PlantCmmsRoute,
     ProductionOrder,
     ProductionLine,
@@ -63,6 +64,7 @@ from app.schemas.api import (
     WorkforceAbsenceRequest,
     WorkforceChangeEventRequest,
     ManualIssueReportRequest,
+    ManualProductionObservationRequest,
 )
 from app.services.agents.energy_agent import compute_energy_overview, evaluate_energy_mv
 from app.services.event_ingest_queue import (
@@ -154,6 +156,35 @@ def list_manual_issues(
         }
         for row in rows
     ]
+
+
+@router.post("/production/manual-observation")
+def record_manual_production_observation(
+    body: ManualProductionObservationRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    case = db.get(IncidentCase, body.case_id)
+    line = db.get(ProductionLine, body.line_id)
+    if not case or case.plant_id != plant_id or not line or line.plant_id != plant_id:
+        raise HTTPException(status_code=404, detail="Case or production line not found for plant.")
+    if actor.issuer and actor.issuer == body.confirmer_issuer and actor.subject == body.confirmer_subject:
+        raise HTTPException(status_code=422, detail="Manual production evidence requires a second identity for confirmation.")
+    row = ManualProductionObservation(
+        id=str(uuid.uuid4()), plant_id=plant_id, case_id=case.id, line_id=line.id,
+        observed_at_utc=ensure_utc(body.observed_at_utc), status=body.status,
+        good_units_total=body.good_units_total, scrap_units_total=body.scrap_units_total,
+        recorded_by_issuer=actor.issuer, recorded_by_subject=actor.subject,
+        confirmed_by_issuer=body.confirmer_issuer, confirmed_by_subject=body.confirmer_subject,
+        confirmation_status="confirmed", is_synthetic=case.is_synthetic,
+    )
+    db.add(row)
+    log_audit(db, plant_id=plant_id, case_id=case.id, actor_role=actor.role, actor_name=actor.actor_name,
+              kind="manual_production_observation_confirmed", message=f"Manual production observation recorded for {line.id}.",
+              at_utc=utcnow(), details={"observation_id": row.id, "confirmed_by_issuer": body.confirmer_issuer, "confirmed_by_subject": body.confirmer_subject})
+    db.commit()
+    return {"id": row.id, "case_id": row.case_id, "line_id": row.line_id, "confirmation_status": row.confirmation_status, "is_synthetic": row.is_synthetic}
 
 
 def _sim_now(db: Session, plant_id: str = "PL-01"):

@@ -89,6 +89,24 @@ class LineStateTransition(Base):
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
+class ManualProductionObservation(Base):
+    __tablename__ = "manual_production_observations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("incident_cases.id"), nullable=False, index=True)
+    line_id: Mapped[str] = mapped_column(ForeignKey("production_lines.id"), nullable=False, index=True)
+    observed_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    good_units_total: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    scrap_units_total: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recorded_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    recorded_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    confirmed_by_issuer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    confirmed_by_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    confirmation_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
 class SourceEvent(Base):
     __tablename__ = "source_events"
     __table_args__ = (

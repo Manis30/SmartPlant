@@ -160,6 +160,17 @@ class ManualIssueReportRequest(BaseModel):
     asset_id: str | None = Field(default=None, max_length=32)
 
 
+class ManualProductionObservationRequest(BaseModel):
+    case_id: str = Field(..., min_length=1, max_length=36)
+    line_id: str = Field(..., min_length=1, max_length=32)
+    observed_at_utc: datetime
+    status: Literal["running", "degraded", "stopped"]
+    good_units_total: int | None = Field(default=None, ge=0)
+    scrap_units_total: int | None = Field(default=None, ge=0)
+    confirmer_issuer: str = Field(..., min_length=1, max_length=255)
+    confirmer_subject: str = Field(..., min_length=1, max_length=255)
+
+
 class EhsReportRequest(SourceEnvelope):
     zone_id: str = "Z01"
     incident_type: str = Field(default="Slip / Coolant Spill Hazard", max_length=120)

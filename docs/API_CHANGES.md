@@ -77,3 +77,4 @@ Added `POST /api/v1/manual-issues` for authenticated advisory issue reports. Rep
 Added `GET /api/v1/manual-issues`, returning at most 200 latest plant-scoped reports with provenance.
 MES observations used for impact attribution are now selected by plant, affected line, synthetic/live provenance, quality, and configured time window. Source events are not relinked to cases, so verification holds are not superseded by every MES sample.
 Plant and adapter status responses add `production_source_mode` as an additive field. Valid modes are `mes`, `counter`, and `manual`; the value is descriptive until the corresponding source is configured.
+Added `POST /api/v1/production/manual-observation`. The authenticated recorder must provide a distinct confirmer issuer and subject; the observation is stored as confirmed evidence and never directly closes a case.

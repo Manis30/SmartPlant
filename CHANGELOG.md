@@ -40,3 +40,4 @@
 - P2-A4: added deterministic evidence-completeness confidence derivation with explicit confidence basis labels.
 - Recovery verification windows now schedule an idempotent due-time check, so closure does not depend on another MES event arriving.
 - P2-B1: plants now expose an explicit production evidence source mode (`mes`, `counter`, or `manual`) for readiness and pilot configuration.
+- P2-B1: added two-person-confirmed manual production observations for plants without MES; observations remain advisory and cannot close a case directly.
