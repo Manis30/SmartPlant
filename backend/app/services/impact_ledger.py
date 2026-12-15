@@ -856,6 +856,9 @@ def recalculate_case_impact_ledger(
                 source_timestamps=spec["source_timestamps"],
                 source_record_ids=spec["source_record_ids"],
                 unavailable_reason=spec["unavailable_reason"],
+                double_count_key=f"{spec['domain']}:{spec['measure_key']}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}",
+                baseline_reference=(spec.get("source_record_ids") or [None])[0],
+                confidence_basis=spec["value_stage"],
                 recalculated_at_utc=ref_utc,
                 is_synthetic=case.is_synthetic,
             )
@@ -876,6 +879,9 @@ def recalculate_case_impact_ledger(
             row.source_timestamps = spec["source_timestamps"]
             row.source_record_ids = spec["source_record_ids"]
             row.unavailable_reason = spec["unavailable_reason"]
+            row.double_count_key = f"{spec['domain']}:{spec['measure_key']}:{(spec.get('window_start_utc') or ref_utc).date().isoformat()}"
+            row.baseline_reference = (spec.get("source_record_ids") or [None])[0]
+            row.confidence_basis = spec["value_stage"]
             row.recalculated_at_utc = ref_utc
             row.is_synthetic = case.is_synthetic
         result_rows.append(row)
@@ -944,4 +950,75 @@ def serialize_case_impact_ledger(entries: list[CaseImpactEntry], tz: str, curren
         "financial_exposure_by_stage": financial_exposure,
         "financial_savings_by_stage": financial_savings,
         "items": items,
+    }
+
+
+def export_plant_impact_ledger(
+    db: Session,
+    *,
+    plant_id: str,
+    fmt: str = "json",
+) -> tuple[str, dict[str, Any] | str]:
+    """Export plant-scoped impact ledger deduplicating overlapping cases by double_count_key."""
+    import csv
+    import io
+
+    plant = get_plant(db, plant_id)
+    rows = db.scalars(
+        select(CaseImpactEntry)
+        .where(CaseImpactEntry.plant_id == plant_id, CaseImpactEntry.is_synthetic.is_(plant.is_synthetic))
+        .order_by(CaseImpactEntry.recalculated_at_utc.desc(), CaseImpactEntry.id)
+        .limit(500)
+    ).all()
+    seen_keys: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    skipped_duplicates = 0
+    for e in rows:
+        dc_key = e.double_count_key or f"{e.case_id}:{e.measure_key}"
+        if dc_key in seen_keys:
+            skipped_duplicates += 1
+            continue
+        seen_keys.add(dc_key)
+        deduped.append({
+            "id": e.id,
+            "case_id": e.case_id,
+            "measure_key": e.measure_key,
+            "domain": e.domain,
+            "value_stage": e.value_stage,
+            "status": e.status,
+            "value_num": e.value_num,
+            "unit": e.unit,
+            "financial_value": e.financial_value,
+            "currency_code": e.currency_code,
+            "method": e.calculation_method,
+            "baseline_reference": e.baseline_reference,
+            "confidence_basis": e.confidence_basis,
+            "double_count_key": dc_key,
+            "source_record_ids": e.source_record_ids or [],
+            "window_start_utc": e.window_start_utc.isoformat() if e.window_start_utc else None,
+            "window_end_utc": e.window_end_utc.isoformat() if e.window_end_utc else None,
+            "is_synthetic": e.is_synthetic,
+        })
+
+    if fmt.lower() == "csv":
+        buf = io.StringIO()
+        fieldnames = [
+            "id", "case_id", "measure_key", "domain", "value_stage", "status",
+            "value_num", "unit", "financial_value", "currency_code", "method",
+            "baseline_reference", "confidence_basis", "double_count_key",
+            "window_start_utc", "window_end_utc", "is_synthetic",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in deduped:
+            writer.writerow({k: row.get(k) for k in fieldnames})
+        return "text/csv", buf.getvalue()
+
+    return "application/json", {
+        "plant_id": plant_id,
+        "currency_code": plant.currency_code,
+        "is_synthetic": plant.is_synthetic,
+        "entries_count": len(deduped),
+        "double_count_suppressed_count": skipped_duplicates,
+        "items": deduped,
     }

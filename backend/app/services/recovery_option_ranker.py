@@ -15,6 +15,7 @@ from app.core.time_utils import ensure_utc
 from app.models import ApprovalRecord, EhsIncident, Employee, EvidenceRef, IncidentCase, ProductionLine, UtilityAsset, Vendor, WorkAction
 from app.services.agents.workforce_agent import evaluate_workforce_candidates
 from app.services.config_service import MissingPlantConfiguration, ThresholdMap, get_action_policy, get_num_config, get_threshold_map
+from app.agentic.safety_critic import RESTRICTED_ACTIONS, critique_option
 
 
 RANKER_VERSION = "recovery-options-v2"
@@ -26,10 +27,6 @@ DEFAULT_WEIGHTS = {
     "cost": 0.10,
     "confidence": 0.10,
     "urgency": 0.10,
-}
-RESTRICTED_ACTIONS = {
-    "equipment_isolation", "overtime", "schedule_change", "reassignment",
-    "repair_execution", "ehs_hazard_clearance", "vendor_dispatch",
 }
 BLOCKING_QUALITY = {"missing", "stale", "bad", "invalid", "unsupported", "unsupported_boundary", "error"}
 
@@ -84,8 +81,8 @@ def _evidence_data(
         blockers.append("No supporting evidence is attached to this recommendation.")
     for evidence_id in ids:
         row = by_id.get(evidence_id)
-        if row is None or row.case_id != case.id:
-            blockers.append(f"Evidence '{evidence_id}' is missing or belongs to another case.")
+        if row is None or row.case_id != case.id or row.is_synthetic != case.is_synthetic:
+            blockers.append(f"Evidence '{evidence_id}' is missing or outside this case's scope and provenance.")
             continue
         quality = (row.quality_flag or "missing").strip().casefold()
         age = max(0.0, (ensure_utc(now_utc) - ensure_utc(row.captured_at_utc)).total_seconds())
@@ -498,8 +495,21 @@ def build_recovery_option_plan(db: Session, *, case: IncidentCase, now_utc: date
                         f"Action '{action.action_code}' assignee differs from the employee selected by current roster evidence."
                     )
                     option["status"] = "blocked"
-        if linked_actions and all(action.status == "Completed" for action in linked_actions):
+        all_completed = bool(linked_actions) and all(action.status == "Completed" for action in linked_actions)
+        if all_completed:
             option["status"] = "completed"
+        else:
+            active_actions = [action for action in linked_actions if action.status != "Completed"]
+            verdicts = [
+                critique_option(db, case=case, recommendation=rec, now_utc=now_utc, action=action)
+                for action in (active_actions or [None])
+            ]
+            option["safety_critic"] = [result.model_dump(mode="json") for result in verdicts]
+            for result in verdicts:
+                if result.status != "feasible":
+                    option["status"] = "blocked"
+                    option["blockers"].extend(issue.message for issue in result.issues
+                                              if issue.message not in option["blockers"])
         for action in linked_actions:
             if action.requires_approval and (
                 not approval_required or action.restricted_action_type != restricted

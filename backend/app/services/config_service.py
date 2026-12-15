@@ -53,6 +53,11 @@ CONFIG_KEYS = {
     "ingest_max_future_skew_s", "ingest_max_backfill_s", "ingest_max_backfill_utilities_s",
     "ingest_max_backfill_energy_s", "ingest_max_backfill_panel_s",
     "energy_detection_drift_pct",
+    "agentic_runtime",
+    "ehs_reinspection_max_age_seconds",
+    "optimization_demand_limit_kw", "optimization_demand_rate_per_kw",
+    "sentinel_permit_warning_seconds", "sentinel_certification_warning_days",
+    "sentinel_telemetry_persistence_seconds",
     "recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds",
     *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
 }
@@ -77,6 +82,20 @@ def valid_numeric_config(key: str, value: float | None) -> bool:
         return 0 <= value <= 172800
     if key == "energy_detection_drift_pct":
         return 0 < value <= 100
+    if key == "agentic_runtime":
+        return value in {0, 1}
+    if key == "ehs_reinspection_max_age_seconds":
+        return 0 < value <= 86400
+    if key == "optimization_demand_limit_kw":
+        return 0 < value <= 30_000
+    if key == "optimization_demand_rate_per_kw":
+        return value <= 1_000
+    if key == "sentinel_permit_warning_seconds":
+        return float(value).is_integer() and value <= 604800
+    if key == "sentinel_certification_warning_days":
+        return float(value).is_integer() and value <= 90
+    if key == "sentinel_telemetry_persistence_seconds":
+        return float(value).is_integer() and 1 <= value <= 3600
     if key in {"recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds"}:
         return float(value).is_integer() and 0 < value <= 86400
     if key == "min_line_coverage_pct":

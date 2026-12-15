@@ -45,6 +45,138 @@ def client():
         yield c
 
 
+def test_investigator_rejects_stale_and_out_of_case_citations(worker_sessions):
+    from uuid import uuid4
+
+    from app.agentic.investigator import investigate_case
+    from app.core.time_utils import utcnow
+    from app.models import AgentFinding
+    from app.services.config_service import next_prefixed_code
+    from app.services.recovery_coordinator import create_evidence
+
+    now = utcnow()
+    with worker_sessions() as db:
+        threshold = db.scalar(select(RuleThreshold).where(
+            RuleThreshold.plant_id == "PL-01", RuleThreshold.key == "recovery_rank_max_evidence_age_seconds",
+        ))
+        if threshold is None:
+            threshold = RuleThreshold(
+                plant_id="PL-01", key="recovery_rank_max_evidence_age_seconds", category="ranking",
+            )
+            db.add(threshold)
+        threshold.value_num = 60
+        case_a, case_b = [
+            IncidentCase(
+                id=str(uuid4()), case_code=next_prefixed_code(db, "CS-"), plant_id=plant,
+                title="Investigator scope test", primary_domain="utilities", is_synthetic=True,
+            )
+            for plant in ("PL-01", "PL-02")
+        ]
+        db.add_all([case_a, case_b])
+        db.flush()
+        fresh = create_evidence(db, case_id=case_a.id, evidence_type="SENSOR", source="Test",
+                                description="Fresh fixture", at_utc=now)
+        stale = create_evidence(db, case_id=case_a.id, evidence_type="SENSOR", source="Test",
+                                description="Stale fixture", at_utc=now - timedelta(minutes=10))
+        foreign = create_evidence(db, case_id=case_b.id, evidence_type="SENSOR", source="Test",
+                                  description="Foreign fixture", at_utc=now)
+        db.add(AgentFinding(
+            id=str(uuid4()), case_id=case_a.id, domain="utilities", finding_type="EQUIPMENT_ANOMALY_OPENED",
+            title="Fixture", summary="Fixture", evidence_ids=[fresh.evidence_code, stale.evidence_code, foreign.evidence_code],
+        ))
+        db.flush()
+        report = investigate_case(db, plant_id="PL-01", case_id=case_a.id, now_utc=now)
+        assert report.hypotheses[0].support_evidence_ids == [fresh.evidence_code]
+        assert {cite.evidence_id for cite in report.citations} == {fresh.evidence_code, stale.evidence_code}
+        with pytest.raises(ValueError, match="outside plant scope"):
+            investigate_case(db, plant_id="PL-01", case_id=case_b.id, now_utc=now)
+        db.rollback()
+
+
+def test_expiry_sentinels_record_once_and_preserve_permit_state(worker_sessions):
+    from uuid import uuid4
+
+    from app.core.time_utils import utcnow
+    from app.detection.expiry import scan_expiry_sentinels
+    from app.models import Certification, IntegrationServiceAccount, PermitToWorkStatus, SourceEvent
+
+    now = utcnow()
+    permit_id = str(uuid4())
+    account_id = str(uuid4())
+    with worker_sessions() as db:
+        plant = db.get(Plant, "PL-01")
+        db.add(IntegrationServiceAccount(
+            id=account_id, plant_id=plant.id, name="Sentinel test feed", source_domain="ehs",
+            token_prefix=account_id[:24], token_hash="0" * 64, created_by_role="Plant Manager",
+            created_by_name="Fixture", expires_at_utc=now + timedelta(days=1),
+        ))
+        db.flush()
+        permit = PermitToWorkStatus(
+            id=permit_id, plant_id=plant.id, permit_id="TEST-EXPIRY", permit_type="hot_work",
+            status="active", zone_id="Z05", source_reference="fixture",
+            source_updated_at_utc=now - timedelta(seconds=120), expires_at_utc=now - timedelta(seconds=60),
+            service_account_id=account_id, is_synthetic=True,
+        )
+        cert = Certification(
+            employee_id="E005", cert_name="Sentinel fixture", skill_name="Fixture",
+            expires_on="2001-01-01", expires_on_date=now.date().replace(year=2001, month=1, day=1),
+        )
+        db.add_all([permit, cert])
+        db.flush()
+        scan_expiry_sentinels(db, plant=plant, now_utc=now)
+        scan_expiry_sentinels(db, plant=plant, now_utc=now + timedelta(seconds=15))
+        for domain, event_type, key_prefix in (
+            ("ehs", "PERMIT_EXPIRY_ELAPSED", f"sentinel:permit:{permit_id}:"),
+            ("workforce", "CERTIFICATION_EXPIRY_ELAPSED", f"sentinel:certification:{cert.id}:"),
+        ):
+            events = db.scalars(select(SourceEvent).where(
+                SourceEvent.plant_id == plant.id, SourceEvent.source_domain == domain,
+                SourceEvent.idempotency_key.startswith(key_prefix),
+            )).all()
+            assert len(events) == 1 and events[0].event_type == event_type
+            assert events[0].is_synthetic
+        assert permit.status == "active"
+        db.rollback()
+
+
+def test_telemetry_alert_routes_once_and_requires_fresh_recovery(worker_sessions):
+    from uuid import uuid4
+
+    from app.core.time_utils import utcnow
+    from app.detection.case_routing import route_telemetry_signals
+    from app.detection.signals import emit_sentinel_signal
+    from app.detection.telemetry import telemetry_verification_blockers
+    from app.models import AgentFinding, SourceEvent, WorkAction
+
+    now = utcnow()
+    anchor = uuid4().hex
+    stream = f"sentinel:equipment_anomaly:{anchor}"
+    open_key = f"sentinel:telemetry:{anchor}:opened"
+    with worker_sessions() as db:
+        plant = db.get(Plant, "PL-01")
+        for stage in ("opened", "recovered"):
+            at_utc = now if stage == "opened" else now + timedelta(minutes=1)
+            assert emit_sentinel_signal(
+                db, plant, domain="utilities", key=f"sentinel:telemetry:{anchor}:{stage}",
+                source_id=stream, detector="equipment_anomaly", stage=stage,
+                now=at_utc, asset_id="AC-01", zone_id="Z05",
+                evidence={"sensor_id": "S-AC-01-press", "unit": "bar", "reading_ids": []},
+            )
+            assert route_telemetry_signals(db, plant=plant, now_utc=at_utc) == 1
+            db.flush()
+            event = db.scalar(select(SourceEvent).where(SourceEvent.idempotency_key == open_key))
+            case = db.get(IncidentCase, event.case_id)
+            assert case.status == "Case Opened"
+            assert route_telemetry_signals(db, plant=plant, now_utc=at_utc) == 0
+            blockers = telemetry_verification_blockers(db, case=case, now_utc=at_utc)
+            assert {blocker["reason"] for blocker in blockers} == {
+                "telemetry_episode_still_open" if stage == "opened" else "telemetry_recovery_evidence_unavailable"
+            }
+        assert len(db.scalars(select(AgentFinding).where(AgentFinding.case_id == case.id)).all()) == 2
+        assert db.scalar(select(WorkAction.id).where(WorkAction.case_id == case.id).limit(1)) is None
+        db.rollback()
+
+
 @pytest.mark.parametrize("values", [[5.8] * 3, [4.6] * 3])
 def test_utility_alarm_preserves_mes_line_observation(client, worker_sessions, values):
     from app.core.time_utils import utcnow

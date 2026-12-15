@@ -360,7 +360,7 @@ class ValidatedRecommendation(BaseModel):
     title: str = Field(..., min_length=3, max_length=240)
     reason: str = Field(..., min_length=3, max_length=1000)
     evidence_ids: list[str] = Field(default_factory=list)
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(ge=0.0, le=1.0)
     expected_benefit: str = Field(..., min_length=3, max_length=500)
     risks_constraints: str = Field(..., min_length=3, max_length=500)
     owner_role: str = Field(..., min_length=2, max_length=80)

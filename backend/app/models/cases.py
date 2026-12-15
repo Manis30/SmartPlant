@@ -371,6 +371,9 @@ class CaseImpactEntry(Base):
     source_timestamps: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     source_record_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
     unavailable_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    double_count_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    baseline_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    confidence_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
     recalculated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 
@@ -405,6 +408,7 @@ class AgentExecutionRun(Base):
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     retry_or_fallback_outcome: Mapped[str | None] = mapped_column(String(96), nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
+    investigation_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
 
 class RecoveryVerificationWindow(Base):

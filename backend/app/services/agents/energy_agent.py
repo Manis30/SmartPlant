@@ -58,11 +58,77 @@ def assess_idle_load_with_boundary(
     plant = get_plant(db, plant_id)
     tmap = get_threshold_map(db, plant_id)
     if not plant.is_synthetic:
+        from app.services.energy_intelligence import get_valid_energy_baseline, predict_baseline_kwh
+        from app.services.idle_energy import IdleEvidenceUnavailable, measure_idle_window
+
+        if not line_ids:
+            return EnergyIdleAssessment(
+                supported=False,
+                reason="No production lines affected; live idle load calculation not applicable.",
+                total_idle_kw=None, avoidable_kw=None, est_kwh=None, est_cost=None,
+                tariff_name=None, tariff_rate=None, per_line=[], meter_boundaries_used=[],
+            )
+        end_dt = ensure_utc(now_utc)
+        start_dt = end_dt - timedelta(minutes=max(5.0, min(120.0, idle_minutes)))
+        total_idle_kw = 0.0
+        avoidable_kw = 0.0
+        total_kwh = 0.0
+        total_cost = 0.0
+        per_line_live: list[dict[str, Any]] = []
+        boundaries_live: list[str] = []
+        reasons_live: list[str] = []
+        hours_win = max(1e-6, (end_dt - start_dt).total_seconds() / 3600.0)
+        for lid in line_ids:
+            baseline = get_valid_energy_baseline(db, plant_id=plant_id, line_id=lid, is_synthetic=False)
+            if baseline is None:
+                reasons_live.append(f"{lid}: valid regression baseline model missing")
+                continue
+            try:
+                measured = measure_idle_window(
+                    db, plant=plant, line_id=lid, start=start_dt, end=end_dt, now_utc=end_dt
+                )
+            except IdleEvidenceUnavailable as exc:
+                reasons_live.append(f"{lid}: {exc}")
+                continue
+            expected_zero_kwh = predict_baseline_kwh(
+                baseline, driver_values={"production_units": 0.0, "operating_hours": 0.0}
+            )
+            excess_kwh = max(0.0, float(measured["measured_kwh"]) - expected_zero_kwh)
+            line_idle_kw = round(float(measured["measured_kwh"]) / hours_win, 2)
+            line_avoid_kw = round(excess_kwh / hours_win, 2)
+            total_idle_kw += line_idle_kw
+            avoidable_kw += line_avoid_kw
+            total_kwh += excess_kwh
+            total_cost += float(measured["measured_cost"]) * (excess_kwh / max(1e-6, float(measured["measured_kwh"])))
+            boundaries_live.extend(measured["meter_boundary_ids"])
+            per_line_live.append({
+                "line_id": lid,
+                "baseline_model_id": baseline.id,
+                "measured_kwh": measured["measured_kwh"],
+                "expected_baseline_kwh": expected_zero_kwh,
+                "avoidable_kwh": round(excess_kwh, 3),
+                "standby_kw": line_idle_kw,
+                "avoidable_kw": line_avoid_kw,
+                "reading_quality": "good",
+            })
+        if not per_line_live:
+            return EnergyIdleAssessment(
+                supported=False,
+                reason="Live avoidable idle energy unsupported: " + ("; ".join(reasons_live) or "missing metered window/baseline"),
+                total_idle_kw=None, avoidable_kw=None, est_kwh=None, est_cost=None,
+                tariff_name=None, tariff_rate=None, per_line=[], meter_boundaries_used=[],
+            )
         return EnergyIdleAssessment(
-            supported=False,
-            reason="Live avoidable idle energy requires a metered idle window and a comparable baseline.",
-            total_idle_kw=None, avoidable_kw=None, est_kwh=None, est_cost=None,
-            tariff_name=None, tariff_rate=None, per_line=[], meter_boundaries_used=[],
+            supported=True,
+            reason=f"Live measured idle window against regression baseline ({', '.join(sorted(set(boundaries_live)))})",
+            total_idle_kw=round(total_idle_kw, 2),
+            avoidable_kw=round(avoidable_kw, 2),
+            est_kwh=round(total_kwh, 2),
+            est_cost=round(total_cost, 2),
+            tariff_name="configured_tariff_window",
+            tariff_rate=round(total_cost / total_kwh, 4) if total_kwh > 0 else None,
+            per_line=per_line_live,
+            meter_boundaries_used=sorted(set(boundaries_live)),
         )
     local_hour = ensure_utc(now_utc).astimezone(ZoneInfo(plant.timezone)).hour
     tariff_name, rate = current_tariff_rate(db, local_hour, plant_id)

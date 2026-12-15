@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,6 +29,7 @@ class Vendor(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     specialty: Mapped[str] = mapped_column(String(80), nullable=False)
     contract_headcount_cap: Mapped[int] = mapped_column(Integer, default=20)
+    capacity_observed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     hourly_rate: Mapped[float] = mapped_column(Float, default=420.0)
     sla_response_hours: Mapped[float] = mapped_column(Float, default=4.0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -37,6 +38,12 @@ class Vendor(Base):
 
 class Employee(Base):
     __tablename__ = "employees"
+    __table_args__ = (CheckConstraint(
+        "(recovery_assignable_minutes IS NULL AND recovery_capacity_as_of_utc IS NULL) OR "
+        "(recovery_assignable_minutes IS NOT NULL AND recovery_assignable_minutes BETWEEN 0 AND 1440 "
+        "AND recovery_capacity_as_of_utc IS NOT NULL)",
+        name="ck_employee_recovery_capacity_observation",
+    ),)
 
     id: Mapped[str] = mapped_column(String(16), primary_key=True)
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
@@ -55,6 +62,8 @@ class Employee(Base):
     last_shift_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     rest_hours_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ot_week_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recovery_assignable_minutes: Mapped[int | None] = mapped_column(Integer)
+    recovery_capacity_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     weekly_off: Mapped[bool] = mapped_column(Boolean, default=False)
     on_leave: Mapped[bool] = mapped_column(Boolean, default=False)
     absent: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -241,6 +250,16 @@ class PermitToWorkStatus(Base):
     __table_args__ = (
         UniqueConstraint("plant_id", "permit_id", name="uq_ptw_plant_permit"),
         Index("ix_ptw_plant_case_status", "plant_id", "case_id", "status"),
+        CheckConstraint(
+            "(loto_state IS NULL AND loto_observed_at_utc IS NULL) OR "
+            "(loto_state IS NOT NULL AND loto_state IN ('verified_applied','released','unknown') "
+            "AND loto_observed_at_utc IS NOT NULL)",
+            name="ck_permit_loto_observation",
+        ),
+        Index(
+            "ix_ptw_plant_active_expiry", "plant_id", "expires_at_utc",
+            postgresql_where=text("status = 'active' AND expires_at_utc IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -250,9 +269,13 @@ class PermitToWorkStatus(Base):
     zone_id: Mapped[str | None] = mapped_column(ForeignKey("zones.id"), nullable=True)
     line_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     permit_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    asset_id: Mapped[str | None] = mapped_column(String(32))
+    loto_state: Mapped[str | None] = mapped_column(String(24))
+    loto_observed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24), nullable=False)  # active, suspended, closed, cancelled
     source_reference: Mapped[str] = mapped_column(String(160), nullable=False)
     source_updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     service_account_id: Mapped[str] = mapped_column(ForeignKey("integration_service_accounts.id"), nullable=False)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     received_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

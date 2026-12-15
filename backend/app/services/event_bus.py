@@ -172,6 +172,14 @@ class LiveEventBus:
         )
         db.add(row)
         db.flush()
+        if resolved_case_id:
+            from app.agentic.scheduling import GRAPH_TRIGGERS, schedule_case_graph
+
+            if event_type in GRAPH_TRIGGERS:
+                schedule_case_graph(
+                    db, plant_id=resolved_plant, case_id=resolved_case_id,
+                    outbox_id=row.id, trigger=event_type, now=row.created_at_utc,
+                )
 
         wake_msg = json.dumps(
             {

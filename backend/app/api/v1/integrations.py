@@ -266,11 +266,23 @@ class PermitToWorkStatusRequest(_MasterRow):
     status: Literal["active", "suspended", "closed", "cancelled"]
     source_reference: str = Field(min_length=1, max_length=160)
     source_updated_at_utc: datetime
+    expires_at_utc: datetime | None = None
+    asset_id: str | None = Field(default=None, max_length=32)
+    loto_state: Literal["verified_applied", "released", "unknown"] | None = None
+    loto_observed_at_utc: datetime | None = None
 
     @model_validator(mode="after")
     def _permit_timestamp_has_timezone(self) -> "PermitToWorkStatusRequest":
         if self.source_updated_at_utc.tzinfo is None:
             raise ValueError("source_updated_at_utc must include a timezone offset")
+        if self.expires_at_utc is not None and self.expires_at_utc.utcoffset() is None:
+            raise ValueError("expires_at_utc must include a timezone offset")
+        if (self.loto_state is None) != (self.loto_observed_at_utc is None):
+            raise ValueError("LOTO state and observation time must be supplied together")
+        if self.loto_observed_at_utc is not None and (
+            self.loto_observed_at_utc.utcoffset() is None or self.loto_observed_at_utc > self.source_updated_at_utc
+        ):
+            raise ValueError("LOTO observation must include a timezone and cannot follow the permit update")
         if not (self.case_id or self.zone_id or self.line_id):
             raise ValueError("permit must be correlated to a case, zone, or line")
         return self
@@ -506,7 +518,6 @@ def ingest_permit_to_work_status(
     actor: ActorContext = Depends(resolve_ingestion_actor),
 ) -> dict[str, Any]:
     """Ingest read-only permit lifecycle status; it cannot clear a hazard or authorize work."""
-    from app.models import EhsIncident
     from app.services.recovery_coordinator import _acquire_xact_lock
 
     plant = get_plant(db, plant_id)
@@ -522,6 +533,8 @@ def ingest_permit_to_work_status(
         raise HTTPException(status_code=404, detail="Zone was not found in the authenticated plant.")
     if body.line_id and not db.scalar(select(ProductionLine.id).where(ProductionLine.id == body.line_id, ProductionLine.plant_id == plant_id)):
         raise HTTPException(status_code=404, detail="Line was not found in the authenticated plant.")
+    if body.asset_id and not db.scalar(select(UtilityAsset.id).where(UtilityAsset.id == body.asset_id, UtilityAsset.plant_id == plant_id)):
+        raise HTTPException(status_code=404, detail="Asset was not found in the authenticated plant.")
     _acquire_xact_lock(db, "ptw", f"{plant_id}:{body.permit_id}")
     current = db.scalar(select(PermitToWorkStatus).where(
         PermitToWorkStatus.plant_id == plant_id,
@@ -531,7 +544,15 @@ def ingest_permit_to_work_status(
     if current and source_ts < current.source_updated_at_utc:
         raise HTTPException(status_code=409, detail="Out-of-order permit status update rejected.")
     if current and source_ts == current.source_updated_at_utc:
-        same = current.status == body.status and current.source_reference == body.source_reference
+        same = all(
+            getattr(current, field) == getattr(body, field)
+            for field in ("status", "source_reference", "case_id", "zone_id", "line_id", "permit_type")
+        )
+        if "expires_at_utc" in body.model_fields_set:
+            same = same and current.expires_at_utc == body.expires_at_utc
+        for field in ("asset_id", "loto_state", "loto_observed_at_utc"):
+            if field in body.model_fields_set:
+                same = same and getattr(current, field) == getattr(body, field)
         if same:
             return {"status": "duplicate", "permit_id": body.permit_id, "safety_clearance_asserted": False}
         raise HTTPException(status_code=409, detail="Conflicting permit status update at the same source timestamp.")
@@ -548,6 +569,12 @@ def ingest_permit_to_work_status(
     current.status = body.status
     current.source_reference = body.source_reference
     current.source_updated_at_utc = source_ts
+    if "expires_at_utc" in body.model_fields_set:
+        current.expires_at_utc = body.expires_at_utc
+    if "asset_id" in body.model_fields_set:
+        current.asset_id = body.asset_id
+    current.loto_state = body.loto_state
+    current.loto_observed_at_utc = body.loto_observed_at_utc
     current.service_account_id = actor.subject
     current.is_synthetic = False
     current.received_at_utc = utcnow()
@@ -1034,6 +1061,7 @@ async def import_workforce_roster_csv(
         "line_id", "vendor_id", "active", "weekly_off", "ot_week_hours",
         "hours_since_last_shift", "skills", "loto_valid_until", "certifications",
         "last_shift_end_utc", "rest_hours_as_of_utc", "ot_week_as_of_utc",
+        "recovery_assignable_minutes", "recovery_capacity_as_of_utc",
     }
     if len(headers) != len(set(headers)) or not required.issubset(headers) or set(headers) - required - optional:
         raise HTTPException(
@@ -1103,6 +1131,11 @@ async def import_workforce_roster_csv(
                     raise ValueError("last_shift_end_utc must be a timezone-aware past timestamp")
                 rest_as_of = timestamp(row, "rest_hours_as_of_utc")
                 ot_as_of = timestamp(row, "ot_week_as_of_utc")
+                capacity_as_of = timestamp(row, "recovery_capacity_as_of_utc")
+                capacity_raw = (row.get("recovery_assignable_minutes") or "").strip()
+                capacity = int(capacity_raw) if capacity_raw else None
+                if (capacity is None) != (capacity_as_of is None) or (capacity is not None and not 0 <= capacity <= 1440):
+                    raise ValueError("Recovery capacity requires paired assignable minutes (0–1440) and observation time")
                 rest_hours = float(row.get("hours_since_last_shift") or "") if shift_end is None else (
                     (rest_as_of - shift_end).total_seconds() / 3600 if rest_as_of else -1
                 )
@@ -1139,6 +1172,8 @@ async def import_workforce_roster_csv(
                     "last_shift_end_utc": shift_end,
                     "rest_hours_as_of_utc": rest_as_of,
                     "ot_week_as_of_utc": ot_as_of,
+                    "recovery_assignable_minutes": capacity,
+                    "recovery_capacity_as_of_utc": capacity_as_of,
                 })
                 seen_ids.add(employee_id)
             except (ValueError, TypeError) as exc:
@@ -1183,7 +1218,7 @@ async def import_workforce_roster_csv(
                 # Do not carry seeded absence state into the first live roster snapshot.
                 employee.on_leave = False
                 employee.absent = False
-        for field in ("role", "department", "shift_id", "line_id", "employment_type", "vendor_id", "is_active", "weekly_off", "ot_week_hours", "hours_since_last_shift", "last_shift_end_utc", "rest_hours_as_of_utc", "ot_week_as_of_utc"):
+        for field in ("role", "department", "shift_id", "line_id", "employment_type", "vendor_id", "is_active", "weekly_off", "ot_week_hours", "hours_since_last_shift", "last_shift_end_utc", "rest_hours_as_of_utc", "ot_week_as_of_utc", "recovery_assignable_minutes", "recovery_capacity_as_of_utc"):
             setattr(employee, field, item[field])
         employee.is_synthetic = False
         db.flush()
@@ -1340,6 +1375,7 @@ async def import_workforce_vendors_csv(
             for key in ("vendor_code", "name", "specialty", "contract_headcount_cap", "hourly_rate", "sla_response_hours", "active"):
                 setattr(vendor, key, item[key])
         vendor.is_synthetic = False
+        vendor.capacity_observed_at_utc = now
         if old_capacity != vendor.contract_headcount_cap or old_active != vendor.active:
             changed_capacity.append((vendor, vendor.contract_headcount_cap, vendor.active))
 

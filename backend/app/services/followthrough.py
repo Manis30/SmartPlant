@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from datetime import datetime, timedelta
 
 from sqlalchemy import desc, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.agentic.scheduling import GRAPH_JOB_TYPE
 from app.core.security import ActorContext
 from app.core.time_utils import utcnow
+from app.detection.case_routing import route_telemetry_signals
+from app.detection.expiry import scan_expiry_sentinels
+from app.detection.signals import emit_sentinel_signal
+from app.detection.telemetry import scan_telemetry_sentinels
 from app.db.session import SessionLocal
 from app.models import ActionCommitment, DataQualityEvent, EhsPanelHeartbeat, EventIngestJob, IncidentCase, Plant, ScheduledJob, TagMapping, TelemetryReading, WorkAction
 from app.services.agent_observability import record_agent_run
@@ -45,8 +52,22 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
     for job_id in leased:
         try:
             with SessionLocal() as db:
-                job = db.get(ScheduledJob, job_id)
+                job = db.scalar(select(ScheduledJob).where(
+                    ScheduledJob.id == job_id, ScheduledJob.plant_id == plant_id,
+                ).with_for_update(skip_locked=True))
                 if not job or job.status != "processing":
+                    continue
+                if job.job_type == GRAPH_JOB_TYPE:
+                    from app.agentic.case_graph import run_case_graph
+
+                    run_case_graph(
+                        db, plant_id=plant_id, case_id=job.case_id, outbox_id=int(job.payload["outbox_id"]),
+                    )
+                    job.status = "completed"
+                    job.completed_at_utc = utcnow()
+                    job.locked_until_utc = None
+                    job.last_error_category = None
+                    db.commit()
                     continue
                 case = db.get(IncidentCase, job.case_id)
                 action = db.get(WorkAction, job.work_action_id) if job.work_action_id else None
@@ -150,7 +171,11 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                         target_roles=["Plant Manager", "Production Line Supervisor"],
                         severity="critical",
                         subject=f"SCHEDULED CHECK FAILED: {job.id}",
-                        body="The automated recovery recheck reached terminal failure. Review the case and run verification manually.",
+                        body=(
+                            "The advisory case graph reached terminal failure. Review the case and its agent trace."
+                            if job.job_type == GRAPH_JOB_TYPE
+                            else "The automated recovery recheck reached terminal failure. Review the case and run verification manually."
+                        ),
                         now_utc=now_utc,
                     )
                 else:
@@ -163,49 +188,68 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
 
 def assess_source_health(db, *, plant_id: str, now_utc: datetime) -> int:
     """Track silent and flat-lined sources and resolve alerts after recovery."""
+    plant = db.get(Plant, plant_id)
+    if plant is None:
+        return 0
     changed = 0
     tags = db.scalars(select(TagMapping).where(TagMapping.plant_id == plant_id)).all()
     for tag in tags:
         readings = db.scalars(
             select(TelemetryReading)
-            .where(TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == tag.id)
+            .where(
+                TelemetryReading.plant_id == plant_id, TelemetryReading.sensor_id == tag.id,
+                TelemetryReading.is_synthetic.is_(plant.is_synthetic),
+            )
             .order_by(desc(TelemetryReading.ts_utc), desc(TelemetryReading.id))
             .limit(5)
         ).all()
         latest = readings[0] if readings else None
         stale = latest is None or (now_utc - latest.ts_utc).total_seconds() > tag.stale_after_s
+        future = latest is not None and latest.ts_utc > now_utc
+        degraded = latest is not None and (
+            latest.quality_flag != "good" or latest.value is None or not math.isfinite(latest.value)
+        )
         flatlined = (
             len(readings) >= 5
             and all(row.quality_flag == "good" and row.value is not None for row in readings)
             and len({row.value for row in readings}) == 1
             and len({row.ts_utc for row in readings}) == 5
         )
-        issue = "silent" if stale else "flatline" if flatlined else None
+        issue = next((name for name, observed in (
+            ("silent", stale), ("future_reading", future), ("bad_quality", degraded), ("flatline", flatlined),
+        ) if observed), None)
         active = db.scalars(
             select(DataQualityEvent).where(
                 DataQualityEvent.plant_id == plant_id,
                 DataQualityEvent.sensor_id == tag.id,
                 DataQualityEvent.resolved_at_utc.is_(None),
-                DataQualityEvent.quality_flag.in_(["silent", "flatline"]),
+                DataQualityEvent.quality_flag.in_(["silent", "flatline", "future_reading", "bad_quality"]),
             )
         ).all()
         if issue:
             matching = next((event for event in active if event.quality_flag == issue), None)
             if matching is None:
-                db.add(
-                    DataQualityEvent(
-                        plant_id=plant_id,
-                        sensor_id=tag.id,
-                        asset_id=tag.asset_id,
-                        quality_flag=issue,
-                        details=(
-                            f"Source {tag.source_protocol} tag {tag.id} has no recent sample."
-                            if issue == "silent"
-                            else f"Source {tag.source_protocol} tag {tag.id} has five identical consecutive good samples."
-                        ),
-                        blocks_recovery_claim=True,
-                        detected_at_utc=now_utc,
-                    )
+                event = DataQualityEvent(
+                    plant_id=plant_id,
+                    sensor_id=tag.id,
+                    asset_id=tag.asset_id,
+                    quality_flag=issue,
+                    details=f"Tag {tag.id} degraded. Source health classification is {issue}.",
+                    blocks_recovery_claim=True,
+                    detected_at_utc=now_utc,
+                )
+                db.add(event)
+                db.flush()
+                emit_sentinel_signal(
+                    db, plant, domain="utilities", key=f"sentinel:source-quality:{event.id}",
+                    detector="data_quality_degradation", stage="opened", now=now_utc,
+                    asset_id=tag.asset_id, zone_id=tag.zone_id, quality="unverified",
+                    evidence={
+                        "sensor_id": tag.id, "quality_event_id": event.id, "issue": issue,
+                        "reading_id": latest.id if latest else None,
+                        "reading_quality": latest.quality_flag if latest else None,
+                        "observed_at_utc": latest.ts_utc.isoformat() if latest else None,
+                    },
                 )
                 changed += 1
         for event in active:
@@ -251,6 +295,23 @@ def run_followthrough_sweep(now_utc: datetime | None = None) -> int:
             if not acquired:
                 db.rollback()
                 continue
+            plant = db.get(Plant, plant_id)
+            if plant is not None:
+                try:
+                    with db.begin_nested():
+                        scan_expiry_sentinels(db, plant=plant, now_utc=sweep_time)
+                except (SQLAlchemyError, ValueError, KeyError) as exc:
+                    logger.warning("Expiry sentinel scan failed (plant_id=%s, error_type=%s)", plant_id, type(exc).__name__)
+                try:
+                    with db.begin_nested():
+                        scan_telemetry_sentinels(db, plant=plant, now_utc=sweep_time)
+                except (SQLAlchemyError, ValueError) as exc:
+                    logger.warning("Telemetry sentinel scan failed (plant_id=%s, error_type=%s)", plant_id, type(exc).__name__)
+                try:
+                    with db.begin_nested():
+                        route_telemetry_signals(db, plant=plant, now_utc=sweep_time)
+                except (SQLAlchemyError, ValueError) as exc:
+                    logger.warning("Telemetry case routing failed (plant_id=%s, error_type=%s)", plant_id, type(exc).__name__)
             trust_changes = (
                 assess_source_health(db, plant_id=plant_id, now_utc=sweep_time)
                 + alert_on_panel_connectivity(db, plant_id=plant_id, now_utc=sweep_time)
@@ -357,3 +418,96 @@ def run_followthrough_sweep(now_utc: datetime | None = None) -> int:
             db.commit()
             completed += 1
     return completed
+
+
+ACTION_VERIFICATION_RULES: dict[str, dict[str, object]] = {
+    "ut_restore": {
+        "expected_outcome": "stable_equipment_and_production_recovery",
+        "required_evidence": ("SENSOR", "ORDER"),
+        "min_wait_seconds": 300,
+        "deadline_seconds": 3600,
+    },
+    "en_standby_cut": {
+        "expected_outcome": "measured_post_action_kwh_reduction",
+        "required_evidence": ("METER", "M&V"),
+        "min_wait_seconds": 900,
+        "deadline_seconds": 7200,
+    },
+    "en_air_leak_repair": {
+        "expected_outcome": "reduced_no_load_compressed_air_flow",
+        "required_evidence": ("SENSOR", "METER"),
+        "min_wait_seconds": 600,
+        "deadline_seconds": 7200,
+    },
+    "en_tou_shift": {
+        "expected_outcome": "avoided_peak_window_load",
+        "required_evidence": ("METER",),
+        "min_wait_seconds": 900,
+        "deadline_seconds": 7200,
+    },
+    "en_pf_correction": {
+        "expected_outcome": "power_factor_within_limit",
+        "required_evidence": ("METER",),
+        "min_wait_seconds": 600,
+        "deadline_seconds": 3600,
+    },
+    "wf_assign": {
+        "expected_outcome": "shift_coverage_restored",
+        "required_evidence": ("ROSTER",),
+        "min_wait_seconds": 60,
+        "deadline_seconds": 1800,
+    },
+    "ehs_capa": {
+        "expected_outcome": "passed_reinspection_post_capa",
+        "required_evidence": ("EHS_REPORT", "WORK_LOG"),
+        "min_wait_seconds": 300,
+        "deadline_seconds": 86400,
+    },
+}
+
+
+def evaluate_action_verification_outcome(
+    db: Session,
+    *,
+    case: IncidentCase,
+    action: WorkAction,
+    now_utc: datetime,
+) -> dict[str, object]:
+    """Evaluate action verification status ('verified'|'failed'|'inconclusive') and reopen/demote on failure."""
+    from app.agentic.autonomy import demote_on_failure_or_violation, record_action_track_event
+
+    rule = ACTION_VERIFICATION_RULES.get(
+        action.action_kind,
+        {"expected_outcome": "verified_completion", "required_evidence": ("WORK_LOG",), "min_wait_seconds": 60, "deadline_seconds": 3600},
+    )
+    completed_at = action.completed_at_utc or action.created_at_utc
+    elapsed = (now_utc - completed_at).total_seconds()
+    min_wait = int(rule["min_wait_seconds"])  # type: ignore[arg-type]
+    if elapsed < min_wait:
+        return {
+            "outcome": "inconclusive",
+            "reason": "minimum_waiting_period_not_elapsed",
+            "wait_remaining_seconds": int(min_wait - elapsed),
+        }
+
+    ok, detail_msg, _ver_rec = run_recovery_verification(
+        db,
+        case_id=case.id,
+        actor=ActorContext("Production Line Supervisor", "Followthrough Verifier", case.plant_id, is_synthetic_role_switch=case.is_synthetic),
+        now_utc=now_utc,
+        plant_id=case.plant_id,
+    )
+    if ok:
+        record_action_track_event(db, plant_id=case.plant_id, agent_name="Verifier", action_kind=action.action_kind, event="verified_success")
+        return {"outcome": "verified", "detail": detail_msg, "rule": rule}
+
+    record_action_track_event(db, plant_id=case.plant_id, agent_name="Verifier", action_kind=action.action_kind, event="verified_failure")
+    demote_on_failure_or_violation(
+        db,
+        plant_id=case.plant_id,
+        action_kind=action.action_kind,
+        reason=f"Verification failed on {case.case_code}: {detail_msg}",
+    )
+    case.next_investigation = f"Reopened after verification failure on {action.action_code}: {detail_msg}"
+    return {"outcome": "failed", "detail": detail_msg, "reopened_investigation": True}
+

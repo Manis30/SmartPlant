@@ -26,6 +26,7 @@ from app.services.followthrough import run_followthrough_sweep
 from app.services.notification_delivery import deliver_notification_batch
 from app.services.cmms_delivery import deliver_cmms_work_request_batch
 from app.services.opcua_collector import poll_one_due_opcua_connector
+from app.services.proactive_workflows import run_proactive_workflows_sweep
 
 logger = logging.getLogger("smartplant.worker")
 
@@ -246,6 +247,9 @@ def run_worker(*, once: bool = False) -> int:
                         swept_plants = run_followthrough_sweep()
                         if swept_plants:
                             logger.info("Follow-through sweep completed (plants=%d).", swept_plants)
+                        with SessionLocal() as brief_db:
+                            run_proactive_workflows_sweep(brief_db)
+                            brief_db.commit()
                         last_followthrough_monotonic = now_mono
                     except Exception as exc:
                         last_error_cat = type(exc).__name__

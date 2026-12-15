@@ -78,8 +78,9 @@ from app.services.agents.workforce_agent import (
     current_shift_for_time,
     evaluate_workforce_candidates,
 )
-from app.services.config_service import get_num_config, get_plant, get_threshold_map
+from app.services.config_service import get_num_config, get_plant, get_threshold_map, valid_numeric_config
 from app.services.agents.ehs_agent import PERMIT_STATUS_MAX_AGE_SECONDS
+from app.services.ehs_assurance import classify_report, reinspection_allows_clearance
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     EventKeyConflict,
@@ -1292,6 +1293,8 @@ def workforce_analytics(
         page_size=page_size,
         reference_now_utc=now,
     )
+    if result.get("status") == "disabled":
+        return result
     active_employees = db.scalars(
         select(Employee).where(Employee.plant_id == plant_id, Employee.is_active.is_(True))
     ).all()
@@ -1487,6 +1490,7 @@ def list_ehs_incidents(
                 "zone_id": r.zone_id,
                 "line_id": r.line_id,
                 "incident_type": r.incident_type,
+                "report_classification": classify_report(r.incident_type, r.description),
                 "severity": r.severity,
                 "description": r.description,
                 "emergency_procedure_ref": r.emergency_procedure_ref,
@@ -1532,6 +1536,11 @@ def list_permit_statuses(
                 "status": row.status,
                 "source_reference": row.source_reference,
                 "source_updated_local": to_plant_local_iso(row.source_updated_at_utc, plant.timezone),
+                "expires_at_utc": row.expires_at_utc.isoformat() if row.expires_at_utc else None,
+                "expiry_elapsed": ensure_utc(row.expires_at_utc) <= now if row.expires_at_utc else None,
+                "asset_id": row.asset_id,
+                "loto_state": row.loto_state,
+                "loto_observed_at_utc": row.loto_observed_at_utc.isoformat() if row.loto_observed_at_utc else None,
                 "received_local": to_plant_local_iso(row.received_at_utc, plant.timezone),
                 "fresh": -30 <= (now - ensure_utc(row.source_updated_at_utc)).total_seconds() <= 300,
                 "is_synthetic": row.is_synthetic,
@@ -1851,6 +1860,19 @@ def clear_ehs_incident(
         or body.capa_reference.strip().casefold() not in (reinspection.description or "").casefold()
     ):
         raise HTTPException(status_code=409, detail="Reinspection reference must identify good-quality, live work evidence attached to this completed action.")
+    if not inc.is_synthetic:
+        setting = get_threshold_map(db, plant_id).get("ehs_reinspection_max_age_seconds")
+        max_age = setting.value_num if setting else None
+        if max_age is None or not valid_numeric_config("ehs_reinspection_max_age_seconds", max_age):
+            raise HTTPException(status_code=409, detail="Configure the live EHS reinspection freshness limit.")
+        if not reinspection_allows_clearance(
+            db, incident=inc, action=action, work_evidence_id=body.reinspection_reference,
+            now_utc=utcnow(), max_age_seconds=max_age,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Live clearance requires a current passed reinspection citing the same completed CAPA evidence.",
+            )
     permit_scope = [PermitToWorkStatus.case_id == inc.case_id, PermitToWorkStatus.zone_id == inc.zone_id]
     if inc.line_id:
         permit_scope.append(PermitToWorkStatus.line_id == inc.line_id)

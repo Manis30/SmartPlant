@@ -52,6 +52,7 @@ class PlantActionPolicy(Base):
     plant_id: Mapped[str] = mapped_column(ForeignKey("plants.id"), nullable=False, index=True)
     action_kind: Mapped[str] = mapped_column(String(64), nullable=False)
     tier: Mapped[int] = mapped_column(Integer, nullable=False)
+    autonomy_mode: Mapped[str] = mapped_column(String(24), default="supervised", nullable=False)
     approver_roles: Mapped[list[str]] = mapped_column(JSONB, default=list)
     executor_roles: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     undo_window_seconds: Mapped[int] = mapped_column(Integer, default=0)

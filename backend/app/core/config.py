@@ -45,8 +45,12 @@ class Settings(BaseSettings):
         alias="DOMO_MODEL",
     )
     domo_timeout_seconds: float = Field(default=12.0, alias="DOMO_TIMEOUT_SECONDS")
-    domo_max_retries: int = Field(default=2, alias="DOMO_MAX_RETRIES")
-    domo_max_tokens: int = Field(default=600, alias="DOMO_MAX_TOKENS")
+    domo_max_retries: int = Field(default=2, ge=0, le=3, alias="DOMO_MAX_RETRIES")
+    domo_max_tokens: int = Field(default=600, ge=1, le=8192, alias="DOMO_MAX_TOKENS")
+    domo_use_chat_messages: bool = Field(default=False, alias="DOMO_USE_CHAT_MESSAGES")
+    domo_use_embeddings: bool = Field(default=False, alias="DOMO_USE_EMBEDDINGS")
+    domo_plant_daily_token_budget: int = Field(default=250_000, ge=0, le=10**12, alias="DOMO_PLANT_DAILY_TOKEN_BUDGET")
+    domo_case_daily_token_budget: int = Field(default=30_000, ge=0, le=10**12, alias="DOMO_CASE_DAILY_TOKEN_BUDGET")
 
     cors_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173",

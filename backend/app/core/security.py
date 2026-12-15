@@ -53,6 +53,11 @@ LEGACY_ROLE_ALIASES = {
     "Workforce Manager": "Workforce Coordinator",
     "Department Manager": "Production Line Supervisor",
     "Plant Head": "Plant Manager",
+    "Plant Admin / Technical Manager": "Plant Manager",
+    "Plant Admin": "Plant Manager",
+    "Technical Manager": "Plant Manager",
+    "HR / Workforce Coordinator": "Workforce Coordinator",
+    "Plant / Line Supervisor": "Production Line Supervisor",
 }
 
 

@@ -121,16 +121,15 @@ def evaluate_workforce_candidates(
     """
     tmap = get_threshold_map(db, plant_id)
     plant = get_plant(db, plant_id)
-    if not plant.is_synthetic and not plant.employee_analytics_enabled:
-        return {"status": "disabled", "reason": "Employee analytics is disabled for this live plant by privacy policy.", "plant_id": plant_id, "items": []}
     max_ot_week = get_num_config(tmap, "max_overtime_per_week", 20.0)
     ot_shift_len = get_num_config(tmap, "overtime_shift_length", 8.0)
     min_rest_h = get_num_config(tmap, "workforce_rest_hours", 11.0)
     ot_rate = plant.overtime_hourly_rate
 
-    employee_filters = [Employee.plant_id == plant_id, Employee.is_active.is_(True)]
-    if not plant.is_synthetic:
-        employee_filters.append(Employee.is_synthetic.is_(False))
+    employee_filters = [
+        Employee.plant_id == plant_id, Employee.is_active.is_(True),
+        Employee.is_synthetic.is_(plant.is_synthetic),
+    ]
     employees = db.scalars(select(Employee).where(*employee_filters)).all()
     now = utcnow()
     required_skill = canonical_skill_code(required_skill)
@@ -198,6 +197,12 @@ def evaluate_workforce_candidates(
                 rest_hours = None
             elif emp.last_shift_end_utc is not None:
                 rest_hours = (now - ensure_utc(emp.last_shift_end_utc)).total_seconds() / 3600
+            elif rest_hours is None or not math.isfinite(rest_hours):
+                excl.append("Missing or invalid rest observation")
+                rest_hours = None
+            if emp.ot_week_hours is None or not math.isfinite(emp.ot_week_hours) or not 0 <= emp.ot_week_hours <= 168:
+                excl.append("Missing or invalid weekly overtime total")
+                evidence_current = False
         if rest_hours is not None and rest_hours < min_rest_h:
             excl.append(f"Rest-hour rule violation: {rest_hours:.1f}h < {min_rest_h:.0f}h minimum")
 
@@ -369,6 +374,8 @@ def compute_workforce_analytics(
     plant-local timezone boundaries, explicit attrition denominators, and stable pagination.
     """
     plant = get_plant(db, plant_id)
+    if not plant.is_synthetic and not plant.employee_analytics_enabled:
+        return {"status": "disabled", "reason": "Employee analytics is disabled for this live plant by privacy policy.", "plant_id": plant_id, "items": []}
     tmap = get_threshold_map(db, plant_id)
     default_min_per_line = int(round(get_num_config(tmap, "min_operators_per_line", 4.0)))
     start_utc, end_excl_utc, eff_start_date, eff_end_date = _resolve_plant_window_utc(
@@ -1609,3 +1616,138 @@ def verify_workforce_coverage_recovery(
         else f"Staffing requirements remain unmet: {'; '.join(reasons)}."
     )
     return all_ok, checks, expl
+
+
+def load_compliance_workforce_limits(
+    db: Session,
+    *,
+    plant_id: str,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """Load reviewed compliance limits for working hours, rest periods, and overtime without inventing legal values."""
+    from app.services.compliance_service import SUPPORT_NOT_CERTIFY_NOTICE, get_active_reviewed_rule
+
+    out: dict[str, Any] = {"support_statement": SUPPORT_NOT_CERTIFY_NOTICE, "rules": {}, "needs_review": []}
+    for cat in ("working_hours", "rest_period", "overtime_cap"):
+        rule, has_draft = get_active_reviewed_rule(db, plant_id=plant_id, category=cat, now_utc=now_utc)
+        if rule is not None:
+            out["rules"][cat] = {
+                "rule_code": rule.rule_code,
+                "parameters": rule.parameters,
+                "source_ref": rule.source_ref,
+                "status": rule.status,
+            }
+        elif has_draft:
+            out["needs_review"].append(cat)
+    return out
+
+
+def compute_absence_risk_baseline(
+    db: Session,
+    *,
+    plant_id: str,
+    shift_id: str | None = None,
+    lookback_days: int = 30,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Explainable rolling absence-rate baseline per shift/line using zero demographic features."""
+    plant = get_plant(db, plant_id)
+    now = ensure_utc(now_utc or utcnow())
+    if not plant.is_synthetic and not plant.employee_analytics_enabled:
+        return {
+            "plant_id": plant_id,
+            "supported": False,
+            "reason": "employee_analytics_disabled_by_privacy_policy",
+            "is_synthetic": plant.is_synthetic,
+        }
+    window_start = now - timedelta(days=max(7, min(90, lookback_days)))
+    filters = [
+        WorkforceAbsenceRecord.plant_id == plant_id,
+        WorkforceAbsenceRecord.is_synthetic.is_(plant.is_synthetic),
+        WorkforceAbsenceRecord.absence_date >= window_start.astimezone(ZoneInfo(plant.timezone)).date(),
+    ]
+    if shift_id:
+        filters.append(WorkforceAbsenceRecord.shift_id == shift_id)
+    rows = db.scalars(select(WorkforceAbsenceRecord).where(*filters)).all()
+    unplanned = sum(1 for r in rows if not r.planned)
+    planned = len(rows) - unplanned
+    active_count = int(
+        db.scalar(
+            select(func.count(Employee.id)).where(
+                Employee.plant_id == plant_id,
+                Employee.is_active.is_(True),
+                Employee.is_synthetic.is_(plant.is_synthetic),
+            )
+        ) or 0
+    )
+    denom = max(1, active_count * max(1, lookback_days))
+    rate_pct = round((unplanned / denom) * 100.0, 3)
+    return {
+        "plant_id": plant_id,
+        "supported": True,
+        "shift_id": shift_id,
+        "lookback_days": lookback_days,
+        "planned_absences": planned,
+        "unplanned_absences": unplanned,
+        "active_headcount": active_count,
+        "unplanned_absence_rate_pct": rate_pct,
+        "features_used": ["shift_id", "absence_date", "planned_flag", "active_headcount"],
+        "demographics_excluded": True,
+        "is_synthetic": plant.is_synthetic,
+    }
+
+
+def build_pseudonymous_handover_summary(
+    db: Session,
+    *,
+    plant_id: str,
+    from_shift: str,
+    to_shift: str,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a pseudonymous shift-handover summary (employee IDs only; no names or demographics)."""
+    plant = get_plant(db, plant_id)
+    now = ensure_utc(now_utc or utcnow())
+    if not plant.is_synthetic and not plant.employee_analytics_enabled:
+        return {
+            "plant_id": plant_id,
+            "supported": False,
+            "reason": "employee_analytics_disabled_by_privacy_policy",
+            "is_synthetic": plant.is_synthetic,
+        }
+    open_cases = db.scalars(
+        select(IncidentCase).where(
+            IncidentCase.plant_id == plant_id,
+            IncidentCase.status != "Closed",
+            IncidentCase.is_synthetic.is_(plant.is_synthetic),
+        ).order_by(desc(IncidentCase.priority_score)).limit(10)
+    ).all()
+    on_shift = db.scalars(
+        select(Employee).where(
+            Employee.plant_id == plant_id,
+            Employee.shift_id == to_shift,
+            Employee.is_active.is_(True),
+            Employee.is_synthetic.is_(plant.is_synthetic),
+        ).order_by(Employee.id).limit(20)
+    ).all()
+    pseudonymous_crew = [
+        {"person_id": e.id, "line_id": e.line_id, "availability": e.availability, "ot_week_hours": e.ot_week_hours}
+        for e in on_shift
+    ]
+    deterministic_summary = (
+        f"Handover {from_shift}->{to_shift} ({plant.id}): "
+        f"{len(open_cases)} open cases, {len(pseudonymous_crew)} rostered crew IDs on target shift."
+    )
+    return {
+        "plant_id": plant.id,
+        "supported": True,
+        "from_shift": from_shift,
+        "to_shift": to_shift,
+        "generated_at_utc": now.isoformat(),
+        "open_case_codes": [c.case_code for c in open_cases],
+        "pseudonymous_crew": pseudonymous_crew,
+        "summary": deterministic_summary,
+        "demographics_excluded": True,
+        "is_synthetic": plant.is_synthetic,
+    }
+

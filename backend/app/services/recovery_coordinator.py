@@ -87,7 +87,7 @@ from app.services.config_service import (
 )
 from app.services.audit_chain import GENESIS_HASH, calculate_event_hash
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
-from app.services.domo_client import domo_client
+from app.llm import llm_gateway
 from app.services.event_bus import live_bus
 from app.services.impact_ledger import recalculate_case_impact_ledger
 from app.services.data_readiness import LIVE_WORKFORCE_ROSTER_MAX_AGE_SECONDS
@@ -476,7 +476,7 @@ def compute_priority_rank(
     max_urgency_weight: float,
     est_downtime_min: int,
     est_cost_exposure: float | None,
-    confidence: float,
+    confidence: float | None,
     sources: list[str],
 ) -> tuple[float, str, dict[str, Any]]:
     """
@@ -502,7 +502,7 @@ def compute_priority_rank(
     # Normalize exposure against plant-local overtime capacity instead of assuming a currency.
     cost_ref = max(1.0, (plant.overtime_hourly_rate or 1.0) * 200.0)
     cost_sub = min(100.0, (est_cost_exposure / cost_ref) * 100.0) if est_cost_exposure is not None else 0.0
-    conf_sub = round(max(0.0, min(1.0, confidence)) * 100.0, 1)
+    conf_sub = round(max(0.0, min(1.0, confidence or 0.0)) * 100.0, 1)
 
     total = round(
         w.get("safety", 0.25) * safety_sub
@@ -557,7 +557,10 @@ def compute_priority_rank(
                 "weight": w.get("confidence", 0.08),
                 "raw_score": round(conf_sub, 1),
                 "weighted": round(w.get("confidence", 0.08) * conf_sub, 1),
-                "reason": f"{conf_sub:.0f}% deterministic rule & telemetry confidence",
+                "reason": (
+                    "Confidence unavailable"
+                    if confidence is None else f"{conf_sub:.0f}% deterministic confidence score"
+                ),
             },
         ],
         "sources": sources,
@@ -750,6 +753,22 @@ def _validate_recommendations(raw_recs: list[dict[str, Any]]) -> list[dict[str, 
                 raise ValueError(f"Unknown restricted_action_type '{rec.restricted_action_type}' on '{rec.id}'.")
         validated.append(rec.model_dump())
     return validated
+
+
+def _roster_import_is_current(db: Session, plant: Plant, max_age_seconds: float) -> bool:
+    if plant.is_synthetic:
+        return True
+    if max_age_seconds <= 0:
+        return False
+    imported_at = db.scalar(
+        select(func.max(AuditEvent.created_at_utc)).where(
+            AuditEvent.plant_id == plant.id,
+            AuditEvent.kind == "workforce_roster_import",
+        )
+    )
+    return imported_at is not None and (
+        0 <= (ensure_utc(utcnow()) - ensure_utc(imported_at)).total_seconds() <= max_age_seconds
+    )
 
 
 def _rank_and_persist_case_recovery_plan(
@@ -949,7 +968,7 @@ def _create_work_action_once(
     recommendation_id: str | None = None,
     expected_benefit: str | None = None,
     risks_constraints: str | None = None,
-    confidence: float = 0.9,
+    confidence: float | None = 0.9,
     status: str = "Pending Approval",
     auto_executed: bool = False,
     due_utc: datetime | None = None,
@@ -1001,7 +1020,7 @@ def _create_work_action_once(
         recommendation_id=recommendation_id,
         expected_benefit=expected_benefit,
         risks_constraints=risks_constraints,
-        confidence=confidence,
+        confidence=confidence if confidence is not None else 0.0,
         status=status,
         auto_executed=auto_executed,
         due_utc=ensure_utc(due_utc) if due_utc else None,
@@ -1208,10 +1227,27 @@ def _assert_live_action_assignee_eligible(
             raise ValueError("Current workforce eligibility requires an overtime or reassignment approval dependency that this action does not have.")
 
 
+def _assert_live_safety_verdict(
+    db: Session, *, action: WorkAction, case: IncidentCase, now_utc: datetime,
+) -> None:
+    if case.is_synthetic:
+        return
+    from app.agentic.safety_critic import critique_option
+
+    recommendation = next(
+        (row for row in (case.recommendations or []) if row.get("id") == action.recommendation_id), {},
+    )
+    verdict = critique_option(db, case=case, recommendation=recommendation, action=action, now_utc=now_utc)
+    if verdict.status != "feasible":
+        reasons = "; ".join(f"{issue.code}: {issue.message}" for issue in verdict.issues)
+        raise ValueError(f"Safety review {verdict.status}. {reasons}")
+
+
 def _enrich_case_narrative_background(
     *,
     case_id: str,
     plant_id: str,
+    is_synthetic: bool,
     parent_run_id: str,
     source_event_id: str | None,
     evidence_context: dict[str, Any],
@@ -1222,7 +1258,10 @@ def _enrich_case_narrative_background(
     Only updates narrative prose on success; deterministic rules/actions remain untouched.
     """
     started_utc = utcnow()
-    nar = domo_client.generate_advisory_text(
+    nar = llm_gateway.generate_advisory_text(
+        plant_id=plant_id,
+        case_id=case_id,
+        is_synthetic=is_synthetic,
         purpose="Incident plan wording",
         system_prompt="You are an advisory manufacturing operations assistant. Summarize only the provided evidence in 2-3 concise sentences. Do not invent numbers.",
         evidence_context=evidence_context,
@@ -1277,6 +1316,7 @@ def _schedule_case_narrative_enrichment(
     *,
     case_id: str,
     plant_id: str,
+    is_synthetic: bool,
     parent_run_id: str,
     source_event_id: str | None,
     evidence_context: dict[str, Any],
@@ -1289,6 +1329,7 @@ def _schedule_case_narrative_enrichment(
         kwargs={
             "case_id": case_id,
             "plant_id": plant_id,
+            "is_synthetic": is_synthetic,
             "parent_run_id": parent_run_id,
             "source_event_id": source_event_id,
             "evidence_context": evidence_context,
@@ -1803,7 +1844,7 @@ def _process_utility_sensor_event_core(
                     confidence=derive_confidence(
                         [{"measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown"}],
                         is_synthetic=plant.is_synthetic,
-                    )[0],
+                    )[0] or 0.0,
                     evidence_ids=[ev_meter.evidence_code],
                     metrics={
                         "source_event_id": src_ev.id,
@@ -1837,7 +1878,7 @@ def _process_utility_sensor_event_core(
                 confidence=derive_confidence(
                     [{"measured": bool(chosen_cand and roster_fresh), "quality": "good" if roster_fresh else "stale"}],
                     is_synthetic=plant.is_synthetic,
-                )[0],
+                )[0] or 0.0,
                 evidence_ids=[ev_roster.evidence_code],
                 metrics={
                     "source_event_id": src_ev.id,
@@ -2311,7 +2352,7 @@ def _process_utility_sensor_event_core(
                 confidence=derive_confidence(
                     [{"measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown"}],
                     is_synthetic=plant.is_synthetic,
-                )[0],
+                )[0] or 0.0,
                 evidence_ids=[ev_meter.evidence_code],
                 metrics={"supported": energy_assess.supported, "est_kwh": energy_assess.est_kwh, "est_cost": energy_assess.est_cost, "confidence_basis": derive_confidence([{ "measured": energy_assess.supported, "quality": "good" if energy_assess.supported else "unknown" }], is_synthetic=plant.is_synthetic)[1]},
                 is_deterministic=True,
@@ -2375,7 +2416,7 @@ def _process_utility_sensor_event_core(
                 confidence=derive_confidence(
                     [{"measured": bool(chosen_cand), "quality": "good" if chosen_cand else "unknown"}],
                     is_synthetic=plant.is_synthetic,
-                )[0],
+                )[0] or 0.0,
                 evidence_ids=[ev_wf.evidence_code],
                 metrics={"eligible_count": len(eligible_cands), "excluded_count": len(excluded_cands), "chosen": chosen_cand.employee_id if chosen_cand else None, "confidence_basis": derive_confidence([{ "measured": bool(chosen_cand), "quality": "good" if chosen_cand else "unknown" }], is_synthetic=plant.is_synthetic)[1]},
                 is_deterministic=True,
@@ -2410,6 +2451,7 @@ def _process_utility_sensor_event_core(
             "allowed_auto_action": False,
         }
     ]
+    roster_fresh = _roster_import_is_current(db, plant, get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
     if chosen_cand and chosen_cand.requires_approval:
         recs.append(
             {
@@ -2503,7 +2545,7 @@ def _process_utility_sensor_event_core(
             expected_benefit=f"Provides eligible {req_skill} coverage",
             risks_constraints="Requires human approval for overtime/reassignment",
             confidence=derive_confidence(
-                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                [{"measured": roster_fresh, "quality": "good" if roster_fresh else "stale"}],
                 is_synthetic=src_ev.is_synthetic,
             )[0],
             status="Pending Approval",
@@ -2665,6 +2707,7 @@ def _process_utility_sensor_event_core(
     _schedule_case_narrative_enrichment(
         case_id=case.id,
         plant_id=resolved_plant_id,
+        is_synthetic=case.is_synthetic,
         parent_run_id=coord_run.id,
         source_event_id=src_ev.id,
         evidence_context=narrative_ctx,
@@ -3699,7 +3742,7 @@ def _process_workforce_absence_event_core(
                     f"({staffing_risk.get('risk_score')}/100); {len(eligible)} current candidate(s) eligible."
                 ),
                 severity="High" if staffing_risk.get("risk_level") == "high" else "Medium",
-                confidence=recommendation["confidence"],
+                confidence=recommendation["confidence"] if recommendation["confidence"] is not None else 0.0,
                 evidence_ids=[ev_roster.evidence_code],
                 metrics={
                     "source_event_id": src_ev.id,
@@ -3918,6 +3961,7 @@ def _process_workforce_absence_event_core(
     )
     rec_id = f"REC-{case_code}-1"
     restricted_type = (chosen.restricted_action_type or "reassignment") if chosen else "reassignment"
+    roster_fresh = _roster_import_is_current(db, plant, get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
     case.recommendations = _validate_recommendations([
         {
             "id": rec_id,
@@ -5532,6 +5576,7 @@ def _process_workforce_change_event_core(
 
     rec_list: list[dict[str, Any]] = []
     rec_id_1 = f"REC-{case_code}-1"
+    roster_fresh = _roster_import_is_current(db, plant, get_num_config(tmap, "workforce_roster_max_age_seconds", 0))
     if chosen is not None:
         restricted_type = chosen.restricted_action_type or "reassignment"
         rec_list.append(
@@ -5963,10 +6008,7 @@ def _open_ehs_human_case_core(
         max_urgency_weight=1.5,
         est_downtime_min=30 if severity == "Critical" else 10,
         est_cost_exposure=est_cost if severity == "Critical" else est_cost * 0.25,
-        confidence=derive_confidence(
-            [{"measured": bool(ev.evidence_code), "quality": "good"}],
-            is_synthetic=src_ev.is_synthetic,
-        )[0],
+        confidence=None,
         sources=[f"Human EHS report ({actor.role})", f"Zone {zone_id} ({zone.name})"],
     )
 
@@ -5987,10 +6029,7 @@ def _open_ehs_human_case_core(
             priority_score=prio_score,
             priority_rank_label=prio_label,
             priority_breakdown=prio_breakdown,
-            confidence=derive_confidence(
-                [{"measured": bool(ev.evidence_code), "quality": "good"}],
-                is_synthetic=src_ev.is_synthetic,
-            )[0],
+            confidence=0.0,
             business_impact={
                 "currency_code": plant.currency_code,
                 "currency_symbol": sym,
@@ -6017,7 +6056,6 @@ def _open_ehs_human_case_core(
         if severity == "Critical":
             case.severity = "Critical"
             case.is_emergency = True
-        case.confidence = max(case.confidence or 0.0, 0.95)
     db.flush()
     if src_ev:
         _link_case_source_event(case, src_ev)
@@ -6045,10 +6083,7 @@ def _open_ehs_human_case_core(
             "title": f"Clear hazard & complete CAPA for {inc.ehs_code} ({zone.name})",
             "reason": f"Human-reported {incident_type} ({severity}): {description}",
             "evidence_ids": [ev.evidence_code],
-            "confidence": derive_confidence(
-                [{"measured": bool(ev.evidence_code), "quality": "good"}],
-                is_synthetic=src_ev.is_synthetic,
-            )[0],
+            "confidence": None,
             "expected_benefit": "Mitigates worker safety risk and closes statutory CAPA with verification evidence",
             "risks_constraints": f"Must follow {inc.emergency_procedure_ref}; certified fire/emergency procedures remain authoritative.",
             "owner_role": "Production Line Supervisor",
@@ -6078,18 +6113,12 @@ def _open_ehs_human_case_core(
             title=f"{inc.ehs_code}: {incident_type}",
             summary=f"{description}. Certified procedure authoritative: {inc.emergency_procedure_ref}.",
             severity=severity,
-            confidence=derive_confidence(
-                [{"measured": bool(ev.evidence_code), "quality": "good"}],
-                is_synthetic=src_ev.is_synthetic,
-            )[0],
+            confidence=0.0,
             evidence_ids=[ev.evidence_code],
             metrics={
                 "zone_id": zone_id,
                 "capa_status": inc.capa_status,
-                "confidence_basis": derive_confidence(
-                    [{"measured": bool(ev.evidence_code), "quality": "good"}],
-                    is_synthetic=src_ev.is_synthetic,
-                )[1],
+                "confidence_basis": "reported_unverified",
             },
             is_deterministic=True,
             created_at_utc=ensure_utc(now_utc),
@@ -6111,10 +6140,7 @@ def _open_ehs_human_case_core(
         recommendation_id=rec_id,
         expected_benefit=ehs_recommendation[0]["expected_benefit"],
         risks_constraints=ehs_recommendation[0]["risks_constraints"],
-        confidence=derive_confidence(
-            [{"measured": bool(ev.evidence_code), "quality": "good"}],
-            is_synthetic=src_ev.is_synthetic,
-        )[0],
+        confidence=ehs_recommendation[0]["confidence"],
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,
@@ -6692,8 +6718,6 @@ def decide_approval(
             and approved_action.requested_by_subject == actor.subject):
         raise ValueError("The action requester cannot approve their own request.")
 
-    _assert_live_action_assignee_eligible(db, action=approved_action, case=case, now_utc=now_utc)
-
     policy = get_action_policy(db, case.plant_id, appr.restricted_action_type)
     if not policy or not policy.approver_roles or policy.tier < 2:
         raise ValueError("Current restricted-action policy is missing or does not require human approval.")
@@ -6706,6 +6730,7 @@ def decide_approval(
     mgr_sla_s = int(get_num_config(tmap, "sla_manager_approval", 1800.0))
 
     if decision == "approve":
+        _assert_live_safety_verdict(db, action=approved_action, case=case, now_utc=utcnow())
         appr.status = "Approved"
         appr.decided_by_role = actor.role
         appr.decided_by_name = actor.actor_name
@@ -6950,7 +6975,7 @@ def record_work_action(
             return action
         if action.status != "Assigned":
             raise ValueError(f"Cannot start action in status '{action.status}'")
-        _assert_live_action_assignee_eligible(db, action=action, case=case, now_utc=now_utc)
+        _assert_live_safety_verdict(db, action=action, case=case, now_utc=utcnow())
         action.status = "In Progress"
         action.started_at_utc = action.started_at_utc or ensure_utc(now_utc)
         action.started_by_issuer = actor.issuer
@@ -7131,6 +7156,14 @@ def _run_recovery_verification_core(
 
     if case.status == "Closed":
         return {"status": "Closed", "duplicate": True, "case_id": case.id}
+    from app.detection.telemetry import telemetry_verification_blockers
+
+    blockers = telemetry_verification_blockers(db, case=case, now_utc=utcnow())
+    if blockers:
+        return {
+            "status": case.status, "case_id": case.id, "deferred": "sentinel_recovery_unverified",
+            "blocking_checks": blockers,
+        }
     run_started_utc = run_started_utc or utcnow()
     live = not case.is_synthetic
     tmap = get_threshold_map(db, case.plant_id)
@@ -8039,22 +8072,24 @@ def _generate_shift_handover_core(
 
     open_cases = db.scalars(
         select(IncidentCase)
-        .where(IncidentCase.plant_id == plant_id, IncidentCase.status != "Closed")
+        .where(
+            IncidentCase.plant_id == plant_id,
+            IncidentCase.is_synthetic.is_(plant.is_synthetic),
+            IncidentCase.status != "Closed",
+        )
         .order_by(desc(IncidentCase.priority_score))
     ).all()
-    all_plant_case_ids = [c.id for c in db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()]
-    pending_mvs = (
-        db.scalars(
-            select(EnergyBaselineMv).where(
-                EnergyBaselineMv.case_id.in_(all_plant_case_ids),
-                EnergyBaselineMv.status != "Verified",
-            )
-        ).all()
-        if all_plant_case_ids
-        else []
-    )
+    pending_mvs = db.scalars(select(EnergyBaselineMv).join(IncidentCase).where(
+        IncidentCase.plant_id == plant_id,
+        IncidentCase.is_synthetic.is_(plant.is_synthetic),
+        EnergyBaselineMv.status != "Verified",
+    )).all()
     open_ehs = db.scalars(
-        select(EhsIncident).where(EhsIncident.plant_id == plant_id, EhsIncident.hazard_cleared == False)  # noqa: E712
+        select(EhsIncident).where(
+            EhsIncident.plant_id == plant_id,
+            EhsIncident.is_synthetic.is_(plant.is_synthetic),
+            EhsIncident.hazard_cleared.is_(False),
+        )
     ).all()
 
     unresolved_payload = []
@@ -8120,11 +8155,15 @@ def _generate_shift_handover_core(
         f"{len(open_ehs)} open EHS CAPA item(s). "
         + (f"Top priority: {unresolved_payload[0]['case_code']} ({unresolved_payload[0]['next_action']})." if unresolved_payload else "No open incidents.")
     )
-    nar = domo_client.generate_advisory_text(
+    nar = llm_gateway.generate_advisory_text(
+        plant_id=plant_id,
+        case_id=None,
+        is_synthetic=plant.is_synthetic,
         purpose="Shift handover draft",
-        system_prompt="Draft a concise shift handover note from these authoritative synthetic facts. Keep unresolved items, owners, and next actions clear.",
+        system_prompt="Draft a concise shift handover from the provided structured facts. Respect the supplied data provenance.",
         evidence_context={
             "plant_id": plant_id,
+            "is_synthetic": plant.is_synthetic,
             "from_shift": cur_sh,
             "to_shift": next_sh,
             "readiness_score": score,

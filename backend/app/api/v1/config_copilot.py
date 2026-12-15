@@ -36,7 +36,7 @@ from app.schemas.api import (
 )
 from app.services.agent_observability import record_agent_run, record_failed_agent_run_isolated
 from app.services.config_service import CONFIG_KEYS, valid_numeric_config
-from app.services.domo_client import domo_client
+from app.llm import llm_gateway
 from app.services.recovery_coordinator import log_audit
 
 router = APIRouter()
@@ -573,7 +573,10 @@ def copilot_chat(
         )
     )
     try:
-        nar = domo_client.generate_advisory_text(
+        nar = llm_gateway.generate_advisory_text(
+            plant_id=plant_id,
+            case_id=case.id if case else None,
+            is_synthetic=case.is_synthetic if case else False,
             purpose="Operator Q&A explanation",
             system_prompt="You are SmartPlant AI's advisory copilot. Answer strictly from the provided plant context and respect its synthetic/live provenance. Never claim live PLC writes or unverified ROI.",
             evidence_context=ctx,
@@ -619,7 +622,10 @@ def copilot_chat(
             citations=[case.case_code] if case else [],
         )
     )
-    has_model_error = bool(nar.fallback_used and nar.failure_category and nar.failure_category != "domo_not_configured")
+    has_model_error = bool(
+        nar.fallback_used and nar.failure_category
+        and nar.failure_category not in {"domo_not_configured", "unstructured_input_withheld"}
+    )
     record_agent_run(
         db,
         plant_id=plant_id,

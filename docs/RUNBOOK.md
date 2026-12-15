@@ -48,3 +48,21 @@ The DBA must verify `rolsuper`, `rolbypassrls`, table ownership, grants, default
 ## 10. Incident escalation
 
 Escalate safety incidents to the plant EHS authority immediately. Escalate database isolation failures to the DBA and stop live evaluation. Escalate repeated worker failures, dead-letter growth, or stale verification windows to the platform owner. Preserve source IDs, case IDs, timestamps, error categories, and audit records in the incident ticket.
+
+## 11. Domo advisory budgets
+
+Configure `DOMO_PLANT_DAILY_TOKEN_BUDGET` and `DOMO_CASE_DAILY_TOKEN_BUDGET` for the intended use and provider account. Setting either to zero disables calls within its scope. The case limit applies to case-bound operations. The advisory gateway requires the migrated `llm_budget_windows` table when Domo credentials are configured. Budget accounting uses UTC with separate counters for synthetic and live evidence.
+
+The migration graph includes `95f3f1e` as a compatibility predecessor with no schema operations. For upgrades from populated historical databases, verify the older `plants` backfills under the migration owner. The operating-mode, production-source, and workforce-analytics revisions update rows under forced RLS. An unscoped migration owner cannot backfill those rows using the current policy. Validate the upgrade in a disposable copy before deploying.
+
+## 12. Durable case graph
+
+Migration `e917dc627b40` provisions the pinned LangGraph checkpoint tables. Enable `agentic_runtime` with numeric value `1` in the plant's threshold configuration after the migration and with the dedicated `smartplant_worker` login. The worker sets the plant scope before checkpoint access. Alembic owns the schema. Do not run the provider's checkpoint setup separately. When changing LangGraph or the saver version, compare the upstream schema with the repository migration and verify checkpoint compatibility before rollout.
+
+The worker consumes `case_graph` scheduled jobs with the existing retry and lease logic. Checkpoints, traces, and job completion share a transaction. Graph evidence and observation state are read-only projections of the existing case workflow. Inspect case agent traces for the job and node outcomes.
+
+## 13. Autonomy kill switch, compliance review & edge buffer recovery
+
+- **Kill Switch**: Use `POST /api/v1/autonomy/kill-switch` (`Plant Manager` role) with `scope_type` (`plant`, `domain`, or `action_kind`) to halt automatic execution immediately without restarting workers.
+- **Compliance Packs**: Install `india` or `eu` skeletons (`parameters=null`, `status=draft`) and activate each rule via `POST /api/v1/compliance/rules/{rule_code}/review` with reviewed site values and an explicit `source_ref`. Never allow unreviewed defaults in live paths.
+- **Edge Collector & Pilot**: Deploy `edge/collector/` strictly outbound using `X-Service-Token`; disconnected telemetry buffers in local SQLite WAL (`>= 1h`) and flushes with idempotency keys once HTTPS connectivity recovers. Track 30-day shadow evaluation metrics via `GET /api/v1/pilot/report-30d` (see `docs/PILOT_ONBOARDING.md` and `docs/THREAT_MODEL.md`).

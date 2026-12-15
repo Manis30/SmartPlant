@@ -1,0 +1,77 @@
+"""European compliance pack rule skeletons (parameters remain NULL until reviewed with source_ref)."""
+from __future__ import annotations
+
+EU_PACK_SKELETON: tuple[dict[str, str | None], ...] = (
+    {
+        "rule_code": "EU-WORK-HOURS",
+        "category": "working_hours",
+        "scope": "workforce",
+        "title": "EU / national weekly maximum working-hours cap (requires site HR/works-council review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-REST-PERIOD",
+        "category": "rest_period",
+        "scope": "workforce",
+        "title": "EU / national minimum daily and weekly rest period (requires site HR/legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-OVERTIME-CAP",
+        "category": "overtime_cap",
+        "scope": "workforce",
+        "title": "EU / national overtime authorization and ceiling rules (requires site HR/legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-PTW-HIGHRISK",
+        "category": "permit_required_for",
+        "scope": "ehs",
+        "title": "Activities requiring work permit and verified LOTO isolation (requires EHS review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-INSP-INTERVAL",
+        "category": "inspection_interval",
+        "scope": "ehs",
+        "title": "National pressure/machinery periodic inspection interval (requires EHS review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-CERT-VALIDITY",
+        "category": "certification_validity",
+        "scope": "workforce",
+        "title": "Safety/electrical competence certificate validity & renewal window (requires review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-INCIDENT-REPORT",
+        "category": "reporting_deadline",
+        "scope": "ehs",
+        "title": "Workforce & EHS incident internal/external reporting deadline (requires legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-ENERGY-AUDIT",
+        "category": "energy_audit_interval",
+        "scope": "energy",
+        "title": "Energy efficiency audit & metering review cycle (requires site energy lead review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "EU-SCOPE2-EF",
+        "category": "emissions_factor",
+        "scope": "energy",
+        "title": "Contractual/location Scope 2 grid emission factor kgCO2e/kWh (requires cited source)",
+        "parameters": None,
+        "source_ref": None,
+    },
+)

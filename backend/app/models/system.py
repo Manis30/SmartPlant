@@ -1,12 +1,23 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utcnow
 from app.db.base import Base
+
+
+class LlmBudgetWindow(Base):
+    __tablename__ = "llm_budget_windows"
+    __table_args__ = (CheckConstraint("reserved_tokens >= 0", name="ck_llm_budget_reserved_nonnegative"),)
+
+    plant_id: Mapped[str] = mapped_column(String(32), ForeignKey("plants.id", ondelete="CASCADE"), primary_key=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    window_day_utc: Mapped[date] = mapped_column(Date, primary_key=True)
+    reserved_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class AppUser(Base):

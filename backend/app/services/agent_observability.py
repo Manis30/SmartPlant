@@ -213,6 +213,7 @@ def serialize_agent_run(run: AgentExecutionRun, tz: str) -> dict[str, Any]:
         "failure_category": run.failure_category,
         "retry_count": run.retry_count,
         "retry_or_fallback_outcome": run.retry_or_fallback_outcome,
+        "investigation_report": run.investigation_report,
         "summary": run.summary,
         "is_synthetic": run.is_synthetic,
     }

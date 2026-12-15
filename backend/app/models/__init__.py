@@ -1,3 +1,15 @@
+from app.models.ehs_assurance import EhsAssuranceRecord, EhsRiskMatrix
+from app.models.v2_operations import (
+    ActionTrackRecord,
+    AgentRunStep,
+    AutonomyKillSwitch,
+    ComplianceRule,
+    EnergyBaselineModel,
+    EquipmentConditionRecord,
+    KnowledgeChunk,
+    ProactiveBrief,
+    ShadowDecision,
+)
 from app.models.cases import (
     AgentExecutionRun,
     AgentFinding,
@@ -81,6 +93,17 @@ from app.models.workforce_ehs import (
 )
 
 __all__ = [
+    "EhsAssuranceRecord",
+    "EhsRiskMatrix",
+    "ActionTrackRecord",
+    "AgentRunStep",
+    "AutonomyKillSwitch",
+    "ComplianceRule",
+    "EnergyBaselineModel",
+    "EquipmentConditionRecord",
+    "KnowledgeChunk",
+    "ProactiveBrief",
+    "ShadowDecision",
     "AssetSkillRequirement",
     "SkillDefinition",
     "Plant",

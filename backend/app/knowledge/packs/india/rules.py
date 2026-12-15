@@ -1,0 +1,77 @@
+"""India compliance pack rule skeletons (parameters remain NULL until reviewed with source_ref)."""
+from __future__ import annotations
+
+INDIA_PACK_SKELETON: tuple[dict[str, str | None], ...] = (
+    {
+        "rule_code": "IN-WORK-HOURS",
+        "category": "working_hours",
+        "scope": "workforce",
+        "title": "India statutory daily/weekly shift working-hours limit (requires site legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-REST-PERIOD",
+        "category": "rest_period",
+        "scope": "workforce",
+        "title": "India statutory minimum inter-shift rest period (requires site legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-OVERTIME-CAP",
+        "category": "overtime_cap",
+        "scope": "workforce",
+        "title": "India quarterly/weekly overtime ceiling (requires site legal review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-PTW-HOTWORK",
+        "category": "permit_required_for",
+        "scope": "ehs",
+        "title": "Permit-to-work activities requiring pre-start isolation & permit (requires EHS review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-INSP-INTERVAL",
+        "category": "inspection_interval",
+        "scope": "ehs",
+        "title": "Statutory pressure-vessel / electrical / safety inspection interval (requires review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-CERT-VALIDITY",
+        "category": "certification_validity",
+        "scope": "workforce",
+        "title": "High-risk electrical / boiler / LOTO certification validity & renewal lead (requires review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-INCIDENT-REPORT",
+        "category": "reporting_deadline",
+        "scope": "ehs",
+        "title": "Internal & regulatory incident notification deadline policy (requires EHS review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-ENERGY-AUDIT",
+        "category": "energy_audit_interval",
+        "scope": "energy",
+        "title": "Periodic energy audit interval for designated plant equipment (requires review)",
+        "parameters": None,
+        "source_ref": None,
+    },
+    {
+        "rule_code": "IN-SCOPE2-EF",
+        "category": "emissions_factor",
+        "scope": "energy",
+        "title": "Electricity grid Scope 2 emission factor kgCO2e/kWh (requires cited grid baseline)",
+        "parameters": None,
+        "source_ref": None,
+    },
+)

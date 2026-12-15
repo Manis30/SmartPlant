@@ -89,6 +89,7 @@ def find_similar_closed_cases(db: Session, case: IncidentCase, *, timezone: str,
         IncidentCase.plant_id == case.plant_id,
         IncidentCase.id != case.id,
         IncidentCase.status == "Closed",
+        IncidentCase.is_synthetic.is_(case.is_synthetic),
     ]
     match_terms = []
     for asset_id in case.affected_assets or []:
@@ -123,13 +124,14 @@ def find_similar_closed_cases(db: Session, case: IncidentCase, *, timezone: str,
     for score, prior_case, basis in ranked[: max(1, min(10, limit))]:
         evidence = db.scalars(
             select(EvidenceRef)
-            .where(EvidenceRef.case_id == prior_case.id)
+            .where(EvidenceRef.case_id == prior_case.id, EvidenceRef.is_synthetic.is_(case.is_synthetic))
             .order_by(desc(EvidenceRef.captured_at_utc), EvidenceRef.evidence_code)
             .limit(8)
         ).all()
         completed_actions = db.scalars(
             select(WorkAction.action_kind)
-            .where(WorkAction.case_id == prior_case.id, WorkAction.status == "Completed")
+            .where(WorkAction.case_id == prior_case.id, WorkAction.status == "Completed",
+                   WorkAction.is_synthetic.is_(case.is_synthetic))
             .order_by(WorkAction.action_kind)
             .limit(10)
         ).all()

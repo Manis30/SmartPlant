@@ -11,6 +11,15 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## WP-12–WP-18 · Additive SmartPlant AI v2 Endpoints
+
+- **Knowledge & Retrieval**: `POST /api/v1/knowledge/documents` and `GET /api/v1/knowledge/search` ingest versioned text/Markdown/PDF-text documents into `knowledge_chunks` and return plant-scoped passages explicitly flagged `untrusted_data: true`. Requires Plant Manager role for writes.
+- **Compliance Packs**: `POST /api/v1/compliance/packs/{pack}/install` (`india` | `eu`), `GET /api/v1/compliance/rules`, and `POST /api/v1/compliance/rules/{rule_code}/review`. Pack rules remain `status: "draft"` with `parameters: null` until Plant Manager review supplies explicit parameters and a non-empty `source_ref`; responses always include the non-certification notice.
+- **Live Energy Baselines & Scope 2**: `POST /api/v1/energy/baseline-models/fit` stores OLS regression models with $R^2$ and CV-RMSE validity gates; `POST /api/v1/energy/scope2` returns `supported: false` unless a reviewed `emissions_factor` compliance rule exists.
+- **Utilities Condition**: `POST /api/v1/utilities/assets/{asset_id}/condition` computes an asset-class statistical health index and explicitly non-calibrated heuristic time-to-threshold (`calibrated_rul: false`).
+- **Autonomy Console & Kill Switch**: `GET /api/v1/autonomy/console`, `POST /api/v1/autonomy/policies/{action_kind}/mode` (`shadow` | `supervised` | `auto`), and `POST /api/v1/autonomy/kill-switch` (`plant` | `domain` | `action_kind`). Preserves `PlantActionPolicy.tier` semantics; `auto` promotion requires quantitative criteria plus explicit Plant Manager authorization.
+- **Impact Ledger Export & Briefs & Pilot**: `GET /api/v1/impact-ledger/export?format=json|csv` (deduplicated via `double_count_key`), `GET /api/v1/briefs/daily`, `GET /api/v1/briefs/weekly`, `GET /api/v1/compliance/calendar`, `GET /api/v1/cases/{case_id}/graph-steps`, `GET /api/v1/audit/export`, and `GET /api/v1/pilot/report-30d`. All additions are strictly additive and backwards compatible.
+
 ## WP-10 · Case detail, verification and MES ingestion
 
 Case detail adds a nullable `recovery_window` with its status, observation window and evidence checks. A live case may return `Verifying` before `Closed`; treat it as an open case. A repeated check inside the configured interval can return `deferred: verification_rate_limited`. An accepted MES update may include `missing_key` for a verification attempt that needs plant configuration.
@@ -99,3 +108,25 @@ Correlated workforce approval recommendations now use the current roster evidenc
 Equipment-recovery staffing recommendations now use current candidate eligibility and roster freshness confidence.
 Workforce absence deployment recommendations now fail closed when no fresh eligible candidate exists.
 Workforce change alternatives now expose evidence-derived confidence; unfilled gaps remain unavailable rather than receiving a fabricated score.
+
+Recovery recommendations accept JSON `null` for unavailable confidence. Clients should render it as unavailable. Legacy numeric case, action, and finding fields use a zero contribution where mapped from unavailable evidence. An EHS incident report records a `reported_unverified` finding basis.
+
+The existing copilot response contract is unchanged. Free-text operator questions now receive the deterministic response to keep raw operator text local.
+
+The read-only permit feed accepts an optional timezone-aware `expires_at_utc`. Omitting it preserves the last supplied expiry. Explicit null records an unknown deadline. Permit reads expose `expires_at_utc` and nullable `expiry_elapsed`. The worker emits `sentinel_signal` outbox events for permit and certification deadlines, with their corresponding plant-scoped entries in `/api/v1/events/sources`.
+
+The same `sentinel_signal` event carries configured telemetry episode transitions and newly observed source-quality degradation. The event uses a source-event ID for traceability. Equipment, kW, and power factor signals can open or update an advisory case. A case verification response can return `deferred: "sentinel_recovery_unverified"` with source-event IDs and blocking reasons. The route creates no work actions or approvals.
+
+Agent traces add nullable `investigation_report`. When present, it contains case-scoped citations with observed quality and freshness, evidence-supported hypotheses, suggested checks, and missing evidence. Related records and untrusted procedure references are contextual. Earlier runs and non-Investigator traces return null.
+
+`POST /api/v1/optimization/load-shift` evaluates a plant-scoped 15-minute load scenario for an open case. It accepts baseline watts excluding the modeled loads, mandatory load durations and allowed operating windows, fixed starts for critical loads, and the prior billed peak. Optional production-order references constrain the end of each load's run using the order due time. Tariffs and demand constraints come from plant configuration. The response includes the checked schedule, binding constraints or infeasibility reasons, the exact cost fraction in plant currency, input hash, and audit ID. Scenario results are estimated or unavailable. They do not create actions or update plant schedules.
+
+`POST /api/v1/optimization/shift-cover` evaluates skill-specific staffing needs for an open case and the active shift. It returns proposed employee IDs, approval requirements, cost estimates in hundredths of the plant currency, and uncovered headcount. The roster CSV accepts paired optional `recovery_assignable_minutes` and `recovery_capacity_as_of_utc` fields. Live optimization excludes candidates missing a current capacity observation. VMS roster import timestamps each imported vendor's own capacity. The staffing endpoint is available to the Workforce Coordinator and Plant Manager with employee analytics enabled on live plants.
+
+`POST /api/v1/optimization/maintenance-window` evaluates existing `ut_restore` actions for the remainder of the active shift. Submit each action's duration, parts-ready time and source reference, proposed production and crew availability windows, live permit ID, and scenario costs in hundredths of plant currency. The backend checks the assigned crew, task prerequisites, current permit scope and expiry, downstream dependencies, and production-order deadlines. The response includes a checked advisory schedule or blocking reasons and an audit reference. Work actions and CMMS drafts are unchanged.
+
+Permit intake and reads add optional `asset_id`, `loto_state`, and `loto_observed_at_utc`. A new source update without LOTO data clears the prior LOTO observation. Recovery options can include `safety_critic` verdicts with evidence codes and blocking reasons. Live action approval and start may now reject work if scope, evidence, personnel, permits, or LOTO cannot be confirmed. Live physical follow-up requires an active permit tied to the case and asset that covers the action deadline when one is recorded.
+
+Plant Managers can publish a reviewed site matrix with `POST /api/v1/ehs/risk-matrices`. Authorized EHS operations roles can fetch the current version at `GET /api/v1/ehs/risk-matrices/current` and record or list incident reviews at `/api/v1/ehs/incidents/{ehs_id}/reviews`. Reviews cover risk assessments, inspections, and investigations. Case-bound evidence and a permanent review key are required. The list includes related corrective actions and the advisory near-miss label.
+
+Live clearance additionally requires a current passed reinspection that cites the same completed CAPA work evidence supplied to the clearance endpoint. Configure the plant's `ehs_reinspection_max_age_seconds` before live clearance. Synthetic clearance keeps its existing approval and evidence flow.

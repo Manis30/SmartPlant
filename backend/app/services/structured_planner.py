@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.time_utils import ensure_utc, utcnow
 from app.models import IncidentCase, WorkAction
 from app.services.agent_observability import record_agent_run
-from app.services.domo_client import domo_client
+from app.llm import llm_gateway
 from app.services.recovery_coordinator import append_case_event, log_audit
 
 EvidenceCategory = Literal[
@@ -178,7 +178,10 @@ def review_case_plan(
         rationale="Deterministic sequence follows stored action prerequisites. Human review is required before work proceeds.",
         confidence=0.5,
     )
-    generated = domo_client.generate_advisory_text(
+    generated = llm_gateway.generate_advisory_text(
+        plant_id=case.plant_id,
+        case_id=case.id,
+        is_synthetic=case.is_synthetic,
         purpose="Structured case action planning review",
         system_prompt=(
             "You are the SmartPlant case planning agent. Return exactly one JSON object with keys "

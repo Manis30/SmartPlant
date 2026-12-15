@@ -51,6 +51,12 @@ jobs:
       - name: Run backend tests
         working-directory: backend
         run: uv run pytest -q
+      - name: Lint backend
+        working-directory: backend
+        run: uv run ruff check app tests
+      - name: Type-check backend
+        working-directory: backend
+        run: uv run mypy app --ignore-missing-imports
 
   frontend:
     runs-on: ubuntu-latest
