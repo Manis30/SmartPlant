@@ -12,7 +12,7 @@ from app.core.time_utils import ensure_utc, utcnow
 from app.models import IncidentCase, LineStateTransition, Plant, ProductionLine, ProductionOrder, SourceEvent
 from app.schemas.api import ProductionContextEventRequest
 from app.services.agent_observability import record_agent_run
-from app.services.config_service import MissingPlantConfiguration
+from app.services.config_service import MissingPlantConfiguration, get_num_config, get_threshold_map
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
     _check_idempotency_and_record_source,
@@ -59,9 +59,12 @@ def ingest_production_context_event(
 
     occurred_at = ensure_utc(body.source_ts_utc or utcnow())
     received_now = utcnow()
-    if not synthetic_replay and occurred_at > received_now + timedelta(seconds=30):
+    tmap = get_threshold_map(db, plant_id)
+    future_skew = get_num_config(tmap, "ingest_max_future_skew_s", 30.0)
+    max_backfill = get_num_config(tmap, "ingest_max_backfill_s", 86400.0)
+    if not synthetic_replay and occurred_at > received_now + timedelta(seconds=future_skew):
         raise ValueError("source_ts_utc is too far in the future for a production event.")
-    if not synthetic_replay and occurred_at < received_now - timedelta(hours=24):
+    if not synthetic_replay and occurred_at < received_now - timedelta(seconds=max_backfill):
         raise ValueError("Production events older than 24 hours must be backfilled through a controlled data import.")
     source_id = body.source_id
     payload = {

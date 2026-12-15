@@ -76,7 +76,7 @@ from app.services.agents.workforce_agent import (
     current_shift_for_time,
     evaluate_workforce_candidates,
 )
-from app.services.config_service import get_plant
+from app.services.config_service import get_num_config, get_plant, get_threshold_map
 from app.services.agents.ehs_agent import PERMIT_STATUS_MAX_AGE_SECONDS
 from app.services.event_bus import live_bus
 from app.services.recovery_coordinator import (
@@ -198,10 +198,18 @@ def _source_metadata(body: Any, *, fallback_source: str, source_ts_utc, is_synth
     }
 
 
-def _check_source_time(source_time, received_at, *, max_age: timedelta) -> None:
+def _check_source_time(source_time, received_at, *, max_age: timedelta, future_skew: timedelta = timedelta(seconds=30)) -> None:
     elapsed = received_at - ensure_utc(source_time)
-    if elapsed < -timedelta(seconds=30) or elapsed > max_age:
+    if elapsed < -future_skew or elapsed > max_age:
         raise HTTPException(status_code=422, detail="Source timestamp is outside the server delivery window.")
+
+
+def _source_window(db: Session, plant_id: str, domain: str, *, synthetic_age: timedelta) -> tuple[timedelta, timedelta]:
+    tmap = get_threshold_map(db, plant_id)
+    future = get_num_config(tmap, "ingest_max_future_skew_s", 30.0)
+    key = {"utilities": "ingest_max_backfill_utilities_s", "energy": "ingest_max_backfill_energy_s", "panel": "ingest_max_backfill_panel_s"}.get(domain, "ingest_max_backfill_s")
+    age = get_num_config(tmap, key, synthetic_age.total_seconds())
+    return timedelta(seconds=future), timedelta(seconds=age)
 
 
 def _reject_live_feed_to_synthetic_plant(plant, actor: ActorContext) -> None:
@@ -891,6 +899,8 @@ def inject_utility_event(
     if not tag or tag.plant_id != plant_id:
         raise HTTPException(status_code=404, detail=f"Sensor '{body.sensor_id}' not found for plant {plant_id}")
     plant = get_plant(db, plant_id)
+    if not plant.is_synthetic and body.age_offset_s != 0:
+        raise HTTPException(status_code=422, detail="age_offset_s is available only for synthetic scenarios.")
     received_at = utcnow()
     if not plant.is_synthetic and (body.source_ts_utc is None or not body.idempotency_key):
         raise HTTPException(status_code=422, detail="Live utility intake requires source_ts_utc and idempotency_key.")
@@ -916,8 +926,9 @@ def inject_utility_event(
             return _conflict_job_response(queued, plant.timezone)
         return _accepted_job_response(queued, plant.timezone, created=False)
     if body.source_ts_utc is not None:
-        _check_source_time(now, received_at, max_age=timedelta(hours=24))
-        _check_source_time(ev_ts, received_at, max_age=timedelta(hours=24))
+        future_skew, max_age = _source_window(db, plant_id, "utilities", synthetic_age=timedelta(hours=24))
+        _check_source_time(now, received_at, max_age=max_age, future_skew=future_skew)
+        _check_source_time(ev_ts, received_at, max_age=max_age, future_skew=future_skew)
     if async_mode:
         job, created, is_conflict = enqueue_event_job(
             db, plant_id=plant_id, source_domain="utilities", event_type="UTILITY_SIGNAL_CHECK",
@@ -1038,7 +1049,8 @@ def trigger_energy_case(
     plant = get_plant(db, plant_id)
     received_at = utcnow()
     if body.source_ts_utc is not None:
-        _check_source_time(body.source_ts_utc, received_at, max_age=timedelta(hours=24))
+        future_skew, max_age = _source_window(db, plant_id, "energy", synthetic_age=timedelta(hours=24))
+        _check_source_time(body.source_ts_utc, received_at, max_age=max_age, future_skew=future_skew)
     now = ensure_utc(body.source_ts_utc or _sim_now(db, plant_id))
     source_metadata = _source_metadata(body, fallback_source="energy_api", source_ts_utc=body.source_ts_utc, is_synthetic=plant.is_synthetic)
     idem = body.idempotency_key or f"energy-{plant_id}-{body.measure_type}-{body.line_id or body.asset_id}-{int(now.timestamp())}"
@@ -1572,7 +1584,8 @@ def ingest_read_only_ehs_panel_event(
         raise HTTPException(status_code=400, detail=f"Zone '{body.zone_id}' not found in plant '{plant_id}'.")
 
     received_at = utcnow()
-    _check_source_time(body.source_ts_utc, received_at, max_age=timedelta(minutes=5))
+    future_skew, max_age = _source_window(db, plant_id, "panel", synthetic_age=timedelta(minutes=5))
+    _check_source_time(body.source_ts_utc, received_at, max_age=max_age, future_skew=future_skew)
     severity = {"alarm": "Critical", "fault": "High", "supervisory": "Medium"}[body.signal_kind]
     incident_type = {
         "alarm": "Fire panel alarm",

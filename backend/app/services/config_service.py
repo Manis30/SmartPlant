@@ -50,6 +50,8 @@ CONFIG_KEYS = {
     "recovery_rank_reference_cost",
     "downtime_attribution_lead_s",
     "recovery_min_output_factor", "recovery_min_rate_fraction", "run_state_min_value", "avoidable_standby_fraction",
+    "ingest_max_future_skew_s", "ingest_max_backfill_s", "ingest_max_backfill_utilities_s",
+    "ingest_max_backfill_energy_s", "ingest_max_backfill_panel_s",
     "recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds",
     *(f"recovery_rank_weight_{name}" for name in RECOVERY_WEIGHT_KEYS),
 }
@@ -70,6 +72,8 @@ def valid_numeric_config(key: str, value: float | None) -> bool:
         return 0 < value <= 1.5
     if key == "avoidable_standby_fraction":
         return 0 < value <= 1
+    if key.startswith("ingest_max_"):
+        return 0 <= value <= 172800
     if key in {"recovery_hold_seconds", "recovery_max_observation_gap_seconds", "recovery_min_check_interval_seconds"}:
         return float(value).is_integer() and 0 < value <= 86400
     if key == "min_line_coverage_pct":

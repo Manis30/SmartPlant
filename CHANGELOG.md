@@ -36,3 +36,4 @@
 - **WP-00** added the [backend API change log](docs/API_CHANGES.md) so client developers can find contract changes and migration instructions starting from `5d7ceb9`.
 - P2-A1: MES line observations are attributed to affected cases by plant, line, provenance, and bounded time without mutating case activity or verification windows.
 - P2-A3: recovery running-state thresholds, R7 minimum, and synthetic idle-load fraction are now configuration keys with validated live-plant behavior.
+- P2-A3: live intake freshness windows and future skew now use validated plant configuration; synthetic age offsets remain demo-only.
