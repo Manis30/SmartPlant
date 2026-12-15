@@ -88,3 +88,4 @@ Correlated energy and workforce findings now derive confidence from measured evi
 Workforce staffing-gap and reassessment findings now use the same evidence-based confidence contract and expose their confidence basis.
 Human-reported EHS findings now derive confidence from the recorded incident evidence and expose its basis.
 EHS clearance recommendations and their approval-gated actions now use the same evidence-derived confidence value.
+Workforce replacement actions and recovery-priority confidence now reflect current eligible-worker evidence rather than fixed constants.

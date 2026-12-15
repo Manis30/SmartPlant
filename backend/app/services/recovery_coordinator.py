@@ -5421,7 +5421,10 @@ def _process_workforce_change_event_core(
         max_urgency_weight=1.35 if line_obj else 1.1,
         est_downtime_min=20 * shortfall,
         est_cost_exposure=est_cost,
-        confidence=0.91,
+        confidence=derive_confidence(
+            [{"measured": bool(chosen), "quality": "good" if chosen else "unknown"}],
+            is_synthetic=plant.is_synthetic,
+        )[0],
         sources=[req_source, f"Shift {primary_shift}"],
     )
 
@@ -5660,7 +5663,10 @@ def _process_workforce_change_event_core(
         recommendation_id=rec_id_1,
         expected_benefit=case.recommendations[0]["expected_benefit"],
         risks_constraints=case.recommendations[0]["risks_constraints"],
-        confidence=0.91,
+        confidence=derive_confidence(
+            [{"measured": bool(chosen), "quality": "good" if chosen else "unknown"}],
+            is_synthetic=plant.is_synthetic,
+        )[0],
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,
