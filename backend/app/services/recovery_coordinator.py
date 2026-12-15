@@ -5991,7 +5991,10 @@ def _open_ehs_human_case_core(
             "title": f"Clear hazard & complete CAPA for {inc.ehs_code} ({zone.name})",
             "reason": f"Human-reported {incident_type} ({severity}): {description}",
             "evidence_ids": [ev.evidence_code],
-            "confidence": 0.95,
+            "confidence": derive_confidence(
+                [{"measured": bool(ev.evidence_code), "quality": "good"}],
+                is_synthetic=src_ev.is_synthetic,
+            )[0],
             "expected_benefit": "Mitigates worker safety risk and closes statutory CAPA with verification evidence",
             "risks_constraints": f"Must follow {inc.emergency_procedure_ref}; certified fire/emergency procedures remain authoritative.",
             "owner_role": "Production Line Supervisor",
@@ -6054,7 +6057,10 @@ def _open_ehs_human_case_core(
         recommendation_id=rec_id,
         expected_benefit=ehs_recommendation[0]["expected_benefit"],
         risks_constraints=ehs_recommendation[0]["risks_constraints"],
-        confidence=0.95,
+        confidence=derive_confidence(
+            [{"measured": bool(ev.evidence_code), "quality": "good"}],
+            is_synthetic=src_ev.is_synthetic,
+        )[0],
         status="Pending Approval",
         due_utc=deadline,
         requester_issuer=actor.issuer,

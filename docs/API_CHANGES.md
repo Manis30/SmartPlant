@@ -87,3 +87,4 @@ Added `POST /api/v1/integrations/service-accounts/{id}/rotate`. It returns a rep
 Correlated energy and workforce findings now derive confidence from measured evidence quality and include a `confidence_basis` metric; unavailable live evidence is no longer represented by a fabricated confidence score.
 Workforce staffing-gap and reassessment findings now use the same evidence-based confidence contract and expose their confidence basis.
 Human-reported EHS findings now derive confidence from the recorded incident evidence and expose its basis.
+EHS clearance recommendations and their approval-gated actions now use the same evidence-derived confidence value.
