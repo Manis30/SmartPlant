@@ -80,3 +80,4 @@ Plant and adapter status responses add `production_source_mode` as an additive f
 Added `POST /api/v1/production/manual-observation`. The authenticated recorder must provide a distinct confirmer issuer and subject; the observation is stored as confirmed evidence and never directly closes a case.
 Added `GET /api/v1/energy/detect`. It returns deterministic opportunities and blocked reasons from configured line SEC evidence; it does not create cases, actions, or approvals.
 Added `GET /api/v1/metrics`, disabled by default and protected by `X-Metrics-Token` when enabled. It exposes only operational gauges and no plant payloads or personal data.
+`GET /api/v1/ready` now performs an additional production-only runtime-role check. Development and test readiness behavior is unchanged.

@@ -43,3 +43,4 @@
 - P2-B1: added two-person-confirmed manual production observations for plants without MES; observations remain advisory and cannot close a case directly.
 - P2-B2: added read-only deterministic live-energy opportunity detection using configured SEC drift and explicit blocked reasons.
 - P2-C3: added an opt-in token-protected Prometheus metrics endpoint with bounded worker and ingest queue gauges.
+- Production readiness now rejects superuser, `BYPASSRLS`, or unknown database identities when `APP_ENV=production`.

@@ -162,6 +162,10 @@ def ready(db: Session = Depends(get_db)) -> dict[str, Any]:
     settings = get_settings()
     try:
         db.execute(text("SELECT 1"))
+        if settings.app_env == "production":
+            identity = db.execute(text("SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")).mappings().one_or_none()
+            if not identity or identity["current_user"] not in {"smartplant_api", "smartplant_worker"} or identity["rolsuper"] or identity["rolbypassrls"]:
+                raise HTTPException(status_code=503, detail="Production database identity is not an isolated runtime role.")
         # The health probe has no tenant identity. Check schema access here.
         db.execute(select(Plant.id).limit(0))
         worker_summary = get_worker_health_summary(db)
