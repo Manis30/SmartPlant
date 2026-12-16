@@ -706,3 +706,115 @@ def evaluate_case_whatif_comparison(
         return run_case_whatif_comparison(db, plant_id=plant_id, case_id=case_id, now_utc=utcnow()).model_dump(mode="json")
     except ValueError as exc:
         raise HTTPException(404, detail=str(exc)) from exc
+
+
+@router.get("/production/daily-report")
+def get_daily_production_report(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.production_reporting import generate_daily_production_report
+
+    try:
+        return generate_daily_production_report(db, plant_id=plant_id, now_utc=utcnow()).model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+
+
+@router.post("/cases/{case_id}/production-loss-investigation")
+def run_production_loss_investigation(
+    case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.production_reporting import investigate_production_loss
+
+    try:
+        res = investigate_production_loss(db, plant_id=plant_id, case_id=case_id, actor=actor, now_utc=utcnow())
+        db.commit()
+        return res
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+
+
+class NonconformanceCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    defect_or_deviation: str = Field(..., min_length=3, max_length=280)
+    line_id: str | None = None
+    asset_id: str | None = None
+    severity: Literal["Low", "Medium", "High", "Critical"] = "High"
+    evidence_ids: list[str] | None = None
+    create_capa: bool = True
+
+
+@router.post("/cases/{case_id}/nonconformance")
+def create_case_nonconformance(
+    case_id: str,
+    body: NonconformanceCreateRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.ncr_workflow import process_nonconformance
+
+    if actor.role not in {"Plant Manager", "Production Line Supervisor"}:
+        raise HTTPException(403, detail="Plant Manager or Production Line Supervisor role required.")
+    try:
+        ncr, rca, capa = process_nonconformance(
+            db,
+            plant_id=plant_id,
+            actor=actor,
+            defect_or_deviation=body.defect_or_deviation,
+            line_id=body.line_id,
+            asset_id=body.asset_id,
+            case_id=case_id,
+            severity=body.severity,
+            evidence_ids=body.evidence_ids,
+            create_capa=body.create_capa,
+            now_utc=utcnow(),
+        )
+        db.commit()
+        return {
+            "ncr": ncr.model_dump(mode="json"),
+            "rca": rca.model_dump(mode="json"),
+            "capa": capa.model_dump(mode="json") if capa is not None else None,
+        }
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+
+
+@router.post("/ncr")
+def create_plant_nonconformance(
+    body: NonconformanceCreateRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.ncr_workflow import process_nonconformance
+
+    if actor.role not in {"Plant Manager", "Production Line Supervisor"}:
+        raise HTTPException(403, detail="Plant Manager or Production Line Supervisor role required.")
+    try:
+        ncr, rca, capa = process_nonconformance(
+            db,
+            plant_id=plant_id,
+            actor=actor,
+            defect_or_deviation=body.defect_or_deviation,
+            line_id=body.line_id,
+            asset_id=body.asset_id,
+            case_id=None,
+            severity=body.severity,
+            evidence_ids=body.evidence_ids,
+            create_capa=body.create_capa,
+            now_utc=utcnow(),
+        )
+        db.commit()
+        return {
+            "ncr": ncr.model_dump(mode="json"),
+            "rca": rca.model_dump(mode="json"),
+            "capa": capa.model_dump(mode="json") if capa is not None else None,
+        }
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc

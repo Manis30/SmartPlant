@@ -27,8 +27,12 @@ jobs:
       SMARTPLANT_TEST_DATABASE_URL: postgresql+psycopg://smartplant_api:ci_api@localhost:5432/smartplant_test
       SMARTPLANT_TEST_WORKER_DATABASE_URL: postgresql+psycopg://smartplant_worker:ci_worker@localhost:5432/smartplant_test
       APP_ENV: test
+      AUTH_MODE: demo
+      ALLOW_DEMO_AUTH: "true"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -43,20 +47,25 @@ jobs:
           psql -h localhost -U postgres -d smartplant_test \
             -v migration_password=ci_migrate -v api_password=ci_api -v worker_password=ci_worker \
             -f scripts/postgres/provision_runtime_roles.sql
-      - name: Apply database migrations as schema owner
+      - name: Apply and verify database migrations as schema owner
         env:
           DATABASE_URL: postgresql+psycopg://smartplant_migrator:ci_migrate@localhost:5432/smartplant_test
         working-directory: backend
-        run: uv run alembic upgrade head
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
       - name: Run backend tests
         working-directory: backend
         run: uv run pytest -q
+      - name: Evaluate offline 18-scenario simulator suite
+        working-directory: backend
+        run: uv run python -m sim.run --suite full --evaluate-detectors
       - name: Lint backend
         working-directory: backend
-        run: uv run ruff check app tests
+        run: uv run ruff check app tests sim
       - name: Type-check backend
         working-directory: backend
-        run: uv run mypy app --ignore-missing-imports
+        run: uv run mypy app sim --ignore-missing-imports
 
   frontend:
     runs-on: ubuntu-latest

@@ -537,3 +537,164 @@ def test_pulse_weekly_counterfactual_memory_and_autonomy_live_gate(worker_sessio
         assert elig["eligible"] is False
         assert "synthetic_evaluation_insufficient_for_production_autonomy" in elig["reasons"]
         db.commit()
+
+
+def test_production_reporting_ncr_capa_and_new_skills(worker_sessions) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.agentic.skills.registry import OUT_OF_SCOPE_CLAUDE_PLUGIN_SKILLS, skill_registry
+    from app.main import app
+    from app.models import IncidentCase, WorkAction
+    from app.services.ncr_workflow import process_nonconformance
+    from app.services.production_reporting import generate_daily_production_report, investigate_production_loss
+
+    excluded_ids = {row["claude_plugin_skill"] for row in OUT_OF_SCOPE_CLAUDE_PLUGIN_SKILLS}
+    assert {"supplier-quote-request", "supplier-escape-to-alternate-source"}.issubset(excluded_ids)
+    registered = {s.skill_id for s in skill_registry.list_skills()}
+    assert {
+        "daily_production_report",
+        "investigate_production_loss",
+        "process_nonconformance",
+        "energy_savings_analysis",
+        "staffing_gap_investigation",
+    }.issubset(registered)
+
+    with worker_sessions() as db:
+        seed_plant_data(db)
+        reset_runtime_state(db, "PL-01")
+        report = generate_daily_production_report(db, plant_id="PL-01", now_utc=NOW)
+        assert report.plant_id == "PL-01"
+        assert report.is_synthetic is True
+        assert len(report.lines) >= 1
+
+        case = IncidentCase(
+            id=str(uuid4()), case_code=f"CASE-PROD-{uuid4().hex[:4]}", plant_id="PL-01",
+            title="Line A compressor air starve & scrap deviation", primary_domain="utilities",
+            domains_involved=["utilities", "energy", "ehs"], affected_lines=["LN-A"], affected_assets=["AC-01"],
+            status="Case Opened", opened_at_utc=NOW - timedelta(minutes=15), last_event_at_utc=NOW, is_synthetic=True,
+        )
+        db.add(case)
+        db.commit()
+
+    with TestClient(app) as client:
+        headers = {"X-Plant-Id": "PL-01", "X-Demo-Role": "Plant Manager"}
+        r_daily = client.get("/api/v1/production/daily-report", headers=headers)
+        assert r_daily.status_code == 200
+        assert r_daily.json()["plant_id"] == "PL-01"
+
+        r_loss = client.post(f"/api/v1/cases/{case.id}/production-loss-investigation", headers=headers)
+        assert r_loss.status_code == 200
+        assert r_loss.json()["case_id"] == case.id
+
+        r_ncr = client.post(
+            f"/api/v1/cases/{case.id}/nonconformance",
+            headers=headers,
+            json={"defect_or_deviation": "Valve seat pressure leak on LN-A", "line_id": "LN-A", "asset_id": "AC-01", "severity": "High"},
+        )
+        assert r_ncr.status_code == 200
+        ncr_body = r_ncr.json()
+        assert ncr_body["ncr"]["case_id"] == case.id
+        assert ncr_body["ncr"]["requires_qualified_approval"] is True
+        assert ncr_body["rca"]["case_id"] == case.id
+        assert ncr_body["capa"]["requires_post_completion_verification"] is True
+        assert len(ncr_body["capa"]["required_approvals"]) >= 1
+
+        r_plant_ncr = client.post(
+            "/api/v1/ncr",
+            headers=headers,
+            json={"defect_or_deviation": "Standalone dimensional out-of-spec", "line_id": "LN-A", "severity": "Medium"},
+        )
+        assert r_plant_ncr.status_code == 200
+        assert r_plant_ncr.json()["ncr"]["ncr_code"].startswith("NCR-")
+
+        for sid, payload in [
+            ("daily_production_report", {}),
+            ("investigate_production_loss", {"case_id": case.id}),
+            ("process_nonconformance", {"case_id": case.id}),
+        ]:
+            sr = client.post(f"/api/v1/skills/{sid}/run", headers=headers, json=payload)
+            assert sr.status_code == 200
+            assert sr.json()["status"] == "succeeded"
+
+    with worker_sessions() as db:
+        from app.core.security import ActorContext
+
+        actor = ActorContext(role="Plant Manager", actor_name="Test Lead", issuer="demo", subject="sub-1")
+        loss_direct = investigate_production_loss(db, plant_id="PL-01", case_id=case.id, actor=actor, now_utc=NOW)
+        assert loss_direct["case_id"] == case.id
+        ncr_c, rca_c, capa_c = process_nonconformance(
+            db, plant_id="PL-01", actor=actor, defect_or_deviation="Check burr tolerance", case_id=case.id, now_utc=NOW,
+        )
+        assert ncr_c.requires_qualified_approval is True
+        assert rca_c.case_id == case.id
+        assert capa_c is not None
+        assert len(capa_c.required_approvals) >= 1
+        capa_actions = db.scalars(select(WorkAction).where(WorkAction.case_id == case.id)).all()
+        assert any(a.requires_approval for a in capa_actions)
+        db.commit()
+
+
+def test_domo_multistep_tool_proposal_filtering_and_timeout_restart_recovery(worker_sessions, monkeypatch) -> None:
+    from app.agentic.case_graph import run_case_graph
+    from app.agentic.investigator import perform_detached_investigation
+    from app.core.config import get_settings
+    from app.llm.gateway import llm_gateway
+    from app.llm.providers.domo import DomoChatResponse
+    from app.models import EvidenceRef, IncidentCase, ProductionLine
+
+    with worker_sessions() as db:
+        seed_plant_data(db)
+        reset_runtime_state(db, "PL-01")
+        line = db.scalar(select(ProductionLine).where(ProductionLine.plant_id == "PL-01").limit(1))
+        assert line is not None
+        case = IncidentCase(
+            id=str(uuid4()), case_code=f"CASE-TOOL-{uuid4().hex[:4]}", plant_id="PL-01",
+            title="Workforce coverage + Domo tool budget test", primary_domain="workforce",
+            domains_involved=["workforce"], affected_lines=[line.id], affected_assets=[],
+            status="Case Opened", opened_at_utc=NOW - timedelta(minutes=10), last_event_at_utc=NOW,
+            is_synthetic=True,
+        )
+        db.add(case)
+        db.flush()
+        db.add(
+            EvidenceRef(
+                id=str(uuid4()), evidence_code=f"EV-TOOL-{uuid4().hex[:6]}", case_id=case.id,
+                evidence_type="telemetry", source="synthesizer", description="AC-01 low pressure",
+                captured_at_utc=NOW, quality_flag="Good", is_synthetic=True,
+            )
+        )
+        db.commit()
+        case_id = case.id
+
+    settings = get_settings()
+    monkeypatch.setattr(type(settings), "domo_configured", property(lambda _self: True))
+    monkeypatch.setattr(settings, "domo_use_chat_messages", True)
+
+    def _fake_chat(**_kwargs):
+        return DomoChatResponse(
+            content="",
+            tool_calls=[
+                {"function": {"name": "get_tariff_window", "arguments": {"start_hour": 0, "end_hour": 24}}},
+                {"function": {"name": "write_plc_setpoint", "arguments": {"bar": 9.9}}},
+            ],
+        )
+
+    def _timeout_structured(**_kwargs):
+        raise TimeoutError("simulated domo timeout")
+
+    monkeypatch.setattr(llm_gateway, "chat", _fake_chat)
+    monkeypatch.setattr(llm_gateway, "structured_json", _timeout_structured)
+
+    with worker_sessions() as db:
+        bind = db.get_bind()
+        detached = perform_detached_investigation(bind, plant_id="PL-01", case_id=case_id, now_utc=NOW, allow_llm=True)
+        assert "get_tariff_window" in detached.tools_executed
+        assert "write_plc_setpoint" not in detached.tools_executed
+        assert len(detached.tools_executed) <= 8
+        assert any("rejected_disallowed_tool:write_plc_setpoint" in item for item in detached.report.investigation_limitations)
+        assert any("llm_synthesis_fallback:TimeoutError" in item for item in detached.report.investigation_limitations)
+
+        out1 = run_case_graph(db, plant_id="PL-01", case_id=case_id, outbox_id=99101)
+        assert out1 in {"await_approval", "operator_review", "completed", "no_approval_needed"}
+        assert run_case_graph(db, plant_id="PL-01", case_id=case_id, outbox_id=99101) == "already_checkpointed"
+        db.commit()

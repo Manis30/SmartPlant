@@ -325,6 +325,121 @@ _SKILLS: tuple[ManufacturingSkill, ...] = (
         evaluation_scenarios=["S01", "S14", "S18"],
         allowed_roles=["Plant Manager", "Production Line Supervisor"],
     ),
+    ManufacturingSkill(
+        skill_id="daily_production_report",
+        name="Daily Production Performance & Bottleneck Report",
+        version="2.0.0",
+        domain="platform",
+        description="Compare actual vs target production across lines, quantify downtime records, identify bottlenecks, and compute energy intensity.",
+        trigger_conditions=["daily_schedule", "production_report_requested"],
+        required_inputs=["plant_id"],
+        required_evidence=["PRODUCTION_LINES"],
+        allowed_tools=["get_production_context"],
+        applicable_plant_capabilities=["production_tracking"],
+        execution_procedure=["Query configured plant lines and line transitions", "Compute output variance and energy intensity", "Return typed DailyProductionReportContract"],
+        output_schema="DailyProductionReportContract",
+        stop_conditions=["plant_not_found"],
+        fallback_behavior="Deterministic aggregation from PostgreSQL production and telemetry records.",
+        prompt_version="production.daily.v2",
+        evaluation_scenarios=["S01", "S14", "S18"],
+    ),
+    ManufacturingSkill(
+        skill_id="investigate_production_loss",
+        name="Production-Loss Cross-Domain Investigation",
+        version="2.0.0",
+        domain="utilities",
+        description="Correlate production loss on an active case across telemetry, maintenance history, tariff pressure, and staffing coverage without mutating OT/SCADA.",
+        trigger_conditions=["line_output_drop", "production_loss_case"],
+        required_inputs=["plant_id", "case_id"],
+        required_evidence=["PRODUCTION_LINES", "CASE_STATE"],
+        allowed_tools=["get_case", "get_production_context", "query_telemetry", "get_maintenance_history", "get_tariff_window", "get_roster_coverage", "list_similar_cases"],
+        applicable_plant_capabilities=["production_tracking", "incident_correlation"],
+        execution_procedure=["Inspect scoped case and line downtime transitions", "Run bounded cross-domain investigation", "Surface evidence-backed drivers without fabricating savings"],
+        output_schema="ProductionLossInvestigation",
+        stop_conditions=["case_not_found", "plant_not_found"],
+        fallback_behavior="Deterministic line downtime, telemetry, and backlog correlation.",
+        prompt_version="production.loss.v2",
+        evaluation_scenarios=["S05", "S14", "S15"],
+    ),
+    ManufacturingSkill(
+        skill_id="process_nonconformance",
+        name="Nonconformance Report (NCR) to Cross-Domain RCA & CAPA",
+        version="2.0.0",
+        domain="ehs",
+        description="Structure a quality or operational nonconformance into NonconformanceReportContract, correlated 5-Why RCA, and human-approved CAPA draft.",
+        trigger_conditions=["quality_deviation", "nonconformance_reported"],
+        required_inputs=["plant_id", "case_id"],
+        required_evidence=["CASE_STATE", "EVIDENCE"],
+        allowed_tools=["get_case", "get_production_context", "get_maintenance_history", "get_permits", "search_knowledge"],
+        applicable_plant_capabilities=["ehs_case_management"],
+        execution_procedure=["Validate case and containment scope", "Build deterministic 5-Why RCA", "Draft approval-gated CAPA action without auto-clearance"],
+        output_schema="NonconformanceWorkflowResult",
+        stop_conditions=["case_not_found", "plant_not_found"],
+        fallback_behavior="Deterministic NCR contract + 5-Why RCA + approval-gated CAPA draft.",
+        prompt_version="ncr.capa.v2",
+        evaluation_scenarios=["S08", "S14", "S18"],
+        allowed_roles=["Plant Manager", "Production Line Supervisor"],
+    ),
+    ManufacturingSkill(
+        skill_id="energy_savings_analysis",
+        name="Energy Baseline, Tariff & Savings M&V Investigation",
+        version="2.0.0",
+        domain="energy",
+        description="Run bounded read-only energy anomaly and M&V readiness investigation using tariff windows and meter provenance.",
+        trigger_conditions=["energy_spike", "mv_evaluation_requested"],
+        required_inputs=["plant_id", "case_id"],
+        required_evidence=["TARIFF_SCHEDULE", "ENERGY_METERS"],
+        allowed_tools=["get_case", "query_telemetry", "get_tariff_window", "get_production_context", "search_knowledge"],
+        applicable_plant_capabilities=["energy_savings_mv"],
+        execution_procedure=["Inspect meter window & tariff schedule", "Verify baseline provenance", "Output InvestigationReport separating modelled vs verified savings"],
+        output_schema="InvestigationReport",
+        stop_conditions=["case_not_found", "missing_tariff_schedule"],
+        fallback_behavior="Deterministic SEC and M&V gap report.",
+        prompt_version="energy.savings.v2",
+        evaluation_scenarios=["S02", "S14", "S17"],
+    ),
+    ManufacturingSkill(
+        skill_id="staffing_gap_investigation",
+        name="Workforce Coverage Gap & Fatigue-Safe Options Investigation",
+        version="2.0.0",
+        domain="workforce",
+        description="Investigate shift/line coverage deficits with certification and rest-rule provenance while excluding demographic traits.",
+        trigger_conditions=["absence_event", "staffing_gap_detected"],
+        required_inputs=["plant_id", "case_id"],
+        required_evidence=["WORKFORCE_ROSTER", "CERTIFICATIONS"],
+        allowed_tools=["get_case", "get_roster_coverage", "get_certifications", "get_production_context", "list_similar_cases"],
+        applicable_plant_capabilities=["workforce_eligibility"],
+        execution_procedure=["Inspect shift/line requirements", "Verify qualified active roster without protected demographic filters", "Present approval-gated coverage options"],
+        output_schema="InvestigationReport",
+        stop_conditions=["case_not_found", "missing_roster_snapshot"],
+        fallback_behavior="Deterministic certification and overtime-eligibility gap breakdown.",
+        prompt_version="workforce.gap.v2",
+        evaluation_scenarios=["S04", "S11", "S14"],
+        allowed_roles=["Plant Manager", "Workforce Coordinator", "Production Line Supervisor"],
+    ),
+)
+
+OUT_OF_SCOPE_CLAUDE_PLUGIN_SKILLS: tuple[dict[str, str], ...] = (
+    {
+        "claude_plugin_skill": "supplier-quote-request",
+        "decision": "considered_out_of_scope",
+        "rationale": "Commercial procurement RFQ generation and supplier bidding sit outside SmartPlant operational recovery.",
+    },
+    {
+        "claude_plugin_skill": "supplier-escape-to-alternate-source",
+        "decision": "considered_out_of_scope",
+        "rationale": "Commercial supplier escape and contract switching are ERP procurement workflows, not plant recovery operations.",
+    },
+    {
+        "claude_plugin_skill": "cad-trade-study / procurement-optimization",
+        "decision": "considered_out_of_scope",
+        "rationale": "CAD geometry inspection and general purchasing optimization are excluded from SmartPlant v2 operational scope.",
+    },
+    {
+        "claude_plugin_skill": "mcp-external-connectors",
+        "decision": "considered_out_of_scope",
+        "rationale": "SmartPlant uses internal typed Python service tools and read-only OT/IT adapters instead of MCP client/server transports.",
+    },
 )
 
 
@@ -475,10 +590,44 @@ class SkillRegistry:
             "equipment_breakdown_diagnosis",
             "workforce_coverage_investigation",
             "ehs_incident_investigation",
+            "energy_savings_analysis",
+            "staffing_gap_investigation",
         }:
             assert case_id is not None
             rep = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=now, allow_llm=False)
             output = rep.model_dump(mode="json")
+        elif skill_id == "daily_production_report":
+            from app.services.production_reporting import generate_daily_production_report
+
+            output = generate_daily_production_report(db, plant_id=plant_id, now_utc=now).model_dump(mode="json")
+        elif skill_id == "investigate_production_loss":
+            from app.services.production_reporting import investigate_production_loss
+
+            assert case_id is not None
+            output = investigate_production_loss(db, plant_id=plant_id, case_id=case_id, actor=actor, now_utc=now)
+        elif skill_id == "process_nonconformance":
+            from app.services.ncr_workflow import process_nonconformance
+
+            assert case_id is not None
+            scoped_case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id))
+            assert scoped_case is not None
+            ncr, rca, capa = process_nonconformance(
+                db,
+                plant_id=plant_id,
+                actor=actor,
+                defect_or_deviation=scoped_case.title,
+                line_id=scoped_case.affected_lines[0] if scoped_case.affected_lines else None,
+                asset_id=scoped_case.affected_assets[0] if scoped_case.affected_assets else None,
+                case_id=case_id,
+                severity="High",
+                create_capa=True,
+                now_utc=now,
+            )
+            output = {
+                "ncr": ncr.model_dump(mode="json"),
+                "rca": rca.model_dump(mode="json"),
+                "capa": capa.model_dump(mode="json") if capa is not None else None,
+            }
         elif skill_id == "cross_domain_root_cause":
             from app.services.rca_capa import build_cross_domain_rca
 
