@@ -153,7 +153,7 @@ async def _event_ingest_worker_loop() -> None:
                 await asyncio.sleep(0.1 if processed > 0 else settings.worker_poll_interval_seconds)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception:
                 consecutive_failures += 1
                 logger.exception(
                     "In-process event ingest worker iteration failed (count=%d)",

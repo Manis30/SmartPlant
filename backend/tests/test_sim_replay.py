@@ -51,6 +51,11 @@ def test_replay_evaluates_source_trace_and_detects_duplicate_actions(duplicate):
             return httpx.Response(200, json={"case_id": CASE})
         if request.url.path.endswith("/events/sources"):
             event = next(event for event in events if event.domain == request.url.params["source_domain"])
+            # An unfiltered first page may already be full of unrelated newer events.
+            if request.url.params.get("idempotency_key") != event.payload["idempotency_key"]:
+                return httpx.Response(200, json={"events": [
+                    {"idempotency_key": f"unrelated-{index}"} for index in range(100)
+                ], "total": 101})
             return httpx.Response(200, json={"events": [{
                 "id": event.domain, "idempotency_key": event.payload["idempotency_key"],
                 "is_synthetic": True, "case_id": CASE,

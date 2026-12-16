@@ -335,6 +335,7 @@ def list_scheduled_jobs(
 def list_source_events(
     source_domain: Literal["utilities", "energy", "workforce", "ehs", "production"] | None = Query(default=None),
     status: Literal["accepted", "suppressed_duplicate", "sequence_conflict", "stale_sequence", "conflict_rejected", "stale_rejected", "blocked_loop"] | None = Query(default=None),
+    idempotency_key: str | None = Query(default=None, min_length=1, max_length=160),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
     plant_id: str = Depends(resolve_plant_id),
@@ -346,6 +347,8 @@ def list_source_events(
         filters.append(SourceEvent.source_domain == source_domain)
     if status:
         filters.append(SourceEvent.dedupe_status == status)
+    if idempotency_key is not None:
+        filters.append(SourceEvent.idempotency_key == idempotency_key)
     total = db.scalar(select(func.count(SourceEvent.id)).where(*filters)) or 0
     events = db.scalars(
         select(SourceEvent)

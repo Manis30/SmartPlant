@@ -11,6 +11,13 @@ Add an entry in the same pull request that changes a request or response. Put th
 | Compatibility | State whether the change is breaking and which existing callers it affects. |
 | Client migration | Give the steps callers need to take and any transition deadline. If callers need no changes, say so. |
 
+## Exact source-event lookup and per-result knowledge provenance
+
+| Endpoint | Previous contract | New contract | Compatibility and client migration |
+| --- | --- | --- | --- |
+| `GET /api/v1/events/sources` | Filter by domain and status, then inspect the paginated results. | Optional `idempotency_key` filters for an exact key within the authorized plant before pagination. | Additive. Existing callers can omit the filter. For replay verification, supply the event's domain, status, and idempotency key. |
+| `GET /api/v1/knowledge/search` | Results shared a search-level vector backend and retrieval mode even when individual rows used lexical ranking. | Each result reports the backend and mode that contributed to its score. Lexical-only results return `db_vector_backend: "none"` and a `degraded_lexical_only_*` mode. | The response shape is unchanged. Consumers that enumerate backend values should handle `"none"` as lexical-only retrieval. |
+
 ## WP-12–WP-18 · Additive SmartPlant AI v2 Endpoints
 
 - **Knowledge & Retrieval**: `POST /api/v1/knowledge/documents` and `GET /api/v1/knowledge/search` ingest versioned text/Markdown/PDF-text documents into `knowledge_chunks` and return plant-scoped passages explicitly flagged `untrusted_data: true`. Requires Plant Manager role for writes.

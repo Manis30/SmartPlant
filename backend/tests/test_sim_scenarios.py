@@ -86,7 +86,7 @@ def test_s14_full_four_domain_lifecycle_worker_crash_and_recovery(sim_client: Te
         WorkAction,
     )
     from app.services.impact_ledger import recalculate_case_impact_ledger
-    from sim.replay import _post_event, _snapshot, build_s14
+    from sim.replay import _post_event, _snapshot, _source_ids, build_s14
 
     with worker_sessions() as db:
         rt = db.scalar(select(RuleThreshold).where(RuleThreshold.plant_id == "PL-01", RuleThreshold.key == "agentic_runtime"))
@@ -99,15 +99,13 @@ def test_s14_full_four_domain_lifecycle_worker_crash_and_recovery(sim_client: Te
     start = datetime.now(timezone.utc) - timedelta(seconds=20)
     run_id = uuid4()
     events = build_s14(seed=20261215, run_id=run_id, start=start)
-    case_ids: set[str] = set()
-    for ev in events:
-        status, cid, _ = _post_event(sim_client, ev, queued=False)  # type: ignore[arg-type]
-        assert status in {200, 202}
-        if cid:
-            case_ids.add(cid)
-
+    results = [_post_event(sim_client, event, queued=False) for event in events]  # type: ignore[arg-type]
+    assert all(status in {200, 202} and cid for status, cid, _ in results)
+    case_ids = {cid for _, cid, _ in results if cid is not None}
     assert len(case_ids) == 1
     case_id = next(iter(case_ids))
+    sources = _source_ids(sim_client, events, results)  # type: ignore[arg-type]
+    assert all(len(ids) == 1 for ids in sources.values()), sources
     snap = _snapshot(sim_client, {case_id})[case_id]  # type: ignore[arg-type]
     domains = {str(d).lower() for d in snap.get("domains_involved", [])}
     assert {"utilities", "energy", "workforce", "ehs"}.issubset(domains)

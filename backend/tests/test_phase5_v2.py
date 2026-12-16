@@ -167,7 +167,9 @@ def test_knowledge_pdf_ingestion_untrusted_framing_and_plant_isolation(worker_se
         )
         target_hit = next(h for h in degraded_hits if h["document_id"] == doc.id)
         assert target_hit["embedding_space_compatible"] is False
-        assert "degraded" in target_hit["retrieval_mode"]
+        assert target_hit["retrieval_mode"] == "degraded_lexical_only_incompatible_embeddings"
+        assert target_hit["db_vector_backend"] == "none"
+        assert target_hit["score"] == pytest.approx(0.15)
 
         # Plant boundary blocks cross-plant leakage
         pl2_hits = search_knowledge_chunks(

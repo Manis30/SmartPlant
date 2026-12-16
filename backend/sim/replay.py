@@ -123,15 +123,16 @@ def _source_ids(
 ) -> dict[str, list[str]]:
     ids_by_domain = {}
     for event, (_, case_id, _) in zip(events, results, strict=True):
+        source_key = event.payload["idempotency_key"]
         response = client.get(
             "/api/v1/events/sources",
             headers={"X-Plant-Id": "PL-01", "X-Demo-Role": _SUPERVISOR},
-            params={"source_domain": event.domain, "status": "accepted", "page_size": 100},
+            params={"source_domain": event.domain, "status": "accepted", "idempotency_key": source_key},
         )
         response.raise_for_status()
         ids_by_domain[event.domain] = sorted(
             source["id"] for source in response.json()["events"]
-            if source["idempotency_key"] == event.payload["idempotency_key"]
+            if source["idempotency_key"] == source_key
             and source["is_synthetic"] is True and case_id is not None and source["case_id"] == case_id
         )
     return ids_by_domain

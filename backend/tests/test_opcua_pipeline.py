@@ -115,19 +115,36 @@ def test_opcua_pressure_reaches_one_advisory_case(worker_sessions, monkeypatch, 
                     assert len(db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()) == (
                         1 if offset == 3 else 0
                     )
+            poll()  # Replay the last low-pressure observation after the case exists.
             followthrough.run_followthrough_sweep()
+            for data in (
+                ua.DataValue(ua.Variant(4.0, ua.VariantType.Double), ua.StatusCode(ua.StatusCodes.BadSensorFailure),
+                             SourceTimestamp=start + timedelta(seconds=7)),
+                ua.DataValue(ua.Variant(4.0, ua.VariantType.Double), SourceTimestamp=utcnow() + timedelta(hours=1)),
+            ):
+                pressure.write_value(data)
+                poll()
+                followthrough.run_followthrough_sweep()
+                with worker_sessions() as db:
+                    assert db.get(PlantConnector, connector_id).health_status == "degraded"
+        poll()  # The simulator has disconnected.
         with worker_sessions() as db:
+            assert db.get(PlantConnector, connector_id).health_status == "error"
             readings = db.scalars(select(TelemetryReading).where(
                 TelemetryReading.sensor_id == sensor_id, TelemetryReading.source_system == f"OPC_UA:{connector_id}",
             )
                                   .order_by(TelemetryReading.ts_utc)).all()
-            assert [row.value for row in readings] == [6.4, 4.8, 4.6, 4.4]
-            assert all(row.is_synthetic and row.quality_flag == "good" for row in readings)
+            assert [row.value for row in readings] == [6.4, 4.8, 4.6, 4.4, None, None]
+            assert all(row.is_synthetic and row.plant_id == plant_id and row.asset_id == asset_id for row in readings)
+            assert [row.quality_flag for row in readings] == ["good"] * 4 + ["comms_loss"] * 2
             assert readings[0].ts_utc == start
+            assert readings[-1].ts_utc <= utcnow()
             event, = db.scalars(select(SourceEvent).where(SourceEvent.plant_id == plant_id,
                                                          SourceEvent.event_type == "EQUIPMENT_ANOMALY_OPENED")).all()
             assert event.asset_id == asset_id and event.is_synthetic and event.case_id
-            assert event.payload["evidence"]["reading_ids"] == [row.id for row in readings[1:]]
+            assert event.payload["evidence"]["reading_ids"] == [row.id for row in readings[1:4]]
+            case, = db.scalars(select(IncidentCase).where(IncidentCase.plant_id == plant_id)).all()
+            assert case.id == event.case_id and case.status != "Closed"
             evidence, = db.scalars(select(EvidenceRef).where(EvidenceRef.case_id == event.case_id,
                                                             EvidenceRef.evidence_type == "SENSOR")).all()
             assert evidence.is_synthetic and evidence.payload["source_event_id"] == event.id
