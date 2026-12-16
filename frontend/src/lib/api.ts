@@ -48,9 +48,13 @@ export const api = {
     request<any>("/adapters/contracts", {}, role, plantId),
   valueSummary: (role: string, plantId: string = "PL-01") =>
     request<any>("/operations/value-summary", {}, role, plantId),
+  dataReadiness: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/data-readiness", { signal }, role, plantId),
 
-  operationsBoard: (role: string, plantId: string = "PL-01") =>
-    request<any>("/operations/board", {}, role, plantId),
+  operationsBoard: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/operations/board", { signal }, role, plantId),
+  dailyProductionReport: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/production/daily-report", { signal }, role, plantId),
   listCases: (role: string, plantId: string = "PL-01") =>
     request<any[]>("/cases", {}, role, plantId),
   getCase: (id: string, role: string, plantId: string = "PL-01") =>
@@ -84,16 +88,16 @@ export const api = {
     ),
   verifyCase: (id: string, role: string, plantId: string = "PL-01") =>
     request<any>(`/cases/${encodeURIComponent(id)}/verify`, { method: "POST" }, role, plantId),
-  actionQueue: (role: string, plantId: string = "PL-01") =>
-    request<any>("/actions/queue", {}, role, plantId),
+  actionQueue: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/actions/queue", { signal }, role, plantId),
   checkSlas: (role: string, plantId: string = "PL-01") =>
     request<any>("/slas/check", { method: "POST" }, role, plantId),
 
   injectUtility: (payload: any, role: string, plantId: string = "PL-01") =>
     request<any>("/events/utility", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
 
-  energyOverview: (role: string, plantId: string = "PL-01") =>
-    request<any>("/energy/overview", {}, role, plantId),
+  energyOverview: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/energy/overview", { signal }, role, plantId),
   evaluateMv: (mvId: string, forceInsufficient: boolean, role: string, plantId: string = "PL-01") =>
     request<any>(
       `/energy/mv/${encodeURIComponent(mvId)}/evaluate?force_insufficient_window=${forceInsufficient}`,
@@ -104,8 +108,10 @@ export const api = {
   triggerEnergy: (payload: any, role: string, plantId: string = "PL-01") =>
     request<any>("/energy/trigger", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
 
-  workforceOverview: (shiftId: string | null, role: string, plantId: string = "PL-01") =>
-    request<any>(`/workforce/overview${shiftId ? `?shift_id=${shiftId}` : ""}`, {}, role, plantId),
+  workforceOverview: (shiftId: string | null, role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>(`/workforce/overview${shiftId ? `?shift_id=${shiftId}` : ""}`, { signal }, role, plantId),
+  workforceAnalytics: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/workforce/analytics", { signal }, role, plantId),
   searchCandidates: (
     skill: string,
     shiftId: string,
@@ -128,8 +134,10 @@ export const api = {
       plantId
     ),
 
-  ehsIncidents: (role: string, plantId: string = "PL-01") =>
-    request<any>("/ehs/incidents", {}, role, plantId),
+  ehsIncidents: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/ehs/incidents", { signal }, role, plantId),
+  ehsPermits: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/ehs/permits", { signal }, role, plantId),
   reportEhs: (payload: any, role: string, plantId: string = "PL-01") =>
     request<any>("/ehs/incidents", { method: "POST", body: JSON.stringify(payload) }, role, plantId),
   clearEhs: (ehsId: string, role: string, plantId: string = "PL-01") =>
@@ -162,8 +170,8 @@ export const api = {
   toggleLiveStream: (active: boolean, role: string, plantId: string = "PL-01") =>
     request<any>("/replay/live", { method: "POST", body: JSON.stringify({ active }) }, role, plantId),
 
-  getConfig: (role: string, plantId: string = "PL-01") =>
-    request<any>("/config", {}, role, plantId),
+  getConfig: (role: string, plantId: string = "PL-01", signal?: AbortSignal) =>
+    request<any>("/config", { signal }, role, plantId),
   updateThreshold: (
     key: string,
     valueNum: number | null,

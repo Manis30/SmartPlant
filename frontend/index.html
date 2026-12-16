@@ -1,11 +1,40 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SmartPlant AI — Agentic Manufacturing Operations (Synthetic Demo)</title>
+    <title>SmartPlant AI — Operations Intelligence</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23216BD5'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-size='14' font-weight='700' fill='white'%3ESP%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("smartplant_theme") || "system";
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved = pref === "system" ? (prefersDark ? "dark" : "light") : pref;
+          var root = document.documentElement;
+          root.classList.remove("light", "dark");
+          root.classList.add(resolved === "dark" ? "dark" : "light");
+          root.style.colorScheme = resolved === "dark" ? "dark" : "light";
+          root.setAttribute("data-theme-pref", pref);
+        } catch (e) {
+          document.documentElement.classList.add("light");
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-background text-foreground antialiased">
+  <body class="bg-canvas text-foreground antialiased selection:bg-selected selection:text-foreground">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

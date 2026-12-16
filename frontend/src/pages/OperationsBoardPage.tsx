@@ -1,38 +1,127 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { AlertTriangle, ArrowRight, CheckCircle2, Radio, ShieldAlert } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Cpu,
+  Radio,
+  ShieldCheck,
+} from "lucide-react";
 import { usePlant } from "@/context/PlantContext";
 import { api } from "@/lib/api";
-import { fmtLocalTime } from "@/lib/utils";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge, severityVariant, statusVariant } from "@/components/ui/badge";
+import { fmtDuration, fmtLocalTime } from "@/lib/utils";
+import { Card, CardContent } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  PageContainer,
+  PageHeader,
+  ResponsiveGrid,
+} from "@/components/layout/PageLayout";
+import {
+  DataSourceIndicator,
+  MetricCard,
+  MetricGrid,
+  StatusBadge,
+} from "@/components/data/DataDisplay";
+import {
+  ErrorState,
+  LoadingSkeleton,
+  UnavailableData,
+} from "@/components/data/States";
+import {
+  DataQualityBanner,
+  DecisionQueue,
+  PriorityIncidentTable,
+} from "@/components/manufacturing/OperationalComponents";
+import {
+  DemandSeriesBar,
+  DomainHealthItem,
+  DomainHealthPanel,
+  EnergyDemandChart,
+} from "@/components/manufacturing/IntelligencePanels";
+
+interface OverviewExtras {
+  energy: any | null;
+  workforce: any | null;
+  queue: any | null;
+  ehs: any | null;
+  permits: any | null;
+  dailyReport: any | null;
+  config: any | null;
+  readiness: any | null;
+}
+
+const EMPTY_EXTRAS: OverviewExtras = {
+  energy: null,
+  workforce: null,
+  queue: null,
+  ehs: null,
+  permits: null,
+  dailyReport: null,
+  config: null,
+  readiness: null,
+};
 
 export default function OperationsBoardPage() {
   const { board, loading, error, role, plantId, currencySymbol, refresh, showToast } = usePlant();
   const navigate = useNavigate();
-  const [injecting, setInjecting] = useState(false);
 
-  if (loading && !board) {
-    return <div className="text-xs text-muted-foreground p-6">Loading synthetic operations board…</div>;
-  }
-  if (error) {
-    return (
-      <div className="text-xs text-rose-400 p-4 border border-rose-800 rounded flex items-center justify-between">
-        <span>{error}</span>
-        <Button size="sm" variant="outline" onClick={() => refresh()}>Retry</Button>
-      </div>
-    );
-  }
+  const [extras, setExtras] = useState<OverviewExtras>(EMPTY_EXTRAS);
+  const [extrasLoading, setExtrasLoading] = useState(true);
+  const [injecting, setInjecting] = useState(false);
+  const [ackBusyCaseId, setAckBusyCaseId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const sig = controller.signal;
+    setExtrasLoading(true);
+
+    const safe = <T,>(p: Promise<T>): Promise<T | null> => p.catch(() => null);
+
+    Promise.all([
+      safe(api.energyOverview(role, plantId, sig)),
+      safe(api.workforceOverview(null, role, plantId, sig)),
+      safe(api.actionQueue(role, plantId, sig)),
+      safe(api.ehsIncidents(role, plantId, sig)),
+      safe(api.ehsPermits(role, plantId, sig)),
+      safe(api.dailyProductionReport(role, plantId, sig)),
+      safe(api.getConfig(role, plantId, sig)),
+      safe(api.dataReadiness(role, plantId, sig)),
+    ]).then(([energy, workforce, queue, ehs, permits, dailyReport, config, readiness]) => {
+      if (sig.aborted) return;
+      setExtras({
+        energy,
+        workforce,
+        queue,
+        ehs,
+        permits,
+        dailyReport,
+        config,
+        readiness,
+      });
+      setExtrasLoading(false);
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [role, plantId, board?.simulation?.sim_time_utc, board?.cases?.length, board?.kpis?.open_cases]);
 
   const kpis = board?.kpis || {};
   const vs = board?.value_summary || {};
   const lines = board?.lines || [];
-  const zones = board?.zones || [];
+  const assets = board?.assets || [];
   const cases = board?.cases || [];
   const signals = board?.signals || [];
   const qualityEvents = board?.quality_events || [];
-  const orders = board?.orders || [];
+  const rolePerm = useMemo(
+    () => (board?.roles || []).find((r: any) => r.role === role),
+    [board?.roles, role]
+  );
+  const canApprove = Boolean(rolePerm?.can_approve);
+  const canExecuteActions = Boolean(rolePerm?.can_execute_actions);
+
   const compSensor = plantId === "PL-02" ? "S-P2-AC-01-press" : "S-AC-01-press";
 
   const injectCompressorFault = async (qualityFlag: "good" | "stale" = "good") => {
@@ -57,283 +146,455 @@ export default function OperationsBoardPage() {
     }
   };
 
+  const handleAckCase = async (caseId: string) => {
+    setAckBusyCaseId(caseId);
+    try {
+      await api.ackCase(caseId, role, plantId);
+      await refresh();
+      showToast("Incident acknowledged");
+    } catch (e: any) {
+      showToast(`Acknowledge blocked: ${e.message}`);
+    } finally {
+      setAckBusyCaseId(null);
+    }
+  };
+
+  // Shift context & operational posture
+  const openCases = cases.filter((c: any) => c.status !== "Closed");
+  const criticalCases = openCases.filter((c: any) => c.severity === "Critical").length;
+  const escalatedCases = openCases.filter((c: any) => c.escalated).length;
+  const stoppedLines = lines.filter((l: any) => l.status === "stopped").length;
+  const degradedLines = lines.filter((l: any) => l.status === "degraded").length;
+  const runningLines = lines.filter((l: any) => l.status === "running").length;
+
+  const targetShiftId = extras.workforce?.target_shift;
+  const shiftObj = (extras.workforce?.shifts || []).find((s: any) => s.id === targetShiftId);
+  const shiftLabel = shiftObj ? `${shiftObj.name} (${shiftObj.label})` : targetShiftId || "Current Shift";
+
+  const shiftPosture =
+    criticalCases > 0 || stoppedLines > 0
+      ? "Critical"
+      : openCases.length > 0 || degradedLines > 0 || (kpis.stale_or_bad_signals ?? 0) > 0
+      ? "Degraded"
+      : "Healthy";
+
+  // KPI 1: Production attainment (strictly from dailyReport or explicit unavailable)
+  const dailyReport = extras.dailyReport;
+  const attainmentPct =
+    dailyReport?.actual_units != null && dailyReport?.target_units > 0
+      ? Math.round((dailyReport.actual_units / dailyReport.target_units) * 100)
+      : null;
+
+  // KPI 4: Qualified workforce coverage
+  const staffingRows = extras.workforce?.staffing || [];
+  const totalReqCrew = staffingRows.reduce((acc: number, s: any) => acc + (s.required || 0), 0);
+  const totalPresentCrew = staffingRows.reduce((acc: number, s: any) => acc + (s.present || 0), 0);
+  const totalCrewGap = staffingRows.reduce((acc: number, s: any) => acc + (s.gap || 0), 0);
+  const workforceCoveragePct =
+    staffingRows.length > 0 && totalReqCrew > 0
+      ? Math.round((totalPresentCrew / totalReqCrew) * 100)
+      : null;
+
+  // Demand limit from configured plant thresholds (never invented)
+  const demandLimitThreshold = (extras.config?.thresholds || []).find(
+    (t: any) => t.key === "optimization_demand_limit_kw"
+  );
+  const configuredDemandLimitKw =
+    demandLimitThreshold?.value_num != null ? Number(demandLimitThreshold.value_num) : null;
+
+  // Line power series with explicit missing/stale signal detection
+  const demandBars: DemandSeriesBar[] = useMemo(() => {
+    const secMap = new Map<string, any>(
+      (extras.energy?.line_sec || []).map((row: any) => [row.line_id, row])
+    );
+    return lines.map((line: any) => {
+      const secRow = secMap.get(line.id);
+      const linePowerSignal = signals.find(
+        (s: any) => s.metric_key === "kw" && (s.asset_id === line.id || s.sensor_id?.includes(line.short_code))
+      );
+      const qFlag = linePowerSignal?.quality_flag || "good";
+      const kwVal =
+        qFlag === "missing" || qFlag === "stale"
+          ? null
+          : secRow?.current_kw ?? line.current_kw ?? null;
+      return {
+        id: line.id,
+        label: line.short_code || line.id,
+        kw: kwVal != null ? Number(kwVal) : null,
+        qualityFlag: kwVal == null && qFlag === "good" ? "missing" : qFlag,
+        status: line.status,
+        driftPct: secRow?.drift_pct ?? null,
+      };
+    });
+  }, [lines, extras.energy?.line_sec, signals]);
+
+  const totalLineKw = useMemo(() => {
+    const valid = demandBars.map((b) => b.kw).filter((v): v is number => v != null);
+    if (valid.length === 0) return null;
+    return valid.reduce((a, b) => a + b, 0);
+  }, [demandBars]);
+
+  // Domain Health Panel items derived from live API responses
+  const domainHealthItems: DomainHealthItem[] = useMemo(() => {
+    const lineSec = extras.energy?.line_sec || [];
+    const driftCount = lineSec.filter((l: any) => l.drift_pct != null && Math.abs(l.drift_pct) >= 10).length;
+    const pendingMv = (extras.energy?.mv_records || []).filter((m: any) => m.status === "Pending").length;
+    const abnormalAssets = assets.filter((a: any) => a.state !== "normal").length;
+    const openEhs = (extras.ehs?.incidents || []).filter((e: any) => !e.hazard_cleared).length;
+    const activePermits = (extras.permits?.permits || []).filter((p: any) => p.status === "active").length;
+
+    return [
+      {
+        key: "production",
+        title: "Production & Quality",
+        status: stoppedLines > 0 ? "Stopped" : degradedLines > 0 ? "Degraded" : "Healthy",
+        metric: `${runningLines}/${lines.length || 0} Running`,
+        detail:
+          stoppedLines > 0
+            ? `${stoppedLines} line stopped · ${kpis.output_loss_uph ?? 0} u/h exposed`
+            : `${lines.length} lines monitored · ${dailyReport?.bottleneck_lines?.length ?? 0} bottlenecks`,
+        route: "/incidents",
+      },
+      {
+        key: "utilities",
+        title: "Utilities & Equipment",
+        status:
+          abnormalAssets > 0 || (kpis.stale_or_bad_signals ?? 0) > 0
+            ? criticalCases > 0
+              ? "Critical"
+              : "Degraded"
+            : "Healthy",
+        metric: `${assets.length - abnormalAssets}/${assets.length || 0} Normal`,
+        detail:
+          (kpis.stale_or_bad_signals ?? 0) > 0
+            ? `${kpis.stale_or_bad_signals} stale/bad signal(s) blocking recovery`
+            : `${abnormalAssets} abnormal asset(s) across zones`,
+        route: "/recovery",
+      },
+      {
+        key: "energy",
+        title: "Energy & M&V",
+        status: driftCount > 0 ? "Degraded" : pendingMv > 0 ? "Pending" : "Healthy",
+        metric: vs.factory_sec_kwh_per_unit != null ? `${vs.factory_sec_kwh_per_unit} kWh/u` : "N/A",
+        detail:
+          extras.energy?.current_tariff?.name
+            ? `${extras.energy.current_tariff.name} tariff · ${pendingMv} M&V pending`
+            : "Tariff telemetry status",
+        route: "/energy",
+      },
+      {
+        key: "workforce",
+        title: "Workforce Coverage",
+        status:
+          workforceCoveragePct == null
+            ? "Pending"
+            : totalCrewGap > 0
+            ? "Degraded"
+            : "Healthy",
+        metric: workforceCoveragePct != null ? `${workforceCoveragePct}% Covered` : "Unavailable",
+        detail:
+          workforceCoveragePct != null
+            ? `${totalPresentCrew}/${totalReqCrew} on ${shiftLabel} · ${totalCrewGap} gap`
+            : "Shift staffing telemetry loading or unavailable",
+        route: "/workforce",
+      },
+      {
+        key: "ehs",
+        title: "EHS & Permits",
+        status: openEhs > 0 ? "Critical" : "Healthy",
+        metric: `${openEhs} Open Hazard${openEhs === 1 ? "" : "s"}`,
+        detail: `${activePermits} active LOTO/work permit(s) · advisory only`,
+        route: "/ehs",
+      },
+    ];
+  }, [
+    extras,
+    assets,
+    lines.length,
+    runningLines,
+    stoppedLines,
+    degradedLines,
+    criticalCases,
+    kpis.output_loss_uph,
+    kpis.stale_or_bad_signals,
+    vs.factory_sec_kwh_per_unit,
+    dailyReport?.bottleneck_lines?.length,
+    workforceCoveragePct,
+    totalPresentCrew,
+    totalReqCrew,
+    totalCrewGap,
+    shiftLabel,
+  ]);
+
+  if (loading && !board) {
+    return (
+      <PageContainer>
+        <LoadingSkeleton rows={5} />
+      </PageContainer>
+    );
+  }
+
+  if (error && !board) {
+    return (
+      <PageContainer>
+        <ErrorState message={error} onRetry={refresh} />
+      </PageContainer>
+    );
+  }
+
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">Operations Board · {board?.plant?.short_name || plantId}</h1>
-          <p className="text-xs text-muted-foreground">
-            Event-driven synthetic plant view ({board?.plant?.manufacturing_type}) · Simulated plant time:{" "}
-            <span className="font-mono text-foreground">{fmtLocalTime(board?.simulation?.sim_time_local)} ({board?.plant?.timezone})</span>{" "}
-            (UTC stored in PostgreSQL)
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="destructive" disabled={injecting} onClick={() => injectCompressorFault("good")}>
-            <AlertTriangle className="w-3.5 h-3.5" /> Inject Compressor Drop (4.55 bar)
-          </Button>
-          <Button size="sm" variant="warning" disabled={injecting} onClick={() => injectCompressorFault("stale")}>
-            <Radio className="w-3.5 h-3.5" /> Inject Stale Reading
-          </Button>
-        </div>
-      </div>
+    <PageContainer>
+      <PageHeader
+        meta={
+          <>
+            <DataSourceIndicator kind={board?.plant?.is_synthetic === false ? "live" : "synthetic"} />
+            <Badge variant="info">
+              <ShieldCheck className="w-3 h-3" aria-hidden="true" />
+              Advisory Only · No Direct PLC / SCADA Writes
+            </Badge>
+          </>
+        }
+        title={`Operations Overview · ${board?.plant?.short_name || plantId}`}
+        subtitle={`${board?.plant?.manufacturing_type || "Manufacturing Operations"} · Plant clock ${fmtLocalTime(board?.simulation?.sim_time_local)} (${board?.plant?.timezone || "UTC"})`}
+        actions={
+          board?.plant?.is_synthetic !== false ? (
+            <div
+              className="inline-flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-panel px-2 py-1.5"
+              aria-label="Synthetic Demo Controls"
+            >
+              <span className="text-[11px] font-semibold text-muted-foreground px-1">
+                Demo Injection:
+              </span>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={injecting}
+                onClick={() => injectCompressorFault("good")}
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Drop 4.55 bar
+              </Button>
+              <Button
+                size="sm"
+                variant="warning"
+                disabled={injecting}
+                onClick={() => injectCompressorFault("stale")}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                Stale Signal
+              </Button>
+            </div>
+          ) : undefined
+        }
+      />
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
-        <Card>
-          <CardHeader><CardTitle>Open Cases</CardTitle></CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{kpis.open_cases ?? 0}</div>
-            <div className="text-[11px] text-muted-foreground">{kpis.active_alarms ?? 0} active alarm(s)</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle>Line Exposure</CardTitle></CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-rose-400">{kpis.stopped_lines ?? 0} / {lines.length}</div>
-            <div className="text-[11px] text-muted-foreground">{kpis.output_loss_uph ?? 0} units/h at risk</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle>Signal Quality</CardTitle></CardHeader>
-          <CardContent>
-            <div className={`text-2xl font-bold ${(kpis.stale_or_bad_signals ?? 0) > 0 ? "text-amber-400" : "text-emerald-400"}`}>
-              {(kpis.stale_or_bad_signals ?? 0) > 0 ? `${kpis.stale_or_bad_signals} Alert` : "100% Good"}
+      {/* Section A — Shift Overview Panel */}
+      <Card className="p-4 sm:p-5 bg-panel/75">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Shift Overview
+              </span>
+              <StatusBadge status={shiftPosture} />
+              <Badge variant="default">{shiftLabel}</Badge>
             </div>
-            <div className="text-[11px] text-muted-foreground">Stale data blocks claims</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle>Dedupe Guard</CardTitle></CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{kpis.duplicates_suppressed ?? 0}</div>
-            <div className="text-[11px] text-muted-foreground">Replayed events suppressed</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle>Verified Savings</CardTitle></CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-emerald-400">{kpis.verified_savings_kwh ?? 0} kWh</div>
-            <div className="text-[11px] text-muted-foreground">{currencySymbol}{(kpis.verified_savings ?? 0).toLocaleString()} M&V verified</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle>Pending Est. Energy</CardTitle></CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-amber-300">{kpis.pending_estimated_kwh ?? 0} kWh</div>
-            <div className="text-[11px] text-muted-foreground">Not counted until M&V passes</div>
-          </CardContent>
-        </Card>
-      </div>
+            <p className="text-[13px] text-foreground leading-relaxed">
+              {openCases.length === 0
+                ? `All ${lines.length} production lines are within configured limits with zero active disruption cases.`
+                : `${openCases.length} active operational case${openCases.length > 1 ? "s" : ""} across ${stoppedLines} stopped and ${degradedLines} degraded line(s). Estimated open exposure: ${currencySymbol}${Number(vs.open_risk_exposure ?? 0).toLocaleString()}.`}
+            </p>
+          </div>
 
-      {/* Plant-Level Operational Value Summary */}
-      <Card className="border-sky-800/40 bg-sky-950/10">
-        <CardHeader>
-          <CardTitle>Plant-Level Operational Value Summary (Synthetic / Estimated Basis)</CardTitle>
-          <Badge variant="info">Est. vs Verified Tracked Separately</Badge>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Open Risk Exposure</div>
-              <div className="font-bold text-sm text-rose-300">{currencySymbol}{(vs.open_risk_exposure ?? 0).toLocaleString()}</div>
-            </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Avg MTTA</div>
-              <div className="font-bold text-sm">{vs.mtta_seconds != null ? `${(vs.mtta_seconds / 60).toFixed(1)} min` : "—"}</div>
-            </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Avg MTTR</div>
-              <div className="font-bold text-sm">{vs.mttr_seconds != null ? `${(vs.mttr_seconds / 60).toFixed(1)} min` : "—"}</div>
-            </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Cumul. Downtime</div>
-              <div className="font-bold text-sm">{vs.cumulative_est_downtime_min ?? 0} min</div>
-            </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">SEC / Cost/Unit</div>
-              <div className="font-bold text-sm">
-                {vs.factory_sec_kwh_per_unit ?? "—"} kWh/u
-                {vs.energy_cost_per_unit != null ? ` (${currencySymbol}${vs.energy_cost_per_unit})` : ""}
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs">
+              <div className="text-[11px] text-muted-foreground">Open Risk (Est.)</div>
+              <div className="font-bold text-sm text-critical tabular-nums-data">
+                {vs.open_risk_exposure != null
+                  ? `${currencySymbol}${Number(vs.open_risk_exposure).toLocaleString()}`
+                  : "Unavailable"}
               </div>
             </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Action Completion</div>
-              <div className="font-bold text-sm">{vs.action_completion_pct ?? 0}%</div>
+            <div className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs">
+              <div className="text-[11px] text-muted-foreground">M&amp;V Verified Savings</div>
+              <div className="font-bold text-sm text-success tabular-nums-data">
+                {kpis.verified_savings_kwh ?? 0} kWh ({currencySymbol}
+                {Number(kpis.verified_savings ?? 0).toLocaleString()})
+              </div>
             </div>
-            <div className="p-2 rounded bg-secondary/40 border border-border">
-              <div className="text-[11px] text-muted-foreground">Verification Pass</div>
-              <div className="font-bold text-sm text-emerald-300">{vs.verification_pass_pct ?? 0}%</div>
+            <div className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs">
+              <div className="text-[11px] text-muted-foreground">Avg MTTA / MTTR</div>
+              <div className="font-bold text-sm text-foreground tabular-nums-data">
+                {vs.mtta_seconds != null ? fmtDuration(vs.mtta_seconds) : "—"} /{" "}
+                {vs.mttr_seconds != null ? fmtDuration(vs.mttr_seconds) : "—"}
+              </div>
             </div>
+            <Button size="sm" variant="outline" onClick={() => navigate("/handover")}>
+              <Cpu className="w-3.5 h-3.5" /> Shift Handover <ArrowRight className="w-3.5 h-3.5" />
+            </Button>
           </div>
-        </CardContent>
+        </div>
       </Card>
 
-      {/* Data Quality Banner if stale/missing present */}
-      {qualityEvents.length > 0 && (
-        <Card className="border-amber-600/60 bg-amber-950/20">
-          <CardContent className="pt-3.5 flex items-start gap-3">
-            <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-            <div className="text-xs space-y-1">
-              <div className="font-semibold text-amber-200">
-                Data Quality Warning — Stale or Missing Readings Detected ({qualityEvents.length})
-              </div>
-              <div className="text-amber-200/80">
-                {qualityEvents[0].details} Stale readings are visible and cannot support recovery or energy savings claims.
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      {/* Telemetry Data Quality Warning Banner */}
+      <DataQualityBanner
+        qualityEvents={qualityEvents}
+        staleCount={kpis.stale_or_bad_signals ?? 0}
+        onInspect={() => navigate("/recovery")}
+      />
 
-      {/* Prioritized Incidents & Line States */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle>Ranked Incident Cases (Unified Workflow)</CardTitle>
-            <Button size="sm" variant="outline" onClick={() => navigate("/incidents")}>
-              Workspace <ArrowRight className="w-3 h-3" />
-            </Button>
-          </CardHeader>
-          <CardContent>
-            {cases.length === 0 ? (
-              <div className="text-xs text-muted-foreground py-8 text-center border border-dashed border-border rounded-md">
-                <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto mb-1.5" />
-                No active incidents. Use <span className="font-semibold text-foreground">Run AC-01</span> or{" "}
-                <span className="font-semibold text-foreground">Inject AC-01 Pressure Drop</span> to start the end-to-end scenario.
-              </div>
+      {/* Section B — 4 Equal-Width KPI Cards */}
+      <MetricGrid>
+        <MetricCard
+          domain="production"
+          title="Production Attainment"
+          sourceTag={
+            dailyReport?.actual_units_basis === "interval_counter" ? (
+              <DataSourceIndicator kind="verified" />
+            ) : dailyReport?.actual_units != null ? (
+              <DataSourceIndicator kind="estimated" />
+            ) : undefined
+          }
+          value={
+            extrasLoading && !dailyReport ? (
+              "Loading…"
+            ) : attainmentPct != null ? (
+              `${attainmentPct}%`
             ) : (
-              <div className="space-y-2.5">
-                {cases.map((c: any) => (
-                  <div
-                    key={c.id}
-                    onClick={() => navigate(`/incidents/${c.id}`)}
-                    className="p-3 rounded-lg border border-border bg-secondary/40 hover:bg-secondary/80 cursor-pointer transition-colors"
-                  >
-                    <div className="flex flex-wrap items-center gap-2 mb-1">
-                      <span className="font-mono text-xs font-bold text-primary">{c.case_code}</span>
-                      <Badge variant={severityVariant(c.severity)}>{c.severity}</Badge>
-                      <Badge variant={statusVariant(c.status)}>{c.status}</Badge>
-                      <Badge variant="purple">
-                        {c.priority_rank_label} ({c.priority_score})
-                      </Badge>
-                      {c.escalated && <Badge variant="bad">Escalated L{c.approval_level}</Badge>}
-                      <span className="ml-auto text-[11px] text-muted-foreground">
-                        Owner: <span className="text-foreground font-medium">{c.owner_name} ({c.owner_role})</span> · Ack: {c.ack_status}
-                      </span>
-                    </div>
-                    <div className="text-sm font-medium">{c.title}</div>
-                    <div className="text-xs text-muted-foreground mt-1 flex flex-wrap gap-3">
-                      <span>Domains: {(c.domains_involved || []).join(", ")}</span>
-                      <span>Lines: {(c.affected_lines || []).join(", ") || "—"}</span>
-                      <span>Output loss: {c.business_impact?.output_loss_uph ?? 0} u/h</span>
-                      <span>Exposure: {c.currency_symbol || currencySymbol}{(c.business_impact?.estimated_total_exposure ?? 0).toLocaleString()}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
+              <UnavailableData label="Unavailable" />
+            )
+          }
+          statusTone={
+            attainmentPct == null
+              ? "neutral"
+              : attainmentPct >= 95
+              ? "ok"
+              : attainmentPct >= 80
+              ? "warn"
+              : "bad"
+          }
+          subtext={
+            dailyReport?.actual_units != null
+              ? `${Number(dailyReport.actual_units).toLocaleString()} / ${Number(dailyReport.target_units).toLocaleString()} units (${dailyReport.actual_units_basis})`
+              : "Shift interval unit counters unavailable; cumulative lifetime order totals are not treated as shift attainment."
+          }
+          statusLabel={`${runningLines}/${lines.length} lines running · ${kpis.output_loss_uph ?? 0} u/h exposed`}
+          onClick={() => navigate("/incidents")}
+        />
 
-        <Card>
-          <CardHeader><CardTitle>Production Lines & Order Urgency</CardTitle></CardHeader>
-          <CardContent className="space-y-2.5">
-            {lines.map((l: any) => {
-              const ord = orders.find((o: any) => o.line_id === l.id);
-              return (
-                <div key={l.id} className="p-2.5 rounded-md border border-border bg-secondary/30">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold">{l.name}</span>
-                    <Badge variant={statusVariant(l.status)}>{l.status}</Badge>
-                  </div>
-                  <div className="text-[11px] text-muted-foreground mt-1 flex justify-between">
-                    <span>Output: {l.units_per_hour_actual}/{l.rated_uph} u/h</span>
-                    <span>Load: {l.current_kw} kW</span>
-                  </div>
-                  {ord && (
-                    <div className="text-[11px] mt-1 flex items-center justify-between text-sky-300">
-                      <span>{ord.order_code} ({ord.urgency_tier})</span>
-                      <span>{currencySymbol}{ord.revenue_per_hour.toLocaleString()}/h</span>
-                    </div>
-                  )}
-                  {l.status_reason && (
-                    <div className="text-[11px] text-rose-300 mt-1">{l.status_reason}</div>
-                  )}
-                </div>
-              );
-            })}
-          </CardContent>
-        </Card>
-      </div>
+        <MetricCard
+          domain="utilities"
+          title="Active Incidents"
+          value={kpis.open_cases ?? 0}
+          statusTone={criticalCases > 0 ? "bad" : openCases.length > 0 ? "warn" : "ok"}
+          subtext={
+            openCases.length > 0
+              ? `${criticalCases} critical · ${escalatedCases} SLA escalated`
+              : "Zero open cross-domain disruptions"
+          }
+          statusLabel={`${kpis.active_alarms ?? 0} active alarm(s) · ${kpis.duplicates_suppressed ?? 0} deduped`}
+          onClick={() => navigate("/incidents")}
+        />
 
-      {/* 2D Plant Zone Grid & Key Telemetry */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card>
-          <CardHeader><CardTitle>2D Synthetic Plant Zone Map</CardTitle></CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {zones.map((z: any) => {
-                const line = lines.find((l: any) => l.zone_id === z.id);
-                const badAsset = (board?.assets || []).find((a: any) => a.zone_id === z.id && a.state !== "normal");
-                const tone =
-                  line?.status === "stopped" || badAsset?.state === "critical"
-                    ? "border-rose-600/80 bg-rose-950/30"
-                    : line?.status === "degraded" || badAsset?.state === "warning"
-                    ? "border-amber-600/80 bg-amber-950/30"
-                    : badAsset?.state === "action"
-                    ? "border-sky-500/80 bg-sky-950/30"
-                    : "border-border bg-secondary/30";
-                return (
-                  <div key={z.id} className={`p-2 rounded border ${tone}`}>
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-mono font-bold">{z.id}</span>
-                      <span className="text-muted-foreground uppercase text-[10px]">{z.kind}</span>
-                    </div>
-                    <div className="text-[11px] font-medium mt-0.5 line-clamp-2">{z.name}</div>
-                    {badAsset && <div className="text-[10px] text-rose-300 mt-1">{badAsset.id}: {badAsset.state}</div>}
-                    {line && <div className="text-[10px] text-muted-foreground mt-0.5">{line.status}</div>}
-                  </div>
-                );
-              })}
-            </div>
-          </CardContent>
-        </Card>
+        <MetricCard
+          domain="energy"
+          title="Energy Intensity"
+          sourceTag={
+            kpis.pending_estimated_kwh ? <DataSourceIndicator kind="estimated" /> : undefined
+          }
+          value={
+            vs.factory_sec_kwh_per_unit != null ? (
+              `${vs.factory_sec_kwh_per_unit} kWh/u`
+            ) : (
+              <UnavailableData label="Unavailable" />
+            )
+          }
+          statusTone={vs.factory_sec_kwh_per_unit != null ? "ai" : "neutral"}
+          subtext={
+            vs.energy_cost_per_unit != null
+              ? `${currencySymbol}${vs.energy_cost_per_unit}/unit · ${kpis.pending_estimated_kwh ?? 0} kWh pending M&V`
+              : "Pending M&V savings remain separate from verified outcomes"
+          }
+          statusLabel={`${kpis.verified_savings_kwh ?? 0} kWh M&V verified`}
+          onClick={() => navigate("/energy")}
+        />
 
-        <Card>
-          <CardHeader><CardTitle>Live Synthetic Signals & Freshness</CardTitle></CardHeader>
-          <CardContent>
-            <div className="max-h-64 overflow-auto">
-              <table className="w-full text-xs">
-                <thead className="text-left text-[11px] text-muted-foreground border-b border-border">
-                  <tr>
-                    <th className="py-1.5">Sensor</th>
-                    <th>Asset</th>
-                    <th>Value</th>
-                    <th>Rule</th>
-                    <th>Quality</th>
-                    <th>Plant Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/50">
-                  {signals.slice(0, 12).map((s: any) => (
-                    <tr key={s.sensor_id}>
-                      <td className="py-1.5 font-mono text-[11px]">{s.sensor_id}</td>
-                      <td>{s.asset_id}</td>
-                      <td className="font-semibold">
-                        {s.value != null ? `${s.value} ${s.unit}` : "MISSING"}
-                      </td>
-                      <td>{s.rule_code || "—"}</td>
-                      <td><Badge variant={statusVariant(s.quality_flag)}>{s.quality_flag}</Badge></td>
-                      <td className="font-mono text-[11px] text-muted-foreground">{fmtLocalTime(s.ts_local)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
+        <MetricCard
+          domain="workforce"
+          title="Qualified Workforce Coverage"
+          value={
+            extrasLoading && !extras.workforce ? (
+              "Loading…"
+            ) : workforceCoveragePct != null ? (
+              `${workforceCoveragePct}%`
+            ) : (
+              <UnavailableData label="Unavailable" />
+            )
+          }
+          statusTone={
+            workforceCoveragePct == null
+              ? "neutral"
+              : totalCrewGap > 0
+              ? "warn"
+              : "ok"
+          }
+          subtext={
+            workforceCoveragePct != null
+              ? `${totalPresentCrew} present of ${totalReqCrew} required (${totalCrewGap} gap on ${targetShiftId || "shift"})`
+              : "Shift coverage requirements unavailable from current roster view"
+          }
+          statusLabel={
+            extras.workforce?.workforce_risk?.risk_level
+              ? `Staffing risk: ${extras.workforce.workforce_risk.risk_level}`
+              : "Deterministic eligibility active"
+          }
+          onClick={() => navigate("/workforce")}
+        />
+      </MetricGrid>
+
+      {/* Section C — Primary Split Row: Priority Incidents (65%) + Needs Your Attention (35%) */}
+      <ResponsiveGrid cols="split-65-35">
+        <div className="xl:col-span-8 min-w-0">
+          <PriorityIncidentTable
+            cases={cases}
+            currencySymbol={currencySymbol}
+            onSelectCase={(caseId) => navigate(`/incidents/${caseId}`)}
+            onOpenWorkspace={() => navigate("/incidents")}
+          />
+        </div>
+        <div className="xl:col-span-4 min-w-0">
+          <DecisionQueue
+            approvals={extras.queue?.pending_approvals || []}
+            actions={extras.queue?.actions || []}
+            cases={cases}
+            currentRole={role}
+            canApprove={canApprove}
+            canExecuteActions={canExecuteActions}
+            onInspectCase={(caseId) => navigate(`/incidents/${caseId}`)}
+            onOpenActionQueue={() => navigate("/actions")}
+            onAcknowledgeCase={handleAckCase}
+            busyCaseId={ackBusyCaseId}
+          />
+        </div>
+      </ResponsiveGrid>
+
+      {/* Section D — Secondary Row: Energy Demand Chart + Plant Health Panel */}
+      <ResponsiveGrid cols="2">
+        <EnergyDemandChart
+          bars={demandBars}
+          totalKw={totalLineKw}
+          demandLimitKw={configuredDemandLimitKw}
+          tariffName={extras.energy?.current_tariff?.name}
+          tariffRate={extras.energy?.current_tariff?.rate_per_kwh}
+          currencySymbol={currencySymbol}
+          onOpenEnergy={() => navigate("/energy")}
+        />
+
+        <DomainHealthPanel
+          items={domainHealthItems}
+          onNavigate={(route) => navigate(route)}
+        />
+      </ResponsiveGrid>
+    </PageContainer>
   );
 }

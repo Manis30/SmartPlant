@@ -29,6 +29,7 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const debounceTimer = useRef<number | null>(null);
+  const inflightAbort = useRef<AbortController | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -40,24 +41,36 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refresh = useCallback(async () => {
+    inflightAbort.current?.abort();
+    const controller = new AbortController();
+    inflightAbort.current = controller;
     try {
-      const data = await api.operationsBoard(role, plantId);
-      setBoard(data);
-      setError(null);
+      const data = await api.operationsBoard(role, plantId, controller.signal);
+      if (!controller.signal.aborted) {
+        setBoard(data);
+        setError(null);
+      }
     } catch (e: any) {
+      if (e?.name === "AbortError") return;
       setError(e?.message || "Failed to load operations board");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [role, plantId]);
 
   useEffect(() => {
     setLoading(true);
     refresh();
+    return () => {
+      inflightAbort.current?.abort();
+    };
   }, [refresh]);
 
   useEffect(() => {
-    const es = new EventSource("/api/v1/live/stream");
+    let wasDisconnected = false;
+    const es = new EventSource(`/api/v1/live/stream?plant_id=${encodeURIComponent(plantId)}`);
     const onUpdate = () => {
       if (debounceTimer.current) window.clearTimeout(debounceTimer.current);
       debounceTimer.current = window.setTimeout(() => {
@@ -66,6 +79,12 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
     };
     es.addEventListener("connected", () => {
       setSseConnected(true);
+      if (wasDisconnected) {
+        wasDisconnected = false;
+        refresh();
+      }
+    });
+    es.addEventListener("resync_required", () => {
       refresh();
     });
     [
@@ -90,13 +109,16 @@ export function PlantProvider({ children }: { children: React.ReactNode }) {
       "live_stream_toggled",
       "telemetry_tick",
     ].forEach((ev) => es.addEventListener(ev, onUpdate));
-    es.onerror = () => setSseConnected(false);
+    es.onerror = () => {
+      wasDisconnected = true;
+      setSseConnected(false);
+    };
     return () => {
       if (debounceTimer.current) window.clearTimeout(debounceTimer.current);
       es.close();
       setSseConnected(false);
     };
-  }, [refresh]);
+  }, [refresh, plantId]);
 
   const currencySymbol = board?.plant?.currency_symbol || (plantId === "PL-02" ? "$" : "₹");
 

@@ -3,32 +3,154 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    --background: 222 47% 7%;
-    --foreground: 213 31% 92%;
-    --card: 222 44% 11%;
-    --card-foreground: 213 31% 92%;
-    --primary: 248 72% 65%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 222 36% 17%;
-    --secondary-foreground: 213 31% 90%;
-    --muted: 222 36% 16%;
-    --muted-foreground: 215 20% 65%;
-    --accent: 222 36% 19%;
-    --accent-foreground: 210 40% 98%;
-    --destructive: 0 72% 51%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 220 32% 20%;
-    --input: 220 32% 22%;
-    --ring: 248 72% 65%;
-    --radius: 0.6rem;
+  /* Arctic Precision — v1.0 (Approved Primary Light Theme) */
+  :root,
+  .light {
+    --sp-canvas-rgb: 228 237 247; /* #E4EDF7 */
+    --sp-panel-rgb: 240 246 252; /* #F0F6FC */
+    --sp-surface-rgb: 255 255 255; /* #FFFFFF */
+    --sp-primary-rgb: 33 107 213; /* #216BD5 */
+    --sp-primary-fg-rgb: 255 255 255; /* #FFFFFF */
+    --sp-fg-rgb: 21 43 66; /* #152B42 */
+    --sp-muted-fg-rgb: 80 105 128; /* #506980 */
+    --sp-border-rgb: 214 227 241; /* #D6E3F1 */
+    --sp-selected-rgb: 220 235 252; /* #DCEBFC */
+
+    --sp-critical-rgb: 181 47 67; /* #B52F43 */
+    --sp-critical-bg-rgb: 252 233 237; /* #FCE9ED */
+    --sp-warning-rgb: 146 90 12; /* #925A0C */
+    --sp-warning-bg-rgb: 255 240 215; /* #FFF0D7 */
+    --sp-success-rgb: 19 120 93; /* #13785D */
+    --sp-success-bg-rgb: 224 243 235; /* #E0F3EB */
+    --sp-ai-rgb: 105 82 186; /* #6952BA */
+    --sp-ai-bg-rgb: 241 238 252;
+
+    /* Domain Decorative Identity Accents */
+    --sp-domain-energy-rgb: 105 82 186; /* #6952BA */
+    --sp-domain-utilities-rgb: 33 107 213; /* #216BD5 */
+    --sp-domain-workforce-rgb: 19 120 93; /* #13785D */
+    --sp-domain-ehs-rgb: 146 90 12; /* #925A0C */
+    --sp-domain-production-rgb: 40 119 168; /* #2877A8 */
+
+    /* Derived Interactive & Surface States */
+    --sp-secondary-rgb: 235 242 250;
+    --sp-secondary-fg-rgb: 21 43 66;
+    --sp-muted-rgb: 232 240 248;
+    --sp-accent-rgb: 226 238 251;
+    --sp-accent-fg-rgb: 21 43 66;
+    --sp-hover-rgb: 237 244 252;
+    --sp-active-rgb: 211 228 248;
+    --sp-disabled-rgb: 237 242 248;
+    --sp-disabled-fg-rgb: 127 148 168;
+    --sp-input-rgb: 255 255 255;
+    --sp-popover-rgb: 255 255 255;
+    --sp-tooltip-rgb: 21 43 66;
+    --sp-tooltip-fg-rgb: 255 255 255;
+    --sp-dialog-rgb: 255 255 255;
+    --sp-selected-row-rgb: 220 235 252;
+    --sp-skeleton-rgb: 219 231 244;
+
+    /* Chart Tokens */
+    --sp-chart-grid-rgb: 214 227 241;
+    --sp-chart-series-1-rgb: 33 107 213; /* Primary Blue */
+    --sp-chart-series-2-rgb: 105 82 186; /* Energy Violet */
+    --sp-chart-series-3-rgb: 19 120 93; /* Success Emerald */
+    --sp-chart-series-4-rgb: 146 90 12; /* Demand Amber */
+    --sp-chart-series-5-rgb: 40 119 168; /* Production Cyan */
+
+    --sp-shadow-card: 0 4px 12px rgba(119, 150, 185, 0.12);
+    --sp-shadow-elevated: 0 10px 28px rgba(21, 43, 66, 0.12);
+    --radius: 0.75rem;
+  }
+
+  /* Midnight Frost — Secondary Dark Adaptation (pending separate visual sign-off) */
+  .dark {
+    --sp-canvas-rgb: 17 29 45; /* #111D2D */
+    --sp-panel-rgb: 25 40 60; /* #19283C */
+    --sp-surface-rgb: 32 50 73; /* #203249 */
+    --sp-primary-rgb: 91 157 244; /* #5B9DF4 */
+    --sp-primary-fg-rgb: 14 26 43;
+    --sp-fg-rgb: 237 244 255; /* #EDF4FF */
+    --sp-muted-fg-rgb: 155 175 200; /* #9BAFC8 */
+    --sp-border-rgb: 46 67 93; /* #2E435D */
+    --sp-selected-rgb: 38 62 94;
+
+    --sp-critical-rgb: 244 122 139;
+    --sp-critical-bg-rgb: 59 30 40;
+    --sp-warning-rgb: 245 183 86;
+    --sp-warning-bg-rgb: 55 42 23;
+    --sp-success-rgb: 91 208 172;
+    --sp-success-bg-rgb: 21 53 45;
+    --sp-ai-rgb: 169 149 245;
+    --sp-ai-bg-rgb: 40 34 70;
+
+    --sp-domain-energy-rgb: 169 149 245;
+    --sp-domain-utilities-rgb: 91 157 244;
+    --sp-domain-workforce-rgb: 91 208 172;
+    --sp-domain-ehs-rgb: 245 183 86;
+    --sp-domain-production-rgb: 96 177 224;
+
+    --sp-secondary-rgb: 28 45 68;
+    --sp-secondary-fg-rgb: 237 244 255;
+    --sp-muted-rgb: 26 41 62;
+    --sp-accent-rgb: 36 58 86;
+    --sp-accent-fg-rgb: 237 244 255;
+    --sp-hover-rgb: 38 60 88;
+    --sp-active-rgb: 45 72 106;
+    --sp-disabled-rgb: 24 38 56;
+    --sp-disabled-fg-rgb: 112 132 158;
+    --sp-input-rgb: 23 36 54;
+    --sp-popover-rgb: 25 40 60;
+    --sp-tooltip-rgb: 237 244 255;
+    --sp-tooltip-fg-rgb: 17 29 45;
+    --sp-dialog-rgb: 32 50 73;
+    --sp-selected-row-rgb: 38 62 94;
+    --sp-skeleton-rgb: 38 58 84;
+
+    --sp-chart-grid-rgb: 46 67 93;
+    --sp-chart-series-1-rgb: 91 157 244;
+    --sp-chart-series-2-rgb: 169 149 245;
+    --sp-chart-series-3-rgb: 91 208 172;
+    --sp-chart-series-4-rgb: 245 183 86;
+    --sp-chart-series-5-rgb: 96 177 224;
+
+    --sp-shadow-card: 0 4px 14px rgba(5, 11, 20, 0.35);
+    --sp-shadow-elevated: 0 12px 30px rgba(5, 11, 20, 0.5);
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body {
+    width: 100%;
+    min-height: 100vh;
+    margin: 0;
+    background-color: rgb(var(--sp-canvas-rgb));
+    color: rgb(var(--sp-fg-rgb));
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #root {
+    width: 100%;
+    min-height: 100vh;
   }
 }
 
-* {
-  @apply border-border;
+.tabular-nums-data {
+  font-variant-numeric: tabular-nums;
 }
 
-body {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

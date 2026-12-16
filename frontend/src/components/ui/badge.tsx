@@ -3,16 +3,16 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-tight whitespace-nowrap border",
+  "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-tight whitespace-nowrap border transition-colors",
   {
     variants: {
       variant: {
-        default: "bg-secondary text-secondary-foreground border-border",
-        ok: "bg-emerald-950/70 text-emerald-300 border-emerald-700/60",
-        warn: "bg-amber-950/70 text-amber-300 border-amber-700/60",
-        bad: "bg-rose-950/80 text-rose-300 border-rose-700/60",
-        info: "bg-sky-950/70 text-sky-300 border-sky-700/60",
-        purple: "bg-violet-950/70 text-violet-300 border-violet-700/60",
+        default: "bg-panel text-muted-foreground border-border",
+        ok: "bg-success-bg text-success border-success/25",
+        warn: "bg-warning-bg text-warning border-warning/25",
+        bad: "bg-critical-bg text-critical border-critical/25",
+        info: "bg-selected text-primary border-primary/25",
+        purple: "bg-ai-bg text-ai border-ai/25",
       },
     },
     defaultVariants: {
@@ -37,10 +37,60 @@ export function severityVariant(sev: string): BadgeProps["variant"] {
 }
 
 export function statusVariant(status: string): BadgeProps["variant"] {
-  if (status === "Closed" || status === "Verified" || status === "Passed" || status === "running" || status === "good") return "ok";
-  if (status === "Pending Approval" || status === "Case Opened" || status === "Approved" || status === "Pending") return "purple";
-  if (status === "In Execution" || status === "In Progress" || status === "Assigned") return "info";
-  if (status === "Verification Failed" || status === "Escalated" || status === "Rejected" || status === "Failed" || status === "stopped" || status === "stale" || status === "missing" || status === "Blocked_Stale_Data") return "bad";
-  if (status === "degraded" || status === "Revision Requested") return "warn";
+  const s = (status || "").trim();
+  if (
+    s === "Closed" ||
+    s === "Verified" ||
+    s === "Passed" ||
+    s === "running" ||
+    s === "Running" ||
+    s === "good" ||
+    s === "Good" ||
+    s === "Active" ||
+    s === "Completed" ||
+    s === "Approved" ||
+    s === "Healthy"
+  ) {
+    return "ok";
+  }
+  if (
+    s === "Pending Approval" ||
+    s === "Case Opened" ||
+    s === "Pending" ||
+    s === "Awaiting Approval"
+  ) {
+    return "purple";
+  }
+  if (
+    s === "In Execution" ||
+    s === "In Progress" ||
+    s === "Assigned" ||
+    s === "Investigating"
+  ) {
+    return "info";
+  }
+  if (
+    s === "Verification Failed" ||
+    s === "Escalated" ||
+    s === "Rejected" ||
+    s === "Failed" ||
+    s === "stopped" ||
+    s === "Stopped" ||
+    s === "stale" ||
+    s === "missing" ||
+    s === "Blocked_Stale_Data" ||
+    s === "Critical"
+  ) {
+    return "bad";
+  }
+  if (
+    s === "degraded" ||
+    s === "Degraded" ||
+    s === "Revision Requested" ||
+    s === "Warning" ||
+    s === "Idle"
+  ) {
+    return "warn";
+  }
   return "default";
 }
