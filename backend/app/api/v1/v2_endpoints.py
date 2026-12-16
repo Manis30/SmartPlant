@@ -818,3 +818,18 @@ def create_plant_nonconformance(
         }
     except ValueError as exc:
         raise HTTPException(404, detail=str(exc)) from exc
+
+
+@router.get("/integrations/source-mappings")
+def list_source_integration_mappings(
+    plant_id: str = Depends(resolve_plant_id),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.adapters.contracts import SOURCE_INTEGRATION_MAPPINGS
+
+    return {
+        "plant_id": plant_id,
+        "count": len(SOURCE_INTEGRATION_MAPPINGS),
+        "mappings": SOURCE_INTEGRATION_MAPPINGS,
+        "advisory_only": True,
+    }

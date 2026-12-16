@@ -142,7 +142,15 @@ class LLMGateway:
         system_prompt: str = "",
         evidence_context: dict[str, Any] | None = None,
         fallback_text: str = "",
+        deadline_mono: float | None = None,
     ) -> DomoChatResponse:
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0.05:
+            return DomoChatResponse(
+                content=fallback_text,
+                tool_calls=[],
+                fallback_used=True,
+                failure_category="domo_deadline_exceeded",
+            )
         if self._is_circuit_open():
             return DomoChatResponse(
                 content=fallback_text,
@@ -192,6 +200,7 @@ class LLMGateway:
                 system_prompt=f"{system_prompt}{schema_instruction}".strip(),
                 tools=tools,
                 fallback_text=fallback_text,
+                deadline_mono=deadline_mono,
             )
             self._record_outcome(
                 succeeded=not resp.fallback_used,
@@ -228,7 +237,11 @@ class LLMGateway:
         evidence_context: dict[str, Any],
         fallback_factory: Callable[[], T],
         extra_validator: Callable[[T], None] | None = None,
+        deadline_mono: float | None = None,
     ) -> JsonValidationResult[T]:
+        import time as _time
+
+        started = _time.monotonic()
         fallback_obj = fallback_factory()
         resp = self.chat(
             messages=[{"role": "USER", "content": [{"type": "TEXT", "text": f"Purpose: {purpose}"}]}],
@@ -240,16 +253,28 @@ class LLMGateway:
             system_prompt=system_prompt,
             evidence_context=evidence_context,
             fallback_text=fallback_obj.model_dump_json(),
+            deadline_mono=deadline_mono,
         )
+        total_in = (resp.usage or {}).get("input_tokens")
+        total_out = (resp.usage or {}).get("output_tokens")
+        model_id = resp.model_id
         if resp.fallback_used:
             return JsonValidationResult(
                 model=fallback_obj,
                 fallback_used=True,
                 repaired=False,
-                validation_error=resp.failure_category,
+                validation_error=resp.failure_category or "domo_fallback",
+                provider_used="deterministic_fallback",
+                model_id=model_id,
+                input_tokens=total_in,
+                output_tokens=total_out,
+                latency_ms=round((_time.monotonic() - started) * 1000.0, 2),
             )
 
         def _repair(err_msg: str) -> str:
+            nonlocal total_in, total_out, model_id
+            if deadline_mono is not None and (deadline_mono - _time.monotonic()) <= 0.1:
+                raise ValueError("repair_deadline_exceeded")
             repair_resp = self.chat(
                 messages=[{
                     "role": "USER",
@@ -266,15 +291,36 @@ class LLMGateway:
                 system_prompt=system_prompt,
                 evidence_context=evidence_context,
                 fallback_text=fallback_obj.model_dump_json(),
+                deadline_mono=deadline_mono,
             )
+            r_in = (repair_resp.usage or {}).get("input_tokens")
+            r_out = (repair_resp.usage or {}).get("output_tokens")
+            if r_in is not None:
+                total_in = (total_in or 0) + r_in
+            if r_out is not None:
+                total_out = (total_out or 0) + r_out
+            model_id = repair_resp.model_id or model_id
+            if repair_resp.fallback_used:
+                raise ValueError(f"repair_provider_fallback:{repair_resp.failure_category}")
             return repair_resp.content
 
-        return json_fallback_provider.parse_or_fallback(
+        parsed = json_fallback_provider.parse_or_fallback(
             raw_text=resp.content,
             schema=schema,
             fallback_factory=fallback_factory,
             repair_callback=_repair,
             extra_validator=extra_validator,
+        )
+        return JsonValidationResult(
+            model=parsed.model,
+            fallback_used=parsed.fallback_used,
+            repaired=parsed.repaired,
+            validation_error=parsed.validation_error,
+            provider_used="deterministic_fallback" if parsed.fallback_used else "domo_ai",
+            model_id=model_id,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            latency_ms=round((_time.monotonic() - started) * 1000.0, 2),
         )
 
     def embed(self, texts: list[str]) -> DomoEmbeddingResult:

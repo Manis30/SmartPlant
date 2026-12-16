@@ -278,6 +278,13 @@ def build_case_graph(
                 "missing_evidence_count": len(dict.fromkeys(missing)),
                 "truncated": truncated,
                 "selected_skills": selected_skills,
+                "tools_selected": list(investigation_data.get("tools_selected") or ()),
+                "provider_used": investigation_data.get("provider_used", "deterministic_fallback"),
+                "model_id": investigation_data.get("model_id"),
+                "latency_ms": investigation_data.get("latency_ms"),
+                "token_usage": investigation_data.get("token_usage") or {},
+                "fallback_reason": investigation_data.get("fallback_reason"),
+                "evidence_completeness": investigation_data.get("evidence_completeness") or {},
             },
         )
         return {

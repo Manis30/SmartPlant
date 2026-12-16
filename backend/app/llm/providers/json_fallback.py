@@ -16,6 +16,11 @@ class JsonValidationResult(Generic[T]):
     fallback_used: bool
     repaired: bool
     validation_error: str | None = None
+    provider_used: str = "deterministic_fallback"
+    model_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    latency_ms: float = 0.0
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -43,7 +48,7 @@ class JsonFallbackProvider:
     ) -> JsonValidationResult[T]:
         def _validate(text: str) -> T:
             parsed = _extract_json_object(text)
-            model = schema.model_validate(parsed)
+            model = schema.model_validate(parsed, strict=False)
             if extra_validator is not None:
                 extra_validator(model)
             return model

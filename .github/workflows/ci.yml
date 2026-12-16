@@ -31,8 +31,6 @@ jobs:
       ALLOW_DEMO_AUTH: "true"
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,6 +38,11 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: uv sync --extra dev
+      - name: Enable pgvector extension and verify availability
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d smartplant_test -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS vector; SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';"
       - name: Provision disposable database roles
         env:
           PGPASSWORD: postgres

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -94,6 +95,12 @@ class InvestigationReport(BaseModel):
     investigation_limitations: list[str] = Field(default_factory=list)
     recommended_next_investigation_steps: list[str] = Field(default_factory=list)
     tools_selected: list[str] = Field(default_factory=list)
+    tool_results: list[dict[str, Any]] = Field(default_factory=list)
+    provider_used: str = "deterministic_fallback"
+    model_id: str | None = None
+    latency_ms: float = 0.0
+    token_usage: dict[str, int | None] = Field(default_factory=dict)
+    fallback_reason: str | None = None
     summary: str
     confidence_basis: str
     fallback_used: bool = True
@@ -543,6 +550,26 @@ def _validate_candidate_report(candidate: InvestigationReport, *, authoritative:
         raise ValueError("investigation_summary_exceeds_120_words")
 
 
+def _summarize_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Produce a compact, redacted digest of a read-only tool output for step-4/5 ingestion."""
+    digest: dict[str, Any] = {"tool": tool_name, "keys": sorted(result.keys())[:10]}
+    if isinstance(result.get("summary"), dict):
+        digest["summary"] = dict(result["summary"])
+    if isinstance(result.get("dependencies"), list):
+        digest["dependency_count"] = len(result["dependencies"])
+    if isinstance(result.get("windows"), list):
+        digest["window_count"] = len(result["windows"])
+    if isinstance(result.get("eligible"), list):
+        digest["eligible_count"] = len(result["eligible"])
+    if isinstance(result.get("permits"), list):
+        digest["permit_count"] = len(result["permits"])
+    if isinstance(result.get("chunks"), list):
+        digest["chunk_count"] = len(result["chunks"])
+    if isinstance(result.get("similar_cases"), list):
+        digest["similar_case_count"] = len(result["similar_cases"])
+    return digest
+
+
 def _execute_tool_plan(
     ctx_factory: Any,
     *,
@@ -551,6 +578,9 @@ def _execute_tool_plan(
     plan: list[tuple[str, dict[str, Any]]],
     max_calls: int = _MAX_INVESTIGATION_TOOL_CALLS,
     max_seconds: float = _MAX_INVESTIGATION_SECONDS,
+    deadline_mono: float | None = None,
+    seen_calls: set[str] | None = None,
+    digests_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str], list[str], bool]:
     """Run dynamic read-only tool plan, using either shared ctx_db or short independent Session per call."""
     from app.agentic.tools import BoundedToolBudgetError, INVESTIGATOR_TOOLS, ToolCallContext
@@ -560,13 +590,25 @@ def _execute_tool_plan(
     extra_missing: list[str] = []
     truncated = False
     started_mono = time.monotonic()
+    effective_deadline = deadline_mono if deadline_mono is not None else (started_mono + max_seconds)
+    seen = seen_calls if seen_calls is not None else set()
 
     for tool_name, raw_args in plan:
-        if len(executed) >= max_calls or (time.monotonic() - started_mono) > max_seconds:
+        rem_sec = effective_deadline - time.monotonic()
+        if len(executed) >= max_calls or rem_sec <= 0.0:
             truncated = True
             extra_missing.append("investigation_budget_limit_reached")
             break
         if tool_name not in _DETACHED_READ_ONLY_TOOLS or tool_name not in INVESTIGATOR_TOOLS:
+            continue
+        req_plant = raw_args.get("plant_id")
+        if req_plant is not None and str(req_plant) != plant_id:
+            extra_missing.append(f"rejected_cross_tenant_tool_arg:{tool_name}")
+            continue
+        sig_payload = {k: v for k, v in raw_args.items() if k != "plant_id"}
+        call_sig = f"{tool_name}:{json.dumps(sig_payload, sort_keys=True, default=str)}"
+        if call_sig in seen:
+            extra_missing.append(f"rejected_repeated_tool:{tool_name}")
             continue
         fn = INVESTIGATOR_TOOLS[tool_name]
         try:
@@ -574,7 +616,7 @@ def _execute_tool_plan(
                 ctx = ToolCallContext(
                     ctx_factory, plant_id=plant_id, case_id=case_id,
                     max_calls=max_calls - len(executed),
-                    max_seconds=max(0.1, max_seconds - (time.monotonic() - started_mono)),
+                    max_seconds=max(0.1, rem_sec),
                 )
                 result = fn(ctx, {**raw_args, "plant_id": plant_id})
             else:
@@ -583,11 +625,14 @@ def _execute_tool_plan(
                     ctx = ToolCallContext(
                         short_db, plant_id=plant_id, case_id=case_id,
                         max_calls=max_calls - len(executed),
-                        max_seconds=max(0.1, max_seconds - (time.monotonic() - started_mono)),
+                        max_seconds=max(0.1, rem_sec),
                     )
                     result = fn(ctx, {**raw_args, "plant_id": plant_id})
                     short_db.commit()
+            seen.add(call_sig)
             executed.append(tool_name)
+            if digests_out is not None and isinstance(result, dict):
+                digests_out.append(_summarize_tool_result(tool_name, result))
             if tool_name == "query_telemetry" and isinstance(result.get("summary"), dict):
                 cnt = result["summary"].get("good_count", 0)
                 if cnt == 0:
@@ -615,15 +660,12 @@ def _execute_tool_plan(
 
 
 def _domo_tool_schemas() -> list[dict[str, Any]]:
-    """Bounded read-only function schemas offered to Domo multi-step tool selection."""
+    """Bounded read-only tool schemas formatted for Domo Chat Messages API (inputSchema)."""
     return [
         {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": f"Read-only plant-scoped SmartPlant investigation tool '{name}'.",
-                "parameters": {"type": "object", "properties": {}, "additionalProperties": True},
-            },
+            "name": name,
+            "description": f"Read-only plant-scoped SmartPlant investigation tool '{name}'.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
         }
         for name in sorted(_DETACHED_READ_ONLY_TOOLS)
     ]
@@ -635,26 +677,35 @@ def _propose_extra_tools_via_domo(
     case_id: str,
     is_synthetic: bool,
     already_executed: list[str],
+    tool_results: list[dict[str, Any]],
     missing_evidence: list[str],
     remaining_budget: int,
-) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Ask Domo (when configured & enabled) for up to `remaining_budget` read-only follow-up tool calls."""
+    seen_calls: set[str],
+    deadline_mono: float,
+    round_num: int = 1,
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str], dict[str, int | None], str | None]:
+    """Ask Domo (when configured & enabled) for bounded read-only follow-up tool calls."""
     from app.llm.gateway import llm_gateway
 
     settings = get_settings()
     if remaining_budget <= 0 or not (settings.domo_configured and settings.domo_use_chat_messages):
-        return [], []
+        return [], [], {"input_tokens": None, "output_tokens": None}, None
+    if (deadline_mono - time.monotonic()) <= 0.1:
+        return [], ["investigation_deadline_before_tool_proposal"], {"input_tokens": None, "output_tokens": None}, None
     rejected: list[str] = []
     proposed: list[tuple[str, dict[str, Any]]] = []
     try:
         chat_res = llm_gateway.chat(
             messages=[
                 {
-                    "role": "user",
-                    "content": (
-                        f"Case {case_id} missing_evidence={missing_evidence}. "
-                        f"Already executed={already_executed}. Propose only needed read-only tools."
-                    ),
+                    "role": "USER",
+                    "content": [{
+                        "type": "TEXT",
+                        "text": (
+                            f"Round {round_num} for case {case_id}: missing_evidence={missing_evidence}. "
+                            f"Already executed={already_executed}. Propose only needed read-only tools."
+                        ),
+                    }],
                 }
             ],
             tools=_domo_tool_schemas(),
@@ -666,13 +717,22 @@ def _propose_extra_tools_via_domo(
             evidence_context={
                 "case_id": case_id,
                 "already_executed": already_executed,
+                "tool_results": tool_results[-8:],
                 "missing_evidence": missing_evidence,
             },
             fallback_text="",
+            deadline_mono=deadline_mono,
         )
     except (TimeoutError, httpx.TimeoutException, RuntimeError, ValueError) as exc:
         rejected.append(f"llm_tool_proposal_unavailable:{type(exc).__name__}")
-        return [], rejected
+        return [], rejected, {"input_tokens": None, "output_tokens": None}, None
+
+    usage = {
+        "input_tokens": (chat_res.usage or {}).get("input_tokens"),
+        "output_tokens": (chat_res.usage or {}).get("output_tokens"),
+    }
+    if chat_res.fallback_used and chat_res.failure_category:
+        rejected.append(f"llm_tool_proposal_fallback:{chat_res.failure_category}")
 
     for tc in chat_res.tool_calls or []:
         if not isinstance(tc, dict):
@@ -680,20 +740,33 @@ def _propose_extra_tools_via_domo(
         fn_raw = tc.get("function")
         fn_block: dict[str, Any] = fn_raw if isinstance(fn_raw, dict) else tc
         raw_name = str(fn_block.get("name") or tc.get("name") or "").strip()
-        arg_raw = fn_block.get("arguments")
-        raw_args: dict[str, Any] = arg_raw if isinstance(arg_raw, dict) else {}
+        arg_raw = fn_block.get("input") if isinstance(fn_block.get("input"), dict) else fn_block.get("arguments")
+        raw_args: dict[str, Any] = dict(arg_raw) if isinstance(arg_raw, dict) else {}
         if raw_name not in _DETACHED_READ_ONLY_TOOLS:
             if raw_name:
                 rejected.append(f"rejected_disallowed_tool:{raw_name}")
             continue
-        if len(proposed) >= remaining_budget:
-            rejected.append("investigation_llm_tool_budget_capped")
-            break
+        req_plant = raw_args.get("plant_id")
+        if req_plant is not None and str(req_plant) != plant_id:
+            rejected.append(f"rejected_cross_tenant_tool_arg:{raw_name}")
+            continue
         base_args: dict[str, Any] = {"plant_id": plant_id}
         if raw_name in {"get_case", "list_similar_cases"}:
             base_args["case_id"] = case_id
-        proposed.append((raw_name, {**base_args, **raw_args}))
-    return proposed, rejected
+        merged_args = {**base_args, **raw_args, "plant_id": plant_id}
+        sig_payload = {k: v for k, v in merged_args.items() if k != "plant_id"}
+        call_sig = f"{raw_name}:{json.dumps(sig_payload, sort_keys=True, default=str)}"
+        if call_sig in seen_calls or any(
+            f"{p_name}:{json.dumps({k: v for k, v in p_args.items() if k != 'plant_id'}, sort_keys=True, default=str)}" == call_sig
+            for p_name, p_args in proposed
+        ):
+            rejected.append(f"rejected_repeated_tool:{raw_name}")
+            continue
+        if len(proposed) >= remaining_budget:
+            rejected.append("investigation_llm_tool_budget_capped")
+            break
+        proposed.append((raw_name, merged_args))
+    return proposed, rejected, usage, chat_res.model_id
 
 
 def perform_detached_investigation(
@@ -703,9 +776,13 @@ def perform_detached_investigation(
     case_id: str,
     now_utc: datetime,
     allow_llm: bool = True,
+    max_seconds: float = _MAX_INVESTIGATION_SECONDS,
 ) -> DetachedInvestigationResult:
     """Execute bounded dynamic tool investigation and optional LLM synthesis outside any long-lived transaction."""
     from app.llm.gateway import llm_gateway
+
+    started_mono = time.monotonic()
+    deadline_mono = started_mono + max_seconds
 
     # 1. Short read transaction: snapshot case version, deterministic evidence, and dynamic tool plan
     with Session(bind=bind, expire_on_commit=False) as snap_db:
@@ -721,37 +798,69 @@ def perform_detached_investigation(
         snap_db.rollback()
 
     # 2. Independent short read transaction per dynamic tool call (never holding a shared TX or advisory lock)
+    seen_calls: set[str] = set()
+    tool_results: list[dict[str, Any]] = []
     executed, tool_obs, extra_missing, budget_truncated = _execute_tool_plan(
         bind, plant_id=plant_id, case_id=case_id, plan=plan,
+        deadline_mono=deadline_mono, seen_calls=seen_calls, digests_out=tool_results,
     )
     extra_limitations: list[str] = []
-    remaining_budget = max(0, _MAX_INVESTIGATION_TOOL_CALLS - len(executed))
-    if allow_llm and remaining_budget > 0:
-        proposed, rejected_notes = _propose_extra_tools_via_domo(
+    total_in_tokens: int | None = None
+    total_out_tokens: int | None = None
+    observed_model_id: str | None = None
+
+    # 3-5. Optional bounded iterative Domo tool proposal -> validation -> ingestion rounds (outside DB TX/locks)
+    for round_num in (1, 2):
+        remaining_budget = max(0, _MAX_INVESTIGATION_TOOL_CALLS - len(executed))
+        if not allow_llm or remaining_budget <= 0 or (deadline_mono - time.monotonic()) <= 0.2:
+            break
+        proposed, rejected_notes, r_usage, r_model = _propose_extra_tools_via_domo(
             plant_id=plant_id,
             case_id=case_id,
             is_synthetic=deterministic.is_synthetic,
             already_executed=executed,
+            tool_results=tool_results,
             missing_evidence=[*deterministic.missing_evidence, *extra_missing],
             remaining_budget=remaining_budget,
+            seen_calls=seen_calls,
+            deadline_mono=deadline_mono,
+            round_num=round_num,
         )
         extra_limitations.extend(rejected_notes)
-        if proposed:
-            more_exec, more_obs, more_miss, more_trunc = _execute_tool_plan(
-                bind, plant_id=plant_id, case_id=case_id, plan=proposed, max_calls=remaining_budget,
-            )
-            executed.extend(more_exec)
-            tool_obs.extend(more_obs)
-            extra_missing.extend(more_miss)
-            budget_truncated = budget_truncated or more_trunc
+        if r_usage.get("input_tokens") is not None:
+            total_in_tokens = (total_in_tokens or 0) + int(r_usage["input_tokens"] or 0)
+        if r_usage.get("output_tokens") is not None:
+            total_out_tokens = (total_out_tokens or 0) + int(r_usage["output_tokens"] or 0)
+        if r_model:
+            observed_model_id = r_model
+        if not proposed:
+            break
+        more_exec, more_obs, more_miss, more_trunc = _execute_tool_plan(
+            bind, plant_id=plant_id, case_id=case_id, plan=proposed,
+            max_calls=remaining_budget, deadline_mono=deadline_mono,
+            seen_calls=seen_calls, digests_out=tool_results,
+        )
+        executed.extend(more_exec)
+        tool_obs.extend(more_obs)
+        extra_missing.extend(more_miss)
+        budget_truncated = budget_truncated or more_trunc
+        if not more_exec:
+            break
 
     enriched = deterministic.model_copy(
         update={
             "tools_selected": executed,
+            "tool_results": tool_results,
             "confirmed_observations": list(dict.fromkeys([*deterministic.confirmed_observations, *tool_obs])),
             "missing_evidence": list(dict.fromkeys([*deterministic.missing_evidence, *extra_missing])),
             "investigation_limitations": list(dict.fromkeys([*deterministic.investigation_limitations, *extra_limitations])),
             "truncated": deterministic.truncated or budget_truncated,
+            "provider_used": "deterministic_fallback",
+            "fallback_used": True,
+            "fallback_reason": None if (allow_llm and deterministic.citations) else ("llm_disabled" if not allow_llm else "no_citations"),
+            "latency_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            "model_id": observed_model_id,
+            "token_usage": {"input_tokens": total_in_tokens, "output_tokens": total_out_tokens},
         }
     )
 
@@ -760,11 +869,12 @@ def perform_detached_investigation(
             report=enriched, case_version_token=version_token, tools_executed=tuple(executed), used_short_transactions=True,
         )
 
-    # 3. External LLM structured synthesis with zero open DB connections or advisory locks
+    # 6-7. External LLM structured synthesis + strict validation under shared wall-clock deadline
     evidence_context = {
         "focus_case": {"case_code": case_id, "is_synthetic": enriched.is_synthetic},
         "known_evidence_ids": [c.evidence_id for c in enriched.citations],
         "tools_selected": executed,
+        "tool_results": tool_results[-8:],
         "missing_evidence": enriched.missing_evidence,
     }
     try:
@@ -781,14 +891,43 @@ def perform_detached_investigation(
             evidence_context=evidence_context,
             fallback_factory=lambda: enriched,
             extra_validator=lambda model: _validate_candidate_report(model, authoritative=enriched),
+            deadline_mono=deadline_mono,
         )
-        final_report = enriched if res.fallback_used else res.model.model_copy(update={"tools_selected": executed})
+        if res.input_tokens is not None:
+            total_in_tokens = (total_in_tokens or 0) + res.input_tokens
+        if res.output_tokens is not None:
+            total_out_tokens = (total_out_tokens or 0) + res.output_tokens
+        observed_model_id = res.model_id or observed_model_id
+        elapsed_ms = round((time.monotonic() - started_mono) * 1000.0, 2)
+        base_report = enriched if res.fallback_used else res.model
+        final_report = base_report.model_copy(
+            update={
+                "tools_selected": executed,
+                "tool_results": tool_results,
+                "missing_evidence": list(dict.fromkeys([*enriched.missing_evidence, *base_report.missing_evidence])),
+                "investigation_limitations": list(
+                    dict.fromkeys([*enriched.investigation_limitations, *base_report.investigation_limitations])
+                ),
+                "provider_used": "deterministic_fallback" if res.fallback_used else res.provider_used,
+                "fallback_used": bool(res.fallback_used),
+                "fallback_reason": res.validation_error if res.fallback_used else None,
+                "model_id": observed_model_id,
+                "latency_ms": elapsed_ms,
+                "token_usage": {"input_tokens": total_in_tokens, "output_tokens": total_out_tokens},
+            }
+        )
     except (TimeoutError, httpx.TimeoutException, RuntimeError, ValueError) as exc:
         final_report = enriched.model_copy(
             update={
                 "investigation_limitations": list(
                     dict.fromkeys([*enriched.investigation_limitations, f"llm_synthesis_fallback:{type(exc).__name__}"])
-                )
+                ),
+                "provider_used": "deterministic_fallback",
+                "fallback_used": True,
+                "fallback_reason": f"llm_synthesis_fallback:{type(exc).__name__}",
+                "latency_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                "model_id": observed_model_id,
+                "token_usage": {"input_tokens": total_in_tokens, "output_tokens": total_out_tokens},
             }
         )
     return DetachedInvestigationResult(
@@ -803,10 +942,13 @@ def investigate_case_bounded(
     case_id: str,
     now_utc: datetime,
     allow_llm: bool = True,
+    max_seconds: float = _MAX_INVESTIGATION_SECONDS,
 ) -> InvestigationReport:
     """Run deterministic dynamic tool investigation and optional schema-validated LLM synthesis."""
     from app.llm.gateway import llm_gateway
 
+    started_mono = time.monotonic()
+    deadline_mono = started_mono + max_seconds
     case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id))
     if case is None:
         raise ValueError("Investigation case is outside plant scope or unavailable")
@@ -814,25 +956,34 @@ def investigate_case_bounded(
     plan = select_investigation_tool_plan(
         db, plant_id=plant_id, case=case, missing_evidence=deterministic.missing_evidence,
     )
+    tool_results: list[dict[str, Any]] = []
+    seen_calls: set[str] = set()
     executed, tool_obs, extra_missing, budget_truncated = _execute_tool_plan(
         db, plant_id=plant_id, case_id=case_id, plan=plan,
+        deadline_mono=deadline_mono, seen_calls=seen_calls, digests_out=tool_results,
     )
     enriched = deterministic.model_copy(
         update={
             "tools_selected": executed,
+            "tool_results": tool_results,
             "confirmed_observations": list(dict.fromkeys([*deterministic.confirmed_observations, *tool_obs])),
             "missing_evidence": list(dict.fromkeys([*deterministic.missing_evidence, *extra_missing])),
             "truncated": deterministic.truncated or budget_truncated,
+            "provider_used": "deterministic_fallback",
+            "fallback_used": True,
+            "fallback_reason": None if (allow_llm and deterministic.citations) else ("llm_disabled" if not allow_llm else "no_citations"),
+            "latency_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
         }
     )
 
-    if not allow_llm or not enriched.citations:
+    if not allow_llm or not enriched.citations or (deadline_mono - time.monotonic()) <= 0.1:
         return enriched
 
     evidence_context = {
         "focus_case": {"case_code": case_id, "is_synthetic": enriched.is_synthetic},
         "known_evidence_ids": [c.evidence_id for c in enriched.citations],
         "tools_selected": executed,
+        "tool_results": tool_results[-8:],
         "missing_evidence": enriched.missing_evidence,
     }
     try:
@@ -849,16 +1000,35 @@ def investigate_case_bounded(
             evidence_context=evidence_context,
             fallback_factory=lambda: enriched,
             extra_validator=lambda model: _validate_candidate_report(model, authoritative=enriched),
+            deadline_mono=deadline_mono,
         )
-        if res.fallback_used:
-            return enriched
-        return res.model.model_copy(update={"tools_selected": executed})
+        base_rep = enriched if res.fallback_used else res.model
+        return base_rep.model_copy(
+            update={
+                "tools_selected": executed,
+                "tool_results": tool_results,
+                "missing_evidence": list(dict.fromkeys([*enriched.missing_evidence, *base_rep.missing_evidence])),
+                "investigation_limitations": list(
+                    dict.fromkeys([*enriched.investigation_limitations, *base_rep.investigation_limitations])
+                ),
+                "provider_used": "deterministic_fallback" if res.fallback_used else res.provider_used,
+                "fallback_used": bool(res.fallback_used),
+                "fallback_reason": res.validation_error if res.fallback_used else None,
+                "model_id": res.model_id,
+                "latency_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                "token_usage": {"input_tokens": res.input_tokens, "output_tokens": res.output_tokens},
+            }
+        )
     except (TimeoutError, httpx.TimeoutException, RuntimeError, ValueError) as exc:
         return enriched.model_copy(
             update={
                 "investigation_limitations": list(
                     dict.fromkeys([*enriched.investigation_limitations, f"llm_synthesis_fallback:{type(exc).__name__}"])
-                )
+                ),
+                "provider_used": "deterministic_fallback",
+                "fallback_used": True,
+                "fallback_reason": f"llm_synthesis_fallback:{type(exc).__name__}",
+                "latency_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
             }
         )
 

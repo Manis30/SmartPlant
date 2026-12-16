@@ -30,8 +30,13 @@ class DailyProductionLineSummary(BaseModel):
     status: str
     unit_name: str
     target_units: float
-    actual_units: float
-    variance_units: float
+    actual_units: float | None = None
+    variance_units: float | None = None
+    good_units: float | None = None
+    scrap_units: float | None = None
+    downtime_minutes: float = 0.0
+    measurement_basis: Literal["interval_counter", "estimated_rate", "unavailable_cumulative_only"] = "unavailable_cumulative_only"
+    oee: dict[str, Any] | None = None
     rated_uph: float
     bottleneck: bool = False
     is_synthetic: bool = True
@@ -43,10 +48,14 @@ class DailyProductionReportContract(BaseModel):
     plant_id: str
     report_date_local: str
     timezone: str
+    measurement_window_start_utc: datetime | None = None
+    measurement_window_end_utc: datetime | None = None
     lines: list[DailyProductionLineSummary]
-    actual_units: float
+    actual_units: float | None = None
     target_units: float
-    variance_units: float
+    variance_units: float | None = None
+    actual_units_basis: str = "unavailable_cumulative_only"
+    overlapping_downtime_merged_minutes: float = 0.0
     bottleneck_lines: list[str]
     downtime_records: list[DowntimeRecordContract]
     open_cases: list[dict[str, Any]]

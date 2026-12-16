@@ -199,6 +199,19 @@ def ingest_knowledge_document(
     )
     resolved_version = version if version is not None else int(latest_ver or 0) + 1
     now = utcnow()
+    # Supersede older active versions of the same document code for this plant
+    if latest_ver is not None and resolved_version > int(latest_ver):
+        prior_docs = db.scalars(
+            select(PlantKnowledgeDocument).where(
+                PlantKnowledgeDocument.plant_id == plant_id,
+                PlantKnowledgeDocument.document_code == document_code.strip()[:64],
+                PlantKnowledgeDocument.is_active.is_(True),
+            )
+        ).all()
+        for prior in prior_docs:
+            prior.is_active = False
+            if prior.effective_to_utc is None:
+                prior.effective_to_utc = ensure_utc(effective_from_utc)
     doc = PlantKnowledgeDocument(
         id=str(uuid.uuid4()),
         plant_id=plant_id,
@@ -280,11 +293,54 @@ def search_knowledge_chunks(
     """
     now = ensure_utc(now_utc or utcnow())
     q_tokens = {w for w in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", query.lower()) if w not in _STOP_WORDS}
-    embed_res = llm_gateway.embed([query])
-    q_vec = embed_res.vectors[0] if embed_res.vectors else []
-    q_source = embed_res.source
+    embed_unavailable = False
+    q_vec: list[float] = []
+    q_source = "unavailable"
+    embed_fallback_used = True
+    try:
+        embed_res = llm_gateway.embed([query])
+        q_vec = embed_res.vectors[0] if embed_res.vectors else []
+        q_source = embed_res.source
+        embed_fallback_used = bool(embed_res.fallback_used)
+    except Exception:
+        embed_unavailable = True
     q_dims = len(q_vec)
     pgvec_active = _pgvector_extension_active(db)
+
+    pgvector_scores: dict[str, float] = {}
+    db_pgvector_used = False
+    if pgvec_active and q_vec:
+        vec_literal = "[" + ",".join(str(float(x)) for x in q_vec) + "]"
+        try:
+            with db.begin_nested():
+                vec_rows = db.execute(
+                    text("""
+                        SELECT kc.id, 1.0 - ((kc.embedding::text)::vector <=> CAST(:qvec AS vector)) AS sim
+                        FROM knowledge_chunks kc
+                        JOIN plant_knowledge_documents doc ON doc.id = kc.document_id
+                        WHERE kc.plant_id = :plant_id
+                          AND doc.plant_id = :plant_id
+                          AND doc.is_active IS TRUE
+                          AND kc.is_synthetic = :is_synthetic
+                          AND kc.embedding_source = :q_source
+                          AND jsonb_typeof(kc.embedding) = 'array'
+                          AND jsonb_array_length(kc.embedding) = :q_dims
+                        ORDER BY (kc.embedding::text)::vector <=> CAST(:qvec AS vector) ASC
+                        LIMIT 200
+                    """),
+                    {
+                        "qvec": vec_literal,
+                        "plant_id": plant_id,
+                        "is_synthetic": is_synthetic,
+                        "q_source": q_source,
+                        "q_dims": q_dims,
+                    },
+                ).all()
+                pgvector_scores = {str(cid): round(float(sim), 6) for cid, sim in vec_rows if sim is not None}
+                db_pgvector_used = True
+        except Exception:
+            pgvector_scores = {}
+            db_pgvector_used = False
 
     doc_filters = [
         PlantKnowledgeDocument.plant_id == plant_id,
@@ -308,7 +364,7 @@ def search_knowledge_chunks(
         .join(PlantKnowledgeDocument, PlantKnowledgeDocument.id == KnowledgeChunk.document_id)
         .where(*doc_filters, KnowledgeChunk.plant_id == plant_id, KnowledgeChunk.is_synthetic.is_(is_synthetic))
         .order_by(PlantKnowledgeDocument.effective_from_utc.desc(), KnowledgeChunk.chunk_index)
-        .limit(200)
+        .limit(1000)
     ).all()
 
     scored: list[tuple[float, KnowledgeChunk, PlantKnowledgeDocument, list[str], bool]] = []
@@ -331,15 +387,22 @@ def search_knowledge_chunks(
         )
         if chunk_vec and not space_compatible:
             incompatible_skipped += 1
-        cos = _cosine_similarity(q_vec, chunk_vec) if space_compatible else 0.0
+        if space_compatible:
+            cos = pgvector_scores[chunk.id] if chunk.id in pgvector_scores else _cosine_similarity(q_vec, chunk_vec)
+        else:
+            cos = 0.0
         lex = (0.15 * len(matches)) if matches else 0.0
         total_score = round(cos + lex, 6)
         if total_score > 0.0 or matches:
             scored.append((total_score, chunk, doc, matches, space_compatible))
 
-    scored.sort(key=lambda item: (item[0], item[2].effective_from_utc), reverse=True)
-    if pgvec_active and not embed_res.fallback_used:
+    scored.sort(key=lambda item: (bool(item[3]), item[0], item[2].effective_from_utc), reverse=True)
+    if embed_unavailable or not q_vec:
+        mode = "degraded_lexical_only_unavailable_embeddings"
+    elif db_pgvector_used and not embed_fallback_used:
         mode = "pgvector_hybrid"
+    elif db_pgvector_used:
+        mode = "pgvector_hash_projection"
     elif incompatible_skipped > 0 and all(not item[4] for item in scored):
         mode = "degraded_lexical_only_incompatible_embeddings"
     else:
@@ -364,6 +427,7 @@ def search_knowledge_chunks(
             "embedding_dimensions": len(chunk.embedding or []),
             "embedding_space_compatible": space_ok,
             "retrieval_mode": mode,
+            "db_vector_backend": "pgvector_cosine" if db_pgvector_used else "python_jsonb_cosine_fallback",
             "score": score,
             "matched_terms": matches[:10],
             "excerpt": chunk.content[:520],

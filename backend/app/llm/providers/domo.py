@@ -105,6 +105,7 @@ class DomoProvider:
         system_prompt: str = "",
         tools: list[dict[str, Any]] | None = None,
         fallback_text: str = "",
+        deadline_mono: float | None = None,
     ) -> DomoChatResponse:
         settings = get_settings()
         started = time.monotonic()
@@ -140,8 +141,15 @@ class DomoProvider:
         max_retries = max(0, min(settings.domo_max_retries, 3))
         last_cat = "domo_unavailable"
         for attempt in range(max_retries + 1):
+            timeout_sec = float(settings.domo_timeout_seconds)
+            if deadline_mono is not None:
+                remaining = deadline_mono - time.monotonic()
+                if remaining <= 0.05:
+                    last_cat = "domo_deadline_exceeded"
+                    break
+                timeout_sec = max(0.05, min(timeout_sec, remaining))
             try:
-                with httpx.Client(timeout=settings.domo_timeout_seconds) as client:
+                with httpx.Client(timeout=timeout_sec) as client:
                     resp = client.post(url, json=payload, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -173,13 +181,19 @@ class DomoProvider:
             except Exception:
                 last_cat = "domo_network_error"
             if attempt < max_retries:
-                time.sleep(0.4 * 2**attempt)
+                sleep_sec = 0.4 * 2**attempt
+                if deadline_mono is not None and (deadline_mono - time.monotonic()) <= sleep_sec + 0.05:
+                    last_cat = "domo_deadline_exceeded"
+                    break
+                time.sleep(sleep_sec)
 
         logger.warning("Domo chat request failed (%s); returning deterministic fallback.", last_cat)
         return DomoChatResponse(
             content=fallback_text,
             tool_calls=[],
             usage={"input_tokens": None, "output_tokens": None},
+            model_id=None,
+            request_id=None,
             latency_ms=round((time.monotonic() - started) * 1000.0, 2),
             fallback_used=True,
             failure_category=last_cat,

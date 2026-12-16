@@ -3,17 +3,53 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc, utcnow
-from app.models import IncidentCase, Plant
-from app.schemas.contracts import NonconformanceReportContract
+from app.models import EvidenceRef, IncidentCase, Plant
+from app.schemas.contracts import DailyProductionReportContract, NonconformanceReportContract
 from app.services.rca_capa import CapaDraft, CrossDomainRcaReport, build_cross_domain_rca, generate_capa_draft
 from app.services.recovery_coordinator import append_case_event, log_audit
+
+
+def should_open_ncr_for_production_loss(
+    db: Session,
+    *,
+    plant_id: str,
+    case_id: str,
+    report: DailyProductionReportContract | None = None,
+) -> dict[str, Any]:
+    """Ensure pure downtime or throughput shortfalls do NOT automatically open an NCR without quality/defect evidence."""
+    case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id))
+    has_scrap = bool(report and any((ln.scrap_units or 0.0) > 0.0 for ln in report.lines))
+    quality_ev = db.scalars(
+        select(EvidenceRef.evidence_code).where(
+            EvidenceRef.case_id == case_id,
+            EvidenceRef.evidence_type.in_(["QUALITY", "NCR", "INSPECTION", "EHS_REPORT"]),
+        )
+    ).all()
+    if has_scrap or quality_ev:
+        return {
+            "ncr_recommended": True,
+            "reason": "nonconformance_or_scrap_evidence_present",
+            "evidence_ids": list(quality_ev),
+        }
+    title_lower = (case.title if case else "").lower()
+    if any(kw in title_lower for kw in ("scrap", "defect", "nonconformance", "out-of-spec", "tolerance", "leak")):
+        return {
+            "ncr_recommended": True,
+            "reason": "explicit_defect_deviation_reported",
+            "evidence_ids": [],
+        }
+    return {
+        "ncr_recommended": False,
+        "reason": "production_shortfall_or_downtime_without_quality_nonconformance_evidence",
+        "evidence_ids": [],
+    }
 
 
 def process_nonconformance(
@@ -28,6 +64,7 @@ def process_nonconformance(
     severity: Literal["Low", "Medium", "High", "Critical"] = "High",
     evidence_ids: list[str] | None = None,
     create_capa: bool = True,
+    require_ncr_evidence: bool = False,
     now_utc: datetime | None = None,
 ) -> tuple[NonconformanceReportContract, CrossDomainRcaReport, CapaDraft | None]:
     """
@@ -38,6 +75,10 @@ def process_nonconformance(
     plant = db.get(Plant, plant_id)
     if plant is None:
         raise ValueError(f"Plant '{plant_id}' not found.")
+    if require_ncr_evidence and not (evidence_ids or []):
+        gate = should_open_ncr_for_production_loss(db, plant_id=plant_id, case_id=case_id or "")
+        if not gate["ncr_recommended"]:
+            raise ValueError("nonconformance_evidence_required: Pure shortfall or downtime does not justify an NCR.")
 
     case: IncidentCase | None = None
     if case_id:

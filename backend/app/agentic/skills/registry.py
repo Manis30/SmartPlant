@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -65,6 +65,53 @@ class SkillExecutionResult(BaseModel):
     output: dict[str, Any] = Field(default_factory=dict)
     audit_event_id: int | None = None
     advisory_only: bool = True
+
+
+SkillClassificationStatus = Literal[
+    "executable",
+    "partially_executable",
+    "metadata_registration_only",
+    "blocked_by_missing_data",
+    "unsupported_in_current_environment",
+]
+
+
+class SkillClassificationReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    skill_id: str
+    version: str
+    domain: str
+    classification: SkillClassificationStatus
+    wired_service: str
+    output_schema: str
+    missing_inputs: list[str] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+    permission_ok: bool = True
+    notes: list[str] = Field(default_factory=list)
+
+
+_WIRED_SERVICE_MAP: dict[str, str] = {
+    "plant_onboarding": "data_readiness.assess_plant_data_readiness",
+    "data_readiness_assessment": "data_readiness.assess_plant_data_readiness",
+    "energy_anomaly_investigation": "investigator.investigate_case_bounded",
+    "equipment_breakdown_diagnosis": "investigator.investigate_case_bounded",
+    "workforce_coverage_investigation": "investigator.investigate_case_bounded",
+    "ehs_incident_investigation": "investigator.investigate_case_bounded",
+    "cross_domain_root_cause": "rca_capa.build_cross_domain_rca",
+    "root_cause_capa": "rca_capa.generate_capa_draft",
+    "recovery_plan_generation": "recovery_option_ranker.build_recovery_option_plan",
+    "operational_whatif": "whatif_service.run_case_whatif_comparison",
+    "recovery_verification": "recovery_coordinator.run_recovery_verification",
+    "shift_handover": "recovery_coordinator.generate_shift_handover",
+    "daily_plant_pulse": "proactive_workflows.generate_daily_brief",
+    "weekly_operational_plan": "proactive_workflows.generate_weekly_plan",
+    "daily_production_report": "production_reporting.generate_daily_production_report",
+    "investigate_production_loss": "production_reporting.investigate_production_loss",
+    "process_nonconformance": "ncr_workflow.process_nonconformance",
+    "energy_savings_analysis": "energy_agent.compute_energy_overview+investigator.investigate_case_bounded",
+    "staffing_gap_investigation": "workforce_agent.evaluate_workforce_candidates+investigator.investigate_case_bounded",
+}
 
 
 _ALL_ROLES = ["Plant Manager", "Workforce Coordinator", "Production Line Supervisor"]
@@ -590,12 +637,71 @@ class SkillRegistry:
             "equipment_breakdown_diagnosis",
             "workforce_coverage_investigation",
             "ehs_incident_investigation",
-            "energy_savings_analysis",
-            "staffing_gap_investigation",
         }:
             assert case_id is not None
             rep = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=now, allow_llm=False)
             output = rep.model_dump(mode="json")
+        elif skill_id == "energy_savings_analysis":
+            from app.services.agents.energy_agent import compute_energy_overview
+
+            assert case_id is not None
+            rep = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=now, allow_llm=False)
+            output = rep.model_dump(mode="json")
+            output["domain_context"] = compute_energy_overview(db, now, plant_id=plant_id)
+        elif skill_id == "staffing_gap_investigation":
+            from app.services.agents.workforce_agent import (
+                asset_skill_requirement,
+                current_shift_for_time,
+                evaluate_workforce_candidates,
+            )
+
+            assert case_id is not None
+            scoped_wf_case = db.scalar(
+                select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id)
+            )
+            rep = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=now, allow_llm=False)
+            output = rep.model_dump(mode="json")
+            asset_hint = (
+                scoped_wf_case.affected_assets[0]
+                if scoped_wf_case is not None and scoped_wf_case.affected_assets
+                else None
+            )
+            line_hint = (
+                scoped_wf_case.affected_lines[0]
+                if scoped_wf_case is not None and scoped_wf_case.affected_lines
+                else None
+            )
+            req_skill = "Electrical"
+            need_loto = False
+            if asset_hint:
+                req_skill, need_loto = asset_skill_requirement(db, plant_id, asset_hint)
+            eligible, excluded = evaluate_workforce_candidates(
+                db,
+                required_skill=req_skill,
+                target_shift=current_shift_for_time(db, now, plant_id),
+                target_line_id=line_hint,
+                need_loto=need_loto,
+                case_id=case_id,
+                persist=False,
+                plant_id=plant_id,
+            )
+            output["domain_context"] = {
+                "required_skill": req_skill,
+                "eligible_count": len(eligible),
+                "excluded_count": len(excluded),
+                "candidates": [
+                    {
+                        "employee_id": c.employee_id,
+                        "role": c.role,
+                        "shift_id": c.shift_id,
+                        "eligible": c.eligible,
+                        "reasons": c.reasons,
+                        "excluded_reasons": c.excluded_reasons,
+                        "score": c.score,
+                    }
+                    for c in [*eligible[:5], *excluded[:5]]
+                ],
+            }
         elif skill_id == "daily_production_report":
             from app.services.production_reporting import generate_daily_production_report
 
@@ -642,20 +748,40 @@ class SkillRegistry:
             assert case_id is not None
             ver = run_recovery_verification(db, case_id=case_id, now_utc=now, actor=actor, plant_id=plant_id)
             output = dict(ver)
+        elif skill_id == "recovery_plan_generation":
+            from app.services.recovery_option_ranker import build_recovery_option_plan
+
+            assert case_id is not None
+            scoped_plan_case = db.scalar(
+                select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id)
+            )
+            assert scoped_plan_case is not None
+            output = build_recovery_option_plan(db, case=scoped_plan_case, now_utc=now)
+        elif skill_id == "shift_handover":
+            from app.services.recovery_coordinator import generate_shift_handover
+
+            ho = generate_shift_handover(db, actor=actor, now_utc=now, plant_id=plant_id)
+            output = {
+                "handover_id": ho.id,
+                "handover_code": ho.handover_code,
+                "plant_id": ho.plant_id,
+                "from_shift": ho.from_shift,
+                "to_shift": ho.to_shift,
+                "readiness_score": ho.readiness_score,
+                "readiness_notes": ho.readiness_notes,
+                "draft_summary": ho.draft_summary,
+                "summary_source": ho.summary_source,
+                "unresolved_cases": ho.unresolved_cases,
+                "pending_mv_records": ho.pending_mv_records,
+                "open_ehs_items": ho.open_ehs_items,
+            }
         elif skill_id == "operational_whatif":
             from app.services.whatif_service import run_case_whatif_comparison
 
             assert case_id is not None
             output = run_case_whatif_comparison(db, plant_id=plant_id, case_id=case_id, now_utc=now).model_dump(mode="json")
         else:
-            # Advisory skill metadata & current case/plant governance anchor (ranking/whatif/CAPA/handover keep existing endpoints)
-            output = {
-                "skill_id": skill.skill_id,
-                "version": skill.version,
-                "advisory_procedure": skill.execution_procedure,
-                "stop_conditions": skill.stop_conditions,
-                "governance_enforced": True,
-            }
+            raise KeyError(f"Skill '{skill_id}' is not wired to an executable backend service.")
 
         audit: AuditEvent = log_audit(
             db,
@@ -686,6 +812,75 @@ class SkillRegistry:
             output=output,
             audit_event_id=audit.id,
         )
+
+    def classify_skill(
+        self,
+        db: Session,
+        *,
+        skill_id: str,
+        plant_id: str,
+        actor: ActorContext | None = None,
+        case_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> SkillClassificationReport:
+        """Classify a manufacturing skill's real executability for a given plant/case environment."""
+        skill = self.get(skill_id)
+        prereq = self.check_skill_prerequisites(
+            db, skill_id=skill_id, plant_id=plant_id, actor=actor, case_id=case_id, now_utc=now_utc
+        )
+        wired = _WIRED_SERVICE_MAP.get(skill_id)
+        notes = list(prereq.notes)
+        classification: SkillClassificationStatus
+        if wired is None:
+            classification = "metadata_registration_only"
+        elif skill_id == "operational_whatif":
+            try:
+                from ortools.sat.python import cp_model  # noqa: F401
+                classification = (
+                    "executable"
+                    if prereq.ready
+                    else "blocked_by_missing_data"
+                    if prereq.permission_ok
+                    else "partially_executable"
+                )
+            except Exception:
+                classification = "unsupported_in_current_environment"
+                notes.append("OR-Tools CP-SAT solver extension unavailable in current Python runtime.")
+        elif not prereq.permission_ok:
+            classification = "partially_executable"
+        elif prereq.ready:
+            classification = "executable"
+        else:
+            classification = "blocked_by_missing_data"
+
+        return SkillClassificationReport(
+            skill_id=skill.skill_id,
+            version=skill.version,
+            domain=skill.domain,
+            classification=classification,
+            wired_service=wired or "unwired",
+            output_schema=skill.output_schema,
+            missing_inputs=prereq.missing_inputs,
+            missing_evidence=prereq.missing_evidence,
+            permission_ok=prereq.permission_ok,
+            notes=notes,
+        )
+
+    def classify_all_skills(
+        self,
+        db: Session,
+        *,
+        plant_id: str,
+        actor: ActorContext | None = None,
+        case_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[SkillClassificationReport]:
+        return [
+            self.classify_skill(
+                db, skill_id=skill.skill_id, plant_id=plant_id, actor=actor, case_id=case_id, now_utc=now_utc
+            )
+            for skill in self.list_skills()
+        ]
 
 
 skill_registry = SkillRegistry()
