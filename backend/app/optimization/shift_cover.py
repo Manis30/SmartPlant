@@ -50,7 +50,7 @@ class ShiftCoverProblem(BaseModel):
 
 
 class ShiftCoverResult(BaseModel):
-    status: Literal["optimal", "feasible", "unknown", "checker_rejected"]
+    status: Literal["optimal", "feasible", "infeasible", "timeout", "unavailable", "unknown", "checker_rejected"]
     assignments: list[StaffingCandidate] = Field(default_factory=list)
     uncovered: dict[str, int] = Field(default_factory=dict)
     reasons: list[str] = Field(default_factory=list)
@@ -87,7 +87,10 @@ def check_coverage(problem: ShiftCoverProblem, assignments: list[StaffingCandida
 
 
 def solve_shift_cover(problem: ShiftCoverProblem) -> ShiftCoverResult:
-    from ortools.sat.python import cp_model
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return ShiftCoverResult(status="unavailable", reasons=["ortools_unavailable"], solve_time_ms=0)
 
     model = cp_model.CpModel()
     demand_map = {row.demand_id: row for row in problem.demands}
@@ -137,6 +140,8 @@ def solve_shift_cover(problem: ShiftCoverProblem) -> ShiftCoverResult:
         model.minimize(objective)
         status = solver.solve(model)
         elapsed += round(solver.wall_time * 1000)
+        if status == cp_model.INFEASIBLE and chosen is None:
+            return ShiftCoverResult(status="infeasible", reasons=["workforce_constraints_infeasible"], solve_time_ms=elapsed)
         if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
             break
         chosen = [row for row, variable in edges if solver.boolean_value(variable)]
@@ -145,7 +150,7 @@ def solve_shift_cover(problem: ShiftCoverProblem) -> ShiftCoverResult:
         optimized.append(label)
         model.add(objective == solver.value(objective))
     if chosen is None:
-        return ShiftCoverResult(status="unknown", reasons=["solver_did_not_return_a_schedule"], solve_time_ms=elapsed)
+        return ShiftCoverResult(status="timeout", reasons=["solver_time_limit_or_unknown"], solve_time_ms=elapsed)
     failures, uncovered = check_coverage(problem, chosen)
     if failures:
         return ShiftCoverResult(status="checker_rejected", reasons=failures, solve_time_ms=elapsed)

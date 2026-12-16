@@ -16,6 +16,7 @@ from app.agentic.autonomy import (
     set_kill_switch,
     set_policy_autonomy_mode,
 )
+from app.agentic.skills import skill_registry
 from app.core.security import ActorContext, assert_can_edit_config, resolve_actor, resolve_plant_id
 from app.core.time_utils import utcnow
 from app.db.session import get_db
@@ -37,7 +38,7 @@ from app.services.compliance_service import (
 from app.services.config_service import get_plant
 from app.services.energy_intelligence import calculate_scope2_emissions, fit_energy_baseline_model
 from app.services.impact_ledger import export_plant_impact_ledger
-from app.services.knowledge_retrieval import ingest_knowledge_document, search_knowledge_chunks
+from app.services.knowledge_retrieval import PdfExtractionError, ingest_knowledge_document, search_knowledge_chunks
 from app.services.pilot_report import generate_30d_pilot_report
 from app.services.proactive_workflows import generate_daily_brief, generate_weekly_plan
 from app.services.utilities_condition import compute_asset_condition
@@ -50,11 +51,15 @@ class KnowledgeDocumentRequest(BaseModel):
     document_code: str = Field(..., min_length=2, max_length=64)
     domain: Literal["energy", "utilities", "workforce", "ehs"]
     title: str = Field(..., min_length=3, max_length=200)
-    content: str = Field(..., min_length=10, max_length=100_000)
+    content: str = Field(default="", max_length=100_000)
     source_reference: str = Field(..., min_length=3, max_length=240)
     effective_from_utc: datetime
     effective_to_utc: datetime | None = None
-    doc_format: Literal["text", "markdown", "pdf_text"] = "markdown"
+    doc_format: Literal["text", "markdown", "pdf_text", "pdf"] = "markdown"
+    doc_type: str = Field(default="sop", min_length=2, max_length=48)
+    review_status: Literal["reviewed", "draft"] = "reviewed"
+    asset_ids: list[str] = Field(default_factory=list, max_length=24)
+    pdf_base64: str | None = Field(default=None, max_length=4_000_000)
 
 
 class ComplianceRuleReviewRequest(BaseModel):
@@ -148,23 +153,40 @@ def upload_knowledge_document(
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
+    import base64
+
     assert_can_edit_config(actor.role, db=db, plant_id=plant_id)
     plant = get_plant(db, plant_id)
-    doc = ingest_knowledge_document(
-        db,
-        plant_id=plant_id,
-        document_code=body.document_code,
-        domain=body.domain,
-        title=body.title,
-        content=body.content,
-        source_reference=body.source_reference,
-        effective_from_utc=body.effective_from_utc,
-        effective_to_utc=body.effective_to_utc,
-        doc_format=body.doc_format,
-        is_synthetic=plant.is_synthetic,
-        created_by_role=actor.role,
-        created_by_name=actor.actor_name,
-    )
+    raw_pdf: bytes | None = None
+    if body.pdf_base64:
+        try:
+            raw_pdf = base64.b64decode(body.pdf_base64, validate=True)
+        except Exception as exc:
+            raise HTTPException(422, detail="Invalid base64 encoding for pdf_base64.") from exc
+    if body.doc_format != "pdf" and len(body.content.strip()) < 10:
+        raise HTTPException(422, detail="Document content must be at least 10 characters.")
+    try:
+        doc = ingest_knowledge_document(
+            db,
+            plant_id=plant_id,
+            document_code=body.document_code,
+            domain=body.domain,
+            title=body.title,
+            content=body.content,
+            source_reference=body.source_reference,
+            effective_from_utc=body.effective_from_utc,
+            effective_to_utc=body.effective_to_utc,
+            doc_format=body.doc_format,
+            doc_type=body.doc_type,
+            review_status=body.review_status,
+            asset_ids=body.asset_ids,
+            raw_pdf_bytes=raw_pdf,
+            is_synthetic=plant.is_synthetic,
+            created_by_role=actor.role,
+            created_by_name=actor.actor_name,
+        )
+    except (PdfExtractionError, ValueError) as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
     db.commit()
     return {
         "id": doc.id,
@@ -172,6 +194,7 @@ def upload_knowledge_document(
         "document_code": doc.document_code,
         "version": doc.version,
         "domain": doc.domain,
+        "doc_type": body.doc_type,
         "untrusted_data": True,
         "is_synthetic": doc.is_synthetic,
     }
@@ -181,6 +204,7 @@ def upload_knowledge_document(
 def query_knowledge_documents(
     query: str = Query(..., min_length=2, max_length=240),
     domain: str | None = Query(default=None),
+    asset_id: str | None = Query(default=None),
     k: int = Query(default=5, ge=1, le=10),
     plant_id: str = Depends(resolve_plant_id),
     db: Session = Depends(get_db),
@@ -192,6 +216,7 @@ def query_knowledge_documents(
         plant_id=plant_id,
         query=query,
         doc_types=[domain] if domain else None,
+        asset_id=asset_id,
         is_synthetic=plant.is_synthetic,
         limit=k,
     )
@@ -576,3 +601,108 @@ def get_pilot_report_30d(
     _actor: ActorContext = Depends(resolve_actor),
 ) -> dict[str, Any]:
     return generate_30d_pilot_report(db, plant_id=plant_id)
+
+
+class SkillRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_id: str | None = Field(default=None, max_length=64)
+
+
+@router.get("/skills")
+def list_manufacturing_skills(
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    skills = skill_registry.list_skills()
+    now = utcnow()
+    return {
+        "plant_id": plant_id,
+        "count": len(skills),
+        "skills": [
+            {
+                **s.model_dump(mode="json"),
+                "prerequisites": skill_registry.check_skill_prerequisites(
+                    db, skill_id=s.skill_id, plant_id=plant_id, actor=actor, now_utc=now,
+                ).model_dump(mode="json"),
+            }
+            for s in skills
+        ],
+    }
+
+
+@router.post("/skills/{skill_id}/run")
+def run_manufacturing_skill(
+    skill_id: str,
+    body: SkillRunRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    try:
+        res = skill_registry.execute_skill(
+            db, skill_id=skill_id, plant_id=plant_id, actor=actor, case_id=body.case_id, now_utc=utcnow(),
+        )
+        db.commit()
+        return res.model_dump(mode="json")
+    except KeyError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, detail=str(exc)) from exc
+
+
+@router.get("/cases/{case_id}/rca")
+def get_case_cross_domain_rca(
+    case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.rca_capa import build_cross_domain_rca
+
+    try:
+        return build_cross_domain_rca(db, plant_id=plant_id, case_id=case_id, now_utc=utcnow()).model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+
+
+class CapaDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    create_action: bool = False
+
+
+@router.post("/cases/{case_id}/capa-draft")
+def create_case_capa_draft(
+    case_id: str,
+    body: CapaDraftRequest,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.rca_capa import generate_capa_draft
+
+    if actor.role not in {"Plant Manager", "Production Line Supervisor", "Workforce Coordinator"}:
+        raise HTTPException(403, detail="Authorized operations role required.")
+    try:
+        draft = generate_capa_draft(
+            db, plant_id=plant_id, case_id=case_id, actor=actor, now_utc=utcnow(), create_action=body.create_action,
+        )
+        db.commit()
+        return draft.model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+
+
+@router.post("/cases/{case_id}/whatif")
+def evaluate_case_whatif_comparison(
+    case_id: str,
+    plant_id: str = Depends(resolve_plant_id),
+    db: Session = Depends(get_db),
+    _actor: ActorContext = Depends(resolve_actor),
+) -> dict[str, Any]:
+    from app.services.whatif_service import run_case_whatif_comparison
+
+    try:
+        return run_case_whatif_comparison(db, plant_id=plant_id, case_id=case_id, now_utc=utcnow()).model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc

@@ -61,14 +61,23 @@ def run_due_scheduled_jobs(*, plant_id: str, now_utc: datetime) -> int:
                 if job.job_type == GRAPH_JOB_TYPE:
                     from app.agentic.case_graph import run_case_graph
 
+                    g_case_id = job.case_id
+                    g_outbox_id = int(job.payload["outbox_id"])
+                    # Release FOR UPDATE job lock cleanly before detached investigation/graph execution.
+                    db.rollback()
                     run_case_graph(
-                        db, plant_id=plant_id, case_id=job.case_id, outbox_id=int(job.payload["outbox_id"]),
+                        db, plant_id=plant_id, case_id=g_case_id, outbox_id=g_outbox_id,
                     )
-                    job.status = "completed"
-                    job.completed_at_utc = utcnow()
-                    job.locked_until_utc = None
-                    job.last_error_category = None
                     db.commit()
+                    job = db.scalar(select(ScheduledJob).where(
+                        ScheduledJob.id == job_id, ScheduledJob.plant_id == plant_id,
+                    ).with_for_update(skip_locked=True))
+                    if job:
+                        job.status = "completed"
+                        job.completed_at_utc = utcnow()
+                        job.locked_until_utc = None
+                        job.last_error_category = None
+                        db.commit()
                     continue
                 case = db.get(IncidentCase, job.case_id)
                 action = db.get(WorkAction, job.work_action_id) if job.work_action_id else None

@@ -114,3 +114,90 @@ def test_uncited_foreign_evidence_is_blocked(monkeypatch):
     case = SimpleNamespace(id="case-1", plant_id="PL-01", is_synthetic=False)
     issues = _evidence_issues(db, case, ["EVD-other-plant"], NOW)
     assert [(issue.code, issue.severity) for issue in issues] == [("evidence_scope_unverified", "block")]
+
+
+def test_unified_executor_binds_params_expiry_shadow_mode_and_idempotency(worker_sessions):
+    from uuid import uuid4
+    import pytest
+    from sqlalchemy import select
+    from app.agentic.autonomy import set_policy_autonomy_mode
+    from app.agentic.executor import execute_authorized_action, execute_authorized_digital_tool
+    from app.agentic.safety_critic import build_execution_authorization
+    from app.core.security import ActorContext
+    from app.models import ApprovalRecord, AuditEvent, IncidentCase, ShadowDecision, WorkAction
+    from app.seed.seeder import reset_runtime_state, seed_plant_data
+    from app.services.recovery_coordinator import _action_plan_snapshot_hash
+
+    with worker_sessions() as db:
+        seed_plant_data(db)
+        reset_runtime_state(db, "PL-01")
+        case = IncidentCase(
+            id=str(uuid4()), case_code="CASE-EXEC-1", plant_id="PL-01",
+            title="Unified Executor Test", primary_domain="utilities",
+            domains_involved=["utilities"], affected_lines=["LN-A"],
+            affected_assets=["AC-01"], status="Approved",
+            opened_at_utc=NOW - timedelta(minutes=2), is_synthetic=True,
+        )
+        db.add(case)
+        db.flush()
+        action = WorkAction(
+            id=str(uuid4()), action_code=f"ACT-{uuid4().hex[:8]}", case_id=case.id,
+            domain="utilities", action_kind="ut_restore", title="Inspect AC-01",
+            description="Synthetic", asset_id="AC-01", line_id="LN-A",
+            owner_role="Production Line Supervisor", owner_name="Lead",
+            requires_approval=True, restricted_action_type="equipment_isolation",
+            status="Assigned", created_at_utc=NOW, is_synthetic=True,
+        )
+        db.add(action)
+        db.flush()
+        appr = ApprovalRecord(
+            id=str(uuid4()), case_id=case.id, action_id=action.id, plan_version=1, level=1,
+            action_scope="AC-01", restricted_action_type="equipment_isolation",
+            required_roles=["Production Line Supervisor"], status="Approved",
+            plan_snapshot_hash=_action_plan_snapshot_hash(action), policy_version=1,
+            due_utc=NOW + timedelta(minutes=30), created_at_utc=NOW,
+        )
+        db.add(appr)
+        db.commit()
+
+        actor = ActorContext("Production Line Supervisor", "Test Lead", "PL-01", True)
+        auth = build_execution_authorization(db, case=case, action=action, actor=actor, now_utc=NOW)
+        assert auth.action_param_hash and auth.idempotency_key
+
+        # Expired authorization rejects execution
+        with pytest.raises(ValueError, match="expired"):
+            execute_authorized_action(
+                db, case=case, action=action, actor=actor,
+                now_utc=auth.expires_at_utc + timedelta(seconds=1), authorization=auth,
+            )
+
+        # Mutated parameter rejects pre-issued authorization
+        action.description = "Altered scope"
+        with pytest.raises(ValueError, match="parameters changed"):
+            execute_authorized_action(db, case=case, action=action, actor=actor, now_utc=NOW, authorization=auth)
+        action.description = "Synthetic"
+
+        # Clean execution succeeds once, then replay returns idempotent_replay=True
+        first = execute_authorized_action(db, case=case, action=action, actor=actor, now_utc=NOW, authorization=auth)
+        assert first["executed"] is True
+        second = execute_authorized_action(db, case=case, action=action, actor=actor, now_utc=NOW, authorization=auth)
+        assert second["executed"] is False and second["idempotent_replay"] is True
+        exec_audits = db.scalars(
+            select(AuditEvent).where(AuditEvent.case_id == case.id, AuditEvent.kind == "execution_authorized_executed")
+        ).all()
+        assert len(exec_audits) == 1
+
+        # Shadow mode blocks agent-initiated side effects cleanly
+        admin = ActorContext("Plant Manager", "Admin", "PL-01", True)
+        set_policy_autonomy_mode(
+            db, plant_id="PL-01", action_kind="notify_owner", target_mode="shadow", reason="Shadow test", actor=admin,
+        )
+        db.flush()
+        shadow_res = execute_authorized_digital_tool(
+            db, tool_name="notify_owner", plant_id="PL-01", case=case, actor=actor, now_utc=NOW,
+            params={"subject": "Shadow alert", "body": "Do not send"},
+        )
+        assert shadow_res["auto_executed"] is False
+        assert shadow_res["shadow_mode_blocked"] is True
+        assert db.scalar(select(ShadowDecision).where(ShadowDecision.case_id == case.id)) is not None
+        db.commit()

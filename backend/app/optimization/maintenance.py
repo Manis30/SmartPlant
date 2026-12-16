@@ -66,7 +66,7 @@ class MaintenanceAssignment(BaseModel):
 
 
 class MaintenanceResult(BaseModel):
-    status: Literal["optimal", "feasible", "infeasible", "unknown", "checker_rejected"]
+    status: Literal["optimal", "feasible", "infeasible", "timeout", "unavailable", "unknown", "checker_rejected"]
     assignments: list[MaintenanceAssignment] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
     binding_constraints: list[str] = Field(default_factory=list)
@@ -128,7 +128,10 @@ def check_maintenance_schedule(
 
 
 def solve_maintenance(problem: MaintenanceProblem) -> MaintenanceResult:
-    from ortools.sat.python import cp_model
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return MaintenanceResult(status="unavailable", reasons=["ortools_unavailable"], solve_time_ms=0)
 
     model = cp_model.CpModel()
     start_vars = {}
@@ -182,8 +185,10 @@ def solve_maintenance(problem: MaintenanceProblem) -> MaintenanceResult:
     elapsed = round(solver.wall_time * 1000)
     if status == cp_model.INFEASIBLE:
         return MaintenanceResult(status="infeasible", reasons=["resource_windows_or_dependencies_conflict"], solve_time_ms=elapsed)
+    if status == cp_model.UNKNOWN:
+        return MaintenanceResult(status="timeout", reasons=["solver_time_limit_or_unknown"], solve_time_ms=elapsed)
     if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
-        return MaintenanceResult(status="unknown", reasons=["solver_did_not_return_a_schedule"], solve_time_ms=elapsed)
+        return MaintenanceResult(status="unavailable", reasons=["solver_did_not_return_a_schedule"], solve_time_ms=elapsed)
     assignments = [
         MaintenanceAssignment(task_id=key, start_slot=start, end_slot=start + by_task[key].duration_slots)
         for key, start in ((key, solver.value(value)) for key, value in sorted(start_vars.items()))

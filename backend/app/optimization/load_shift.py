@@ -63,7 +63,7 @@ class LoadAssignment(BaseModel):
 class LoadShiftResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    status: Literal["optimal", "feasible", "infeasible", "unknown", "checker_rejected"]
+    status: Literal["optimal", "feasible", "infeasible", "timeout", "unavailable", "unknown", "checker_rejected"]
     assignments: list[LoadAssignment] = Field(default_factory=list)
     demand_watts_by_slot: list[int] = Field(default_factory=list)
     binding_constraints: list[str] = Field(default_factory=list)
@@ -81,7 +81,10 @@ def _allowed_starts(load: FlexibleLoad, horizon: int) -> list[int]:
 
 
 def solve_load_shift(problem: LoadShiftProblem) -> LoadShiftResult:
-    from ortools.sat.python import cp_model
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return LoadShiftResult(status="unavailable", reasons=["ortools_unavailable"], solve_time_ms=0)
 
     from app.optimization.checker import check_load_schedule
 
@@ -127,8 +130,10 @@ def solve_load_shift(problem: LoadShiftProblem) -> LoadShiftResult:
     solve_time_ms = round(solver.wall_time * 1000)
     if status == cp_model.INFEASIBLE:
         return LoadShiftResult(status="infeasible", reasons=["windows_and_demand_cap_conflict"], solve_time_ms=solve_time_ms)
+    if status == cp_model.UNKNOWN:
+        return LoadShiftResult(status="timeout", reasons=["solver_time_limit_or_unknown"], solve_time_ms=solve_time_ms)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return LoadShiftResult(status="unknown", reasons=["solver_did_not_return_a_schedule"], solve_time_ms=solve_time_ms)
+        return LoadShiftResult(status="unavailable", reasons=["solver_did_not_return_a_schedule"], solve_time_ms=solve_time_ms)
     assignments = []
     for load, _ in load_choices:
         start = next(value for value, flag in variables[load.load_id] if solver.boolean_value(flag))

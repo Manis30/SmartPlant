@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.time_utils import ensure_utc, utcnow
 from app.models import (
     AgentFinding,
+    ApprovalRecord,
     AssetDependency,
     AuditEvent,
     Certification,
@@ -28,6 +29,8 @@ from app.models import (
     TariffSchedule,
     TelemetryReading,
     UtilityAsset,
+    VerificationRecord,
+    WorkAction,
 )
 from app.services.knowledge_retrieval import find_relevant_plant_documents, search_knowledge_chunks
 
@@ -445,18 +448,37 @@ def list_similar_cases_tool(ctx: ToolCallContext, raw: dict[str, Any]) -> dict[s
         .where(
             IncidentCase.plant_id == pid,
             IncidentCase.id != target.id,
+            IncidentCase.is_synthetic.is_(target.is_synthetic),
             IncidentCase.primary_domain == target.primary_domain,
             IncidentCase.status == "Closed",
         )
         .order_by(desc(IncidentCase.closed_at_utc))
         .limit(args.k)
     ).all()
+    memories: list[dict[str, Any]] = []
+    for c in rows:
+        acts = ctx.db.scalars(select(WorkAction).where(WorkAction.case_id == c.id).limit(12)).all()
+        rejs = ctx.db.scalars(
+            select(ApprovalRecord).where(ApprovalRecord.case_id == c.id, ApprovalRecord.status == "Rejected").limit(12)
+        ).all()
+        vers = ctx.db.scalars(select(VerificationRecord).where(VerificationRecord.case_id == c.id).limit(12)).all()
+        memories.append({
+            "id": c.id,
+            "case_code": c.case_code,
+            "title": c.title,
+            "cause": c.cause,
+            "affected_assets": list(c.affected_assets or []),
+            "proposed_plans_count": len(c.options_compared or []),
+            "approved_actions": [a.action_kind for a in acts if a.status in {"Completed", "Assigned", "In Progress"}],
+            "failed_actions": [a.action_kind for a in acts if a.status == "Failed"],
+            "rejected_approvals_count": len(rejs),
+            "verified_outcomes": [{"domain": v.domain, "status": v.status} for v in vers],
+            "advisory_only": True,
+        })
     ctx.record_call("list_similar_cases", {"count": len(rows)})
     return {
-        "similar_cases": [
-            {"id": c.id, "case_code": c.case_code, "title": c.title, "cause": c.cause}
-            for c in rows
-        ]
+        "similar_cases": memories,
+        "historical_policy_note": "Historical case outcomes inform investigation only and never override current safety or eligibility constraints.",
     }
 
 

@@ -807,37 +807,18 @@ def _rank_and_persist_case_recovery_plan(
     return plan
 
 
-def execute_allowed_digital_tool(
+def _dispatch_digital_tool_side_effect(
     db: Session,
     *,
     tool_name: str,
     plant_id: str,
-    case: IncidentCase | None,
+    case: IncidentCase,
     actor: ActorContext,
     now_utc: datetime,
     recommendation_id: str | None = None,
     params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """
-    Execute ONLY explicitly allow-listed, low-risk, reversible digital tools.
-    Blocks physical control, restricted operational actions, and unimplemented tools.
-    Marks auto_executed=True and logs AuditEvent ONLY when the side effect executes.
-    """
-    if tool_name not in AGENT_TOOLS_POLICY["auto_allowed_digital"]:
-        raise ValueError(
-            f"Tool '{tool_name}' is not in auto_allowed_digital policy and cannot execute automatically."
-        )
-    if case is None or case.plant_id != plant_id:
-        raise ValueError(f"Tool '{tool_name}' requires a valid case in plant '{plant_id}'.")
-    from app.agentic.autonomy import is_execution_halted
-
-    halted, halt_reason = is_execution_halted(db, plant_id=plant_id, domain=case.primary_domain, action_kind=tool_name)
-    if halted:
-        raise ValueError(f"Digital tool '{tool_name}' halted by safety kill switch: {halt_reason}")
-    policy = get_action_policy(db, plant_id, tool_name)
-    if policy is None or policy.tier != 0:
-        raise ValueError(f"Automatic execution of '{tool_name}' is disabled by the current plant action policy.")
-
+) -> bool:
+    """Internal reversible side-effect handler invoked strictly by executor.execute_authorized_digital_tool."""
     p = params or {}
     executed = False
 
@@ -938,20 +919,33 @@ def execute_allowed_digital_tool(
     else:
         raise ValueError(f"Digital tool '{tool_name}' is not supported by the automatic dispatcher.")
 
-    if not executed:
-        return {"tool": tool_name, "auto_executed": False, "idempotent_replay": True, "recommendation_id": recommendation_id}
+    return executed
 
-    log_audit(
+
+def execute_allowed_digital_tool(
+    db: Session,
+    *,
+    tool_name: str,
+    plant_id: str,
+    case: IncidentCase | None,
+    actor: ActorContext,
+    now_utc: datetime,
+    recommendation_id: str | None = None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Delegate allow-listed digital tool dispatch through the unified authoritative Executor."""
+    from app.agentic.executor import execute_authorized_digital_tool
+
+    return execute_authorized_digital_tool(
         db,
+        tool_name=tool_name,
         plant_id=plant_id,
-        case_id=case.id,
-        actor_role=actor.role,
-        actor_name=actor.actor_name,
-        kind="digital_tool_auto",
-        message=f"Executed allow-listed digital tool '{tool_name}' (rec={recommendation_id or 'none'}).",
-        at_utc=now_utc,
+        case=case,
+        actor=actor,
+        now_utc=now_utc,
+        recommendation_id=recommendation_id,
+        params=params,
     )
-    return {"tool": tool_name, "auto_executed": True, "idempotent_replay": False, "recommendation_id": recommendation_id}
 
 
 def _create_work_action_once(
@@ -7019,10 +7013,15 @@ def record_work_action(
             summary=f"Action {action.action_code} started by {actor.actor_name} ({actor.role}).",
             details={
                 "action_id": action.id,
+                "option_id": auth.option_id,
                 "plan_snapshot_hash": auth.plan_snapshot_hash,
+                "action_param_hash": auth.action_param_hash,
                 "policy_version": auth.policy_version,
+                "autonomy_mode": auth.autonomy_mode,
                 "safety_verdict": auth.safety_verdict,
                 "approval_id": auth.approval_id,
+                "idempotency_key": auth.idempotency_key,
+                "expires_at_utc": auth.expires_at_utc.isoformat(),
             },
             at_utc=now_utc,
         )

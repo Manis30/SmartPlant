@@ -1,7 +1,9 @@
 """Deterministic preflight for ranked options and human-tracked work."""
 from __future__ import annotations
 
-from datetime import datetime
+import hashlib
+import json
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,25 +62,47 @@ class SafetyVerdict(BaseModel):
 
 
 class ExecutionAuthorization(BaseModel):
-    """Fail-closed execution contract binding case, action, snapshot hash, policy, and Safety Critic verdict."""
+    """Fail-closed execution contract binding case, option, action params, snapshot hash, policy, approval, and Safety Critic."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     plant_id: str
     case_id: str
+    option_id: str | None = None
     action_id: str
     action_kind: str
     restricted_action_type: str | None = None
     plan_snapshot_hash: str
+    action_param_hash: str
     approval_id: str | None = None
     approval_status: Literal["Approved", "NotRequired"]
+    autonomy_mode: Literal["shadow", "supervised", "auto"] = "supervised"
     safety_verdict: Literal["feasible"]
     policy_version: int
     rule_version: str = "deterministic_v2"
+    idempotency_key: str
     authorized_by_role: str
     authorized_by_subject: str | None = None
     authorized_at_utc: datetime
+    expires_at_utc: datetime
     advisory_only: Literal[True] = True
+
+
+def action_param_hash(action: WorkAction) -> str:
+    """Canonical SHA-256 hash of mutable execution parameters for an action."""
+    payload = {
+        "action_kind": action.action_kind,
+        "restricted_action_type": action.restricted_action_type,
+        "asset_id": action.asset_id,
+        "line_id": action.line_id,
+        "employee_id": action.employee_id,
+        "requires_loto": action.requires_loto,
+        "title": action.title,
+        "description": action.description,
+        "due_utc": ensure_utc(action.due_utc).isoformat() if action.due_utc else None,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _evidence_issues(db: Session, case: IncidentCase, ids: list[str], now: datetime) -> list[SafetyIssue]:
@@ -240,13 +264,17 @@ def build_execution_authorization(
     actor: ActorContext,
     now_utc: datetime,
     kill_switch_check: bool = True,
+    is_agent_execution: bool = False,
 ) -> ExecutionAuthorization:
-    """Validate Safety Critic, kill switch, policy version, and approval snapshot before execution."""
+    """Validate case state, Safety Critic, kill switch, autonomy mode, policy version, and approval freshness before execution."""
     from app.agentic.autonomy import is_execution_halted
     from app.services.recovery_coordinator import _action_plan_snapshot_hash
 
+    now = ensure_utc(now_utc)
     if action.case_id != case.id or action.is_synthetic != case.is_synthetic:
         raise ValueError("Execution authorization denied: action and case scope mismatch.")
+    if case.status == "Closed":
+        raise ValueError("Execution authorization denied: incident case is Closed.")
     if action.action_kind in _PROHIBITED or action.restricted_action_type in _PROHIBITED:
         raise ValueError("Advisory-only policy blocks control writes or camera surveillance actions.")
 
@@ -261,13 +289,21 @@ def build_execution_authorization(
             raise ValueError(f"Execution halted by safety kill switch: {reason}")
 
     snapshot_hash = _action_plan_snapshot_hash(action)
+    param_hash = action_param_hash(action)
     policy_key = action.restricted_action_type or action.action_kind
     policy = get_action_policy(db, case.plant_id, policy_key)
     policy_version = int(policy.version) if policy is not None else 1
+    raw_mode = (getattr(policy, "autonomy_mode", None) or "supervised").strip().lower()
+    autonomy_mode: Literal["shadow", "supervised", "auto"] = (
+        raw_mode if raw_mode in {"shadow", "supervised", "auto"} else "supervised"  # type: ignore[assignment]
+    )
+    if is_agent_execution and autonomy_mode == "shadow":
+        raise ValueError(f"Autonomy mode 'shadow' blocks agent-initiated side effects for '{policy_key}'.")
 
     needs_approval = bool(action.requires_approval or (action.restricted_action_type in RESTRICTED_ACTIONS))
     approval_id: str | None = None
     approval_status: Literal["Approved", "NotRequired"] = "NotRequired"
+    expires_at = now + timedelta(minutes=15)
     if needs_approval:
         approved_rec = db.scalar(
             select(ApprovalRecord).where(
@@ -283,6 +319,12 @@ def build_execution_authorization(
             raise ValueError("Current restricted-action policy is missing or changed after approval.")
         if approved_rec.plan_snapshot_hash != snapshot_hash:
             raise ValueError("Action details changed after approval. Request approval for the current action plan.")
+        if approved_rec.due_utc is not None:
+            due = ensure_utc(approved_rec.due_utc)
+            if due < now:
+                raise ValueError("Action approval has expired; request fresh approval before execution.")
+            if due < expires_at:
+                expires_at = due
         approval_id = approved_rec.id
         approval_status = "Approved"
 
@@ -292,26 +334,35 @@ def build_execution_authorization(
         "approval_required": needs_approval,
         "evidence_ids": list(action.evidence_ids or []),
     }
-    verdict = critique_option(db, case=case, recommendation=rec_payload, now_utc=now_utc, action=action)
+    verdict = critique_option(db, case=case, recommendation=rec_payload, now_utc=now, action=action)
     if verdict.status != "feasible":
         reasons = "; ".join(issue.message for issue in verdict.issues) or verdict.status
         raise ValueError(f"Execution blocked by Safety Critic ({verdict.status}): {reasons}")
 
+    idem_key = hashlib.sha256(
+        f"{case.plant_id}:{case.id}:{action.id}:{snapshot_hash}:{param_hash}:{policy_version}".encode("utf-8")
+    ).hexdigest()[:48]
+
     return ExecutionAuthorization(
         plant_id=case.plant_id,
         case_id=case.id,
+        option_id=action.recommendation_id,
         action_id=action.id,
         action_kind=action.action_kind,
         restricted_action_type=action.restricted_action_type,
         plan_snapshot_hash=snapshot_hash,
+        action_param_hash=param_hash,
         approval_id=approval_id,
         approval_status=approval_status,
+        autonomy_mode=autonomy_mode,
         safety_verdict="feasible",
         policy_version=policy_version,
         rule_version=verdict.rule_version,
+        idempotency_key=idem_key,
         authorized_by_role=actor.role,
         authorized_by_subject=actor.subject,
-        authorized_at_utc=ensure_utc(now_utc),
+        authorized_at_utc=now,
+        expires_at_utc=expires_at,
     )
 
 

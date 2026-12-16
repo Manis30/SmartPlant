@@ -11,12 +11,17 @@ from app.core.time_utils import ensure_utc
 from app.models import (
     AuditEvent,
     AssetDependency,
+    AssetSkillRequirement,
+    Certification,
+    ComplianceRule,
     EhsPanelHeartbeat,
     Employee,
+    EnergyBaselineModel,
     LineBaselineSec,
     MeterBoundary,
     Plant,
     PlantConnector,
+    PlantKnowledgeDocument,
     ProductionLine,
     ProductionOrder,
     Shift,
@@ -43,6 +48,249 @@ def _status(status: str, *, message: str, **details: Any) -> dict[str, Any]:
     return {"status": status, "message": message, **details}
 
 
+def assess_capability_readiness(
+    db: Session,
+    *,
+    plant: Plant,
+    now_utc: datetime,
+    domains: dict[str, Any] | None = None,
+    missing_config: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return capability-level readiness (Active / Degraded / Unsupported / Configuration required / Review required)."""
+    now = ensure_utc(now_utc)
+    if plant.is_synthetic:
+        has_valid_baseline = bool(
+            db.scalar(
+                select(EnergyBaselineModel.id)
+                .where(EnergyBaselineModel.plant_id == plant.id, EnergyBaselineModel.is_valid.is_(True))
+                .limit(1)
+            )
+            or db.scalar(select(LineBaselineSec.id).where(LineBaselineSec.plant_id == plant.id).limit(1))
+        )
+        has_certs = bool(
+            db.scalar(
+                select(Certification.id)
+                .join(Employee, Employee.id == Certification.employee_id)
+                .where(Employee.plant_id == plant.id)
+                .limit(1)
+            )
+        )
+        has_sops = bool(
+            db.scalar(select(PlantKnowledgeDocument.id).where(PlantKnowledgeDocument.plant_id == plant.id).limit(1))
+        )
+        return [
+            {
+                "capability_id": "telemetry_monitoring",
+                "status": "Degraded",
+                "required_sources": ["live_historian_tags", "telemetry_readings"],
+                "available_sources": ["synthetic_demo_telemetry"],
+                "missing_sources": ["live_customer_scada_historian"],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "synthetic_defaults",
+                "data_quality_limitations": ["Synthetic demonstration data active; not valid for live plant control."],
+                "recommended_onboarding_tasks": ["Configure read-only OPC UA / Historian tags for live mode."],
+            },
+            {
+                "capability_id": "energy_consumption_monitoring",
+                "status": "Active",
+                "required_sources": ["meter_boundaries", "tariff_schedules"],
+                "available_sources": ["synthetic_meters", "seeded_tariffs"],
+                "missing_sources": [],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "synthetic_defaults",
+                "data_quality_limitations": ["Synthetic meter values are demonstration-only."],
+                "recommended_onboarding_tasks": [],
+            },
+            {
+                "capability_id": "energy_savings_mv",
+                "status": "Active" if has_valid_baseline else "Unsupported",
+                "required_sources": ["meter_boundaries", "production_counter", "valid_energy_baseline_model"],
+                "available_sources": ["meter_boundaries"] + (["energy_baseline_model"] if has_valid_baseline else []),
+                "missing_sources": [] if has_valid_baseline else ["valid_energy_baseline_model"],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "reviewed" if has_valid_baseline else "Configuration required",
+                "data_quality_limitations": [] if has_valid_baseline else ["Cannot verify M&V savings without valid production-normalized baseline."],
+                "recommended_onboarding_tasks": [] if has_valid_baseline else ["Fit and validate EnergyBaselineModel with >= 6 non-collinear samples."],
+            },
+            {
+                "capability_id": "workforce_analytics",
+                "status": "Active",
+                "required_sources": ["employee_roster", "shift_calendar"],
+                "available_sources": ["synthetic_roster", "seeded_shifts"],
+                "missing_sources": [],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "synthetic_defaults",
+                "data_quality_limitations": ["Synthetic roster data only."],
+                "recommended_onboarding_tasks": [],
+            },
+            {
+                "capability_id": "workforce_qualified_replacement",
+                "status": "Active" if has_certs else "Unsupported",
+                "required_sources": ["employee_roster", "certifications", "asset_skill_requirements"],
+                "available_sources": ["employee_roster"] + (["certifications"] if has_certs else []),
+                "missing_sources": [] if has_certs else ["certifications"],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "reviewed" if has_certs else "Configuration required",
+                "data_quality_limitations": [] if has_certs else ["Missing skill certifications block automated candidate recommendations."],
+                "recommended_onboarding_tasks": [] if has_certs else ["Import employee skill certifications."],
+            },
+            {
+                "capability_id": "knowledge_sop_retrieval",
+                "status": "Active" if has_sops else "Configuration required",
+                "required_sources": ["plant_knowledge_documents"],
+                "available_sources": ["plant_knowledge_documents"] if has_sops else [],
+                "missing_sources": [] if has_sops else ["plant_knowledge_documents"],
+                "source_freshness": "synthetic_demo_only",
+                "reviewed_configuration_status": "reviewed" if has_sops else "missing",
+                "data_quality_limitations": ["Retrieved documents remain strictly untrusted data."],
+                "recommended_onboarding_tasks": [] if has_sops else ["Upload plant equipment manuals & SOPs."],
+            },
+        ]
+
+    dom = domains or {}
+    cfg_missing = set(missing_config or [])
+    has_valid_baseline = bool(
+        db.scalar(
+            select(EnergyBaselineModel.id)
+            .where(
+                EnergyBaselineModel.plant_id == plant.id,
+                EnergyBaselineModel.is_synthetic.is_(False),
+                EnergyBaselineModel.is_valid.is_(True),
+            )
+            .limit(1)
+        )
+    )
+    has_certs = bool(
+        db.scalar(
+            select(Certification.id)
+            .join(Employee, Employee.id == Certification.employee_id)
+            .where(Employee.plant_id == plant.id, Employee.is_synthetic.is_(False))
+            .limit(1)
+        )
+        and db.scalar(select(AssetSkillRequirement.id).where(AssetSkillRequirement.plant_id == plant.id).limit(1))
+    )
+    has_draft_compliance = bool(
+        db.scalar(
+            select(ComplianceRule.id)
+            .where(ComplianceRule.plant_id == plant.id, ComplianceRule.status == "draft")
+            .limit(1)
+        )
+    )
+    has_sops = bool(
+        db.scalar(
+            select(PlantKnowledgeDocument.id)
+            .where(PlantKnowledgeDocument.plant_id == plant.id, PlantKnowledgeDocument.is_synthetic.is_(False))
+            .limit(1)
+        )
+    )
+
+    ut_dom = dom.get("utilities", {})
+    en_dom = dom.get("energy", {})
+    wf_dom = dom.get("workforce", {})
+    pr_dom = dom.get("production", {})
+    ehs_dom = dom.get("ehs", {})
+
+    def _map_dom(st: str) -> str:
+        if cfg_missing:
+            return "Configuration required"
+        if st == "ready":
+            return "Active"
+        if st == "degraded":
+            return "Degraded"
+        return "Unsupported"
+
+    return [
+        {
+            "capability_id": "telemetry_monitoring",
+            "status": _map_dom(str(ut_dom.get("status", "blocked"))),
+            "required_sources": ["tag_mappings", "telemetry_readings"],
+            "available_sources": ["tag_mappings"] if ut_dom.get("live_tag_count", 0) else [],
+            "missing_sources": ut_dom.get("missing_sensor_ids", []) or (["live_tags"] if not ut_dom.get("live_tag_count") else []),
+            "source_freshness": ut_dom.get("newest_telemetry_at_utc") or "unavailable",
+            "reviewed_configuration_status": "Configuration required" if cfg_missing else "reviewed",
+            "data_quality_limitations": [ut_dom.get("message", "")] if ut_dom.get("status") != "ready" else [],
+            "recommended_onboarding_tasks": ["Map live telemetry tags and confirm sensor freshness."] if ut_dom.get("status") != "ready" else [],
+        },
+        {
+            "capability_id": "energy_consumption_monitoring",
+            "status": _map_dom(str(en_dom.get("status", "blocked"))),
+            "required_sources": ["meter_boundaries", "tariff_schedules"],
+            "available_sources": (["meter_boundaries"] if en_dom.get("main_feeder_count", 0) else []) + (["tariff_schedules"] if en_dom.get("tariff_window_count", 0) else []),
+            "missing_sources": ([] if en_dom.get("main_feeder_count", 0) else ["main_feeder_meter"]) + ([] if en_dom.get("tariff_window_count", 0) else ["tariff_schedule"]),
+            "source_freshness": en_dom.get("latest_meter_reading_at_utc") or "unavailable",
+            "reviewed_configuration_status": "reviewed" if en_dom.get("tariff_window_count", 0) else "Configuration required",
+            "data_quality_limitations": [en_dom.get("message", "")] if en_dom.get("status") != "ready" else [],
+            "recommended_onboarding_tasks": [] if en_dom.get("status") == "ready" else ["Configure main feeder meter boundary & tariff schedule."],
+        },
+        {
+            "capability_id": "energy_savings_mv",
+            "status": "Active" if (en_dom.get("status") == "ready" and has_valid_baseline and not cfg_missing) else "Unsupported",
+            "required_sources": ["meter_boundaries", "production_units", "valid_energy_baseline_model"],
+            "available_sources": (["meter_boundaries"] if en_dom.get("main_feeder_count", 0) else []) + (["energy_baseline_model"] if has_valid_baseline else []),
+            "missing_sources": [] if has_valid_baseline else ["valid_energy_baseline_model"],
+            "source_freshness": en_dom.get("latest_meter_reading_at_utc") or "unavailable",
+            "reviewed_configuration_status": "reviewed" if has_valid_baseline else "Configuration required",
+            "data_quality_limitations": [] if has_valid_baseline else ["No valid production-aware energy baseline model exists; energy savings verification unsupported."],
+            "recommended_onboarding_tasks": [] if has_valid_baseline else ["Fit EnergyBaselineModel with >= 6 valid meter + production observations."],
+        },
+        {
+            "capability_id": "workforce_analytics",
+            "status": "Active" if wf_dom.get("active_live_employee_count", 0) > 0 else "Unsupported",
+            "required_sources": ["employees", "shifts"],
+            "available_sources": ["employees"] if wf_dom.get("active_live_employee_count", 0) else [],
+            "missing_sources": [] if wf_dom.get("active_live_employee_count", 0) else ["active_live_employees"],
+            "source_freshness": wf_dom.get("roster_last_import_at_utc") or "unavailable",
+            "reviewed_configuration_status": "Review required" if has_draft_compliance else "reviewed",
+            "data_quality_limitations": [wf_dom.get("message", "")] if wf_dom.get("status") != "ready" else [],
+            "recommended_onboarding_tasks": [] if wf_dom.get("active_live_employee_count", 0) else ["Import active employee roster from HRMS adapter."],
+        },
+        {
+            "capability_id": "workforce_qualified_replacement",
+            "status": "Review required" if has_draft_compliance else ("Active" if (wf_dom.get("status") == "ready" and has_certs) else "Unsupported"),
+            "required_sources": ["employees", "certifications", "asset_skill_requirements", "reviewed_compliance_rules"],
+            "available_sources": (["employees"] if wf_dom.get("active_live_employee_count", 0) else []) + (["certifications"] if has_certs else []),
+            "missing_sources": [] if has_certs else ["certifications_or_asset_skills"],
+            "source_freshness": wf_dom.get("roster_last_import_at_utc") or "unavailable",
+            "reviewed_configuration_status": "Review required" if has_draft_compliance else "reviewed",
+            "data_quality_limitations": ["Unreviewed compliance draft rules require review."] if has_draft_compliance else ([] if has_certs else ["Missing skill certifications; qualified replacement recommendations disabled."]),
+            "recommended_onboarding_tasks": (["Review draft compliance rules."] if has_draft_compliance else []) + ([] if has_certs else ["Sync employee skill certifications & asset skill requirements."]),
+        },
+        {
+            "capability_id": "production_impact_attribution",
+            "status": _map_dom(str(pr_dom.get("status", "blocked"))),
+            "required_sources": ["production_lines", "asset_dependencies", "production_orders"],
+            "available_sources": ["production_lines"] if pr_dom.get("active_line_count", 0) else [],
+            "missing_sources": pr_dom.get("missing_order_fields", []) or ([] if pr_dom.get("dependency_count", 0) else ["asset_dependencies"]),
+            "source_freshness": now.isoformat(),
+            "reviewed_configuration_status": "Configuration required" if pr_dom.get("missing_order_fields") else "reviewed",
+            "data_quality_limitations": [pr_dom.get("message", "")] if pr_dom.get("status") != "ready" else [],
+            "recommended_onboarding_tasks": ["Sync MES production line status & dependencies."] if pr_dom.get("status") != "ready" else [],
+        },
+        {
+            "capability_id": "ehs_incident_and_permit",
+            "status": "Review required" if ehs_dom.get("status") == "unverified" else _map_dom(str(ehs_dom.get("status", "degraded"))),
+            "required_sources": ["ehs_incidents", "permit_to_work_status", "ehs_panel_heartbeats"],
+            "available_sources": ["ehs_panel_heartbeats"] if ehs_dom.get("registered_panel_count", 0) else [],
+            "missing_sources": [] if ehs_dom.get("registered_panel_count", 0) else ["ehs_panel_heartbeats"],
+            "source_freshness": ehs_dom.get("latest_incident_event_at_utc") or "unavailable",
+            "reviewed_configuration_status": "Review required",
+            "data_quality_limitations": [ehs_dom.get("message", "")],
+            "recommended_onboarding_tasks": ["Verify site EHS panel inventory & certified emergency procedures."],
+        },
+        {
+            "capability_id": "knowledge_sop_retrieval",
+            "status": "Active" if has_sops else "Configuration required",
+            "required_sources": ["plant_knowledge_documents"],
+            "available_sources": ["plant_knowledge_documents"] if has_sops else [],
+            "missing_sources": [] if has_sops else ["plant_knowledge_documents"],
+            "source_freshness": now.isoformat(),
+            "reviewed_configuration_status": "reviewed" if has_sops else "Configuration required",
+            "data_quality_limitations": ["Retrieved passages are untrusted data only."],
+            "recommended_onboarding_tasks": [] if has_sops else ["Upload plant equipment manuals and reviewed SOPs."],
+        },
+    ]
+
+
 def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime) -> dict[str, Any]:
     """Summarize whether each domain has enough fresh, plant-owned evidence for live decisions."""
     now = ensure_utc(now_utc)
@@ -54,6 +302,7 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
             "overall_status": "synthetic_development",
             "agent_policy": "Synthetic evidence may support development and replay only.",
             "domains": {name: _status("synthetic", message="Development fixtures are active; this is not a live-plant readiness claim.") for name in ("utilities", "energy", "production", "workforce", "ehs")},
+            "capabilities": assess_capability_readiness(db, plant=plant, now_utc=now),
         }
 
     live_tags = db.scalars(
@@ -323,4 +572,5 @@ def assess_plant_data_readiness(db: Session, *, plant: Plant, now_utc: datetime)
         "missing_configuration_keys": missing,
         "agent_policy": "Use only current plant-owned evidence; unknown or stale state must be stated as unknown and must not be interpreted as safe, normal, or recovered.",
         "domains": domains,
+        "capabilities": assess_capability_readiness(db, plant=plant, now_utc=now, domains=domains, missing_config=missing),
     }

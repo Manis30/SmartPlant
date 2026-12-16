@@ -186,10 +186,11 @@ def evaluate_shift_cover(
                 recent_overtime_minutes=round(observed_ot * 60), vendor_id=vendor.id if vendor else None,
             ))
 
-    result = solve_shift_cover(ShiftCoverProblem(
+    problem = ShiftCoverProblem(
         demands=[StaffingDemand(demand_id=row.demand_id, headcount=row.headcount, minutes=row.minutes) for row in body.demands],
         candidates=candidates, vendor_caps={key: row.contract_headcount_cap for key, row in vendors.items()},
-    ))
+    )
+    result = solve_shift_cover(problem)
     audit = log_audit(
         db, plant_id=plant_id, case_id=case.id, actor_role=actor.role, actor_name=actor.actor_name,
         actor_issuer=actor.issuer, actor_subject=actor.subject, kind="shift_cover_scenario_evaluated",
@@ -198,11 +199,8 @@ def evaluate_shift_cover(
             "shift_id": shift.id, "is_synthetic": plant.is_synthetic, "currency_code": plant.currency_code,
             "demands": [need.model_dump() for need in body.demands], "status": result.status,
             "uncovered": result.uncovered, "excluded_edge_counts": dict(excluded),
-            "result": {
-                "status": result.status, "assignment_count": len(result.assignments),
-                "overtime_cost_minor": result.overtime_cost_minor, "vendor_cost_minor": result.vendor_cost_minor,
-                "uncovered": result.uncovered,
-            },
+            "inputs": problem.model_dump(mode="json"),
+            "result": result.model_dump(mode="json"),
             "vendor_capacity_observations": [
                 {"vendor_id": row.id, "cap": row.contract_headcount_cap,
                  "as_of": row.capacity_observed_at_utc.isoformat() if row.capacity_observed_at_utc else None}

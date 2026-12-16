@@ -10,7 +10,12 @@ from typing_extensions import TypedDict
 from sqlalchemy import case as sql_case, func, select, text
 from sqlalchemy.orm import Session
 
-from app.agentic.investigator import investigate_case_bounded
+from app.agentic.investigator import (
+    compute_case_version_token,
+    investigate_case,
+    investigate_case_bounded,
+    perform_detached_investigation,
+)
 from app.core.security import ActorContext
 from app.core.time_utils import utcnow
 from app.db.session import set_plant_scope
@@ -237,9 +242,17 @@ def build_case_graph(
         investigation_data = dict(state.get("investigation") or {})
         truncated = bool(state.get("truncated", False))
         missing = list(investigation_data.get("missing_evidence") or ())
-        if db is not None and not investigation_data:
+        selected_skills: list[dict[str, str]] = []
+        if db is not None:
+            from app.agentic.skills import skill_registry
+
             case = _case_row()
             if case is not None:
+                selected_skills = [
+                    {"skill_id": s.skill_id, "version": s.version}
+                    for s in skill_registry.select_skills_for_case(case)
+                ]
+            if not investigation_data and case is not None:
                 rep = investigate_case_bounded(
                     db, plant_id=case.plant_id, case_id=case.id, now_utc=started, allow_llm=False,
                 )
@@ -264,6 +277,7 @@ def build_case_graph(
                 "hypothesis_count": len(investigation_data.get("hypotheses") or ()),
                 "missing_evidence_count": len(dict.fromkeys(missing)),
                 "truncated": truncated,
+                "selected_skills": selected_skills,
             },
         )
         return {
@@ -303,6 +317,16 @@ def build_case_graph(
         if db is not None:
             from app.optimization.checker import check_load_schedule
             from app.optimization.load_shift import LoadAssignment, LoadShiftProblem
+            from app.optimization.maintenance import (
+                MaintenanceAssignment,
+                MaintenanceProblem,
+                check_maintenance_schedule,
+            )
+            from app.optimization.shift_cover import (
+                ShiftCoverProblem,
+                StaffingCandidate,
+                check_coverage,
+            )
 
             case = _case_row()
             if case is not None:
@@ -324,26 +348,53 @@ def build_case_graph(
                     result_obj: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
                     raw_inputs = details.get("inputs")
                     inputs: dict[str, Any] = raw_inputs if isinstance(raw_inputs, dict) else {}
+                    solver_status = str(result_obj.get("status") or "").lower()
                     item: dict[str, Any] = {
                         "audit_event_id": row.id,
                         "kind": row.kind,
                         "input_hash": details.get("input_hash"),
-                        "status": result_obj.get("status"),
+                        "status": solver_status or None,
                         "objective_numerator": result_obj.get("objective_numerator"),
                         "cost_minor": result_obj.get("cost_minor"),
                     }
-                    raw_problem = inputs.get("problem")
                     raw_assignments = result_obj.get("assignments")
-                    if row.kind == "load_shift_scenario_evaluated" and isinstance(raw_problem, dict) and isinstance(raw_assignments, list):
-                        try:
-                            prob = LoadShiftProblem.model_validate(raw_problem)
-                            assigns = [LoadAssignment.model_validate(a) for a in raw_assignments]
-                            chk = check_load_schedule(prob, assigns)
-                            item["independent_check_ok"] = len(chk.reasons) == 0
-                            item["independent_reasons"] = chk.reasons
-                        except Exception as exc:
-                            item["independent_check_ok"] = False
-                            item["independent_reasons"] = [type(exc).__name__]
+                    if solver_status in {"infeasible", "timeout", "unavailable", "checker_rejected", "unknown"}:
+                        item["independent_check_ok"] = False
+                        item["independent_reasons"] = [f"solver_non_executable:{solver_status}"]
+                    elif row.kind == "load_shift_scenario_evaluated":
+                        raw_problem = inputs.get("problem")
+                        if isinstance(raw_problem, dict) and isinstance(raw_assignments, list):
+                            try:
+                                prob = LoadShiftProblem.model_validate(raw_problem)
+                                assigns = [LoadAssignment.model_validate(a) for a in raw_assignments]
+                                chk = check_load_schedule(prob, assigns)
+                                item["independent_check_ok"] = len(chk.reasons) == 0
+                                item["independent_reasons"] = chk.reasons
+                            except Exception as exc:
+                                item["independent_check_ok"] = False
+                                item["independent_reasons"] = [type(exc).__name__]
+                    elif row.kind == "shift_cover_scenario_evaluated":
+                        if inputs and isinstance(raw_assignments, list):
+                            try:
+                                sc_prob = ShiftCoverProblem.model_validate(inputs)
+                                sc_assigns = [StaffingCandidate.model_validate(a) for a in raw_assignments]
+                                failures, _uncovered = check_coverage(sc_prob, sc_assigns)
+                                item["independent_check_ok"] = len(failures) == 0
+                                item["independent_reasons"] = failures
+                            except Exception as exc:
+                                item["independent_check_ok"] = False
+                                item["independent_reasons"] = [type(exc).__name__]
+                    elif row.kind == "maintenance_window_scenario_evaluated":
+                        if inputs and isinstance(raw_assignments, list):
+                            try:
+                                m_prob = MaintenanceProblem.model_validate(inputs)
+                                m_assigns = [MaintenanceAssignment.model_validate(a) for a in raw_assignments]
+                                failures, _cost, _binding = check_maintenance_schedule(m_prob, m_assigns)
+                                item["independent_check_ok"] = len(failures) == 0
+                                item["independent_reasons"] = failures
+                            except Exception as exc:
+                                item["independent_check_ok"] = False
+                                item["independent_reasons"] = [type(exc).__name__]
                     checked_rows.append(item)
         final_solvers = checked_rows if checked_rows else solver_rows
         step_num = _record_step(
@@ -358,6 +409,16 @@ def build_case_graph(
     def critique(state: CaseGraphState) -> CaseGraphState:
         started = utcnow()
         verdicts: list[dict[str, Any]] = list(state.get("verdicts") or ())
+        domain_map = {
+            "load_shift_scenario_evaluated": "energy",
+            "shift_cover_scenario_evaluated": "workforce",
+            "maintenance_window_scenario_evaluated": "utilities",
+        }
+        failed_solver_domains = {
+            domain_map[str(s.get("kind") or "")]: list(s.get("independent_reasons") or ["solver_failed_check"])
+            for s in (state.get("solver_results") or ())
+            if s.get("kind") in domain_map and s.get("independent_check_ok") is False
+        }
         if db is not None:
             from app.agentic.safety_critic import critique_option
 
@@ -379,15 +440,27 @@ def build_case_graph(
                     if not isinstance(rec, dict):
                         continue
                     rec_id = str(rec.get("id") or "")
+                    rec_domain = str(rec.get("domain") or "").lower()
                     rec_actions = actions_by_rec.get(rec_id)
                     linked: list[WorkAction | None] = list(rec_actions) if rec_actions else [None]
                     for crit_act in linked:
                         res = critique_option(db, case=case, recommendation=rec, now_utc=started, action=crit_act)
+                        status_val = res.status
+                        issues_list = [i.model_dump(mode="json") for i in res.issues]
+                        if rec_domain in failed_solver_domains:
+                            status_val = "blocked"
+                            issues_list.append({
+                                "code": "solver_independent_check_failed",
+                                "severity": "block",
+                                "source": "optimization_checker",
+                                "message": f"Independent checker failed for {rec_domain} optimization: {', '.join(failed_solver_domains[rec_domain])}",
+                                "evidence_ids": [],
+                            })
                         critiqued.append({
                             "recommendation_id": rec_id,
                             "action_id": crit_act.id if crit_act else None,
-                            "status": res.status,
-                            "issues": [i.model_dump(mode="json") for i in res.issues],
+                            "status": status_val,
+                            "issues": issues_list,
                             "policy_version": res.policy_version,
                             "rule_version": res.rule_version,
                             "evaluated_evidence_ids": res.evaluated_evidence_ids,
@@ -513,7 +586,7 @@ def build_case_graph(
         exec_results = list(state.get("execution_results") or ())
         auth_checks: list[dict[str, Any]] = []
         if db is not None:
-            from app.agentic.safety_critic import build_execution_authorization
+            from app.agentic.executor import execute_case_graph_stage
 
             case = _case_row()
             if case is not None:
@@ -525,22 +598,9 @@ def build_case_graph(
                     auth_mode="system",
                     allowed_plant_ids=(case.plant_id,),
                 )
-                actions = db.scalars(
-                    select(WorkAction).where(
-                        WorkAction.case_id == case.id,
-                        WorkAction.is_synthetic.is_(case.is_synthetic),
-                    ).order_by(WorkAction.created_at_utc.desc()).limit(_LIMIT)
-                ).all()
-                exec_results = [{"id": a.id, "status": a.status} for a in actions]
-                for a in actions:
-                    if a.status in {"Assigned", "In Progress"}:
-                        try:
-                            auth = build_execution_authorization(
-                                db, case=case, action=a, actor=graph_actor, now_utc=started,
-                            )
-                            auth_checks.append({"action_id": a.id, "authorized": True, "policy_version": auth.policy_version, "snapshot_hash": auth.plan_snapshot_hash})
-                        except ValueError as exc:
-                            auth_checks.append({"action_id": a.id, "authorized": False, "reason": str(exc)[:180]})
+                exec_results, auth_checks = execute_case_graph_stage(
+                    db, case=case, actor=graph_actor, now_utc=started, limit=_LIMIT,
+                )
         step_num = _record_step(
             steps,
             step_details,
@@ -612,15 +672,12 @@ def build_case_graph(
             from app.agentic.autonomy import record_action_track_event
 
             case = _case_row()
-            if case is not None and case.status in {"Closed", "Verification Failed"}:
+            if case is not None:
                 actions = db.scalars(
-                    select(WorkAction).where(
-                        WorkAction.case_id == case.id,
-                        WorkAction.status.in_(["Completed", "Failed"]),
-                    )
+                    select(WorkAction).where(WorkAction.case_id == case.id)
                 ).all()
                 already_recorded = {
-                    row.details.get("work_action_id")
+                    (row.details.get("work_action_id"), row.details.get("event"))
                     for row in db.scalars(
                         select(AuditEvent).where(
                             AuditEvent.plant_id == case.plant_id,
@@ -630,10 +687,31 @@ def build_case_graph(
                     ).all()
                     if isinstance(row.details, dict)
                 }
-                for act in actions:
-                    if act.id in already_recorded:
-                        continue
-                    event_name = "verified_success" if (case.status == "Closed" and act.status == "Completed") else "verified_failure"
+                approved_action_ids = {
+                    a_id for a_id in db.scalars(
+                        select(ApprovalRecord.action_id).where(
+                            ApprovalRecord.case_id == case.id,
+                            ApprovalRecord.status == "Approved",
+                            ApprovalRecord.action_id.is_not(None),
+                        )
+                    ).all()
+                    if a_id
+                }
+                executed_action_ids = {
+                    ev.details.get("action_id")
+                    for ev in db.scalars(
+                        select(AuditEvent).where(
+                            AuditEvent.plant_id == case.plant_id,
+                            AuditEvent.case_id == case.id,
+                            AuditEvent.kind == "execution_authorized_executed",
+                        )
+                    ).all()
+                    if isinstance(ev.details, dict) and ev.details.get("action_id")
+                }
+
+                def _emit_track(act: WorkAction, event_name: str) -> None:
+                    if (act.id, event_name) in already_recorded:
+                        return
                     record_action_track_event(
                         db,
                         plant_id=case.plant_id,
@@ -657,7 +735,17 @@ def build_case_graph(
                             event_hash=ev_hash,
                         )
                     )
+                    already_recorded.add((act.id, event_name))
                     learned_ids.append(act.id)
+
+                for act in actions:
+                    if act.id in approved_action_ids:
+                        _emit_track(act, "approval")
+                    if act.id in executed_action_ids:
+                        _emit_track(act, "execution")
+                    if case.status in {"Closed", "Verification Failed"} and act.status in {"Completed", "Failed"}:
+                        outcome_ev = "verified_success" if (case.status == "Closed" and act.status == "Completed") else "verified_failure"
+                        _emit_track(act, outcome_ev)
         step_num = _record_step(
             steps,
             step_details,
@@ -697,7 +785,7 @@ def build_case_graph(
     return graph.compile(checkpointer=checkpointer)
 
 
-def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) -> str:
+def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int, allow_llm: bool = True) -> str:
     from langgraph.checkpoint.postgres import PostgresSaver
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from langgraph.types import Command
@@ -706,22 +794,14 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
 
     started = utcnow()
     set_plant_scope(db, plant_id)
-    db.execute(text("SET LOCAL statement_timeout = '3s'"))
-    db.execute(text("SET LOCAL lock_timeout = '750ms'"))
     if not graph_enabled(db, plant_id):
         return "disabled"
     if db.scalar(text("SELECT current_user")) != "smartplant_worker":
         raise RuntimeError("Case graph requires the dedicated PostgreSQL worker role")
-    _acquire_xact_lock(db, "case_graph", case_id)
     case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id))
     if case is None:
         return "case_missing"
-    snapshot = collect_case_state(db, case, outbox_id)
-    # Run bounded investigation with allow_llm=False inside transaction lock to guarantee no long DB lock holds during LLM I/O.
-    investigation = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=started, allow_llm=False)
-    snapshot["investigation"] = investigation.model_dump(mode="json")
-    steps: list[tuple[str, datetime, datetime]] = []
-    step_details: dict[str, dict[str, Any]] = {}
+
     connection = db.connection().connection.driver_connection
     if connection is None:
         raise RuntimeError("Missing underlying PostgreSQL driver connection for case graph checkpointing")
@@ -729,8 +809,63 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
     # Disable psycopg pipeline mode when sharing SQLAlchemy's worker transaction connection;
     # libpq pipeline mode leaves the shared driver connection non-idle across interleaved ORM queries.
     saver.supports_pipeline = False
-    graph = build_case_graph(saver, snapshot=snapshot, steps=steps, db=db, step_details=step_details)
     config: Any = {"configurable": {"thread_id": case.id}, "recursion_limit": _MAX_GRAPH_STEPS}
+    probe_graph = build_case_graph(saver, snapshot=collect_case_state(db, case, outbox_id), steps=[])
+    prior = probe_graph.get_state(config)
+    if prior.values.get("plant_id", plant_id) != plant_id:
+        raise ValueError("Stored graph thread has a different plant scope")
+    if prior.values.get("outbox_id") == outbox_id:
+        return "already_checkpointed"
+
+    # Decouple investigation tool calls and external LLM requests from long-lived DB transactions / advisory locks.
+    detached_result = None
+    has_uncommitted_writes = bool(db.new or db.dirty or db.deleted)
+    if not has_uncommitted_writes:
+        bind = db.get_bind()
+        db.rollback()
+        detached_result = perform_detached_investigation(
+            bind, plant_id=plant_id, case_id=case_id, now_utc=started, allow_llm=allow_llm,
+        )
+
+    set_plant_scope(db, plant_id)
+    db.execute(text("SET LOCAL statement_timeout = '3s'"))
+    db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+    _acquire_xact_lock(db, "case_graph", case_id)
+    case = db.scalar(select(IncidentCase).where(IncidentCase.id == case_id, IncidentCase.plant_id == plant_id))
+    if case is None:
+        return "case_missing"
+
+    stale_discarded = False
+    if detached_result is not None:
+        current_version = compute_case_version_token(db, plant_id=plant_id, case_id=case_id)
+        if current_version != detached_result.case_version_token:
+            stale_discarded = True
+            fresh_det = investigate_case(db, plant_id=plant_id, case_id=case_id, now_utc=started)
+            investigation = fresh_det.model_copy(
+                update={
+                    "investigation_limitations": list(
+                        dict.fromkeys([
+                            *fresh_det.investigation_limitations,
+                            "Detached investigation discarded after concurrent case update; refreshed deterministically.",
+                        ])
+                    ),
+                }
+            )
+        else:
+            investigation = detached_result.report
+    else:
+        investigation = investigate_case_bounded(db, plant_id=plant_id, case_id=case_id, now_utc=started, allow_llm=False)
+
+    snapshot = collect_case_state(db, case, outbox_id)
+    snapshot["investigation"] = investigation.model_dump(mode="json")
+    steps: list[tuple[str, datetime, datetime]] = []
+    step_details: dict[str, dict[str, Any]] = {}
+    connection = db.connection().connection.driver_connection
+    if connection is None:
+        raise RuntimeError("Missing underlying PostgreSQL driver connection for case graph checkpointing")
+    saver = PostgresSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
+    saver.supports_pipeline = False
+    graph = build_case_graph(saver, snapshot=snapshot, steps=steps, db=db, step_details=step_details)
     prior = graph.get_state(config)
     if prior.values.get("plant_id", plant_id) != plant_id:
         raise ValueError("Stored graph thread has a different plant scope")
@@ -738,6 +873,10 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
         return "already_checkpointed"
 
     result = graph.invoke(Command(resume=True) if prior.next else snapshot, config, durability="sync")
+    if stale_discarded and "investigate" in step_details:
+        step_details["investigate"]["stale_investigation_discarded"] = True
+    if "investigate" in step_details:
+        step_details["investigate"]["tools_selected"] = list(investigation.tools_selected)
     interrupted = bool(result.get("__interrupt__"))
     outcome = "awaiting_human_approval" if interrupted else str(result.get("outcome") or "operator_review")
     partial = interrupted or bool(result.get("missing_evidence")) or bool(result.get("truncated")) or investigation.truncated
@@ -745,7 +884,11 @@ def run_case_graph(db: Session, *, plant_id: str, case_id: str, outbox_id: int) 
         db, plant_id=plant_id, case_id=case.id, agent_name=f"CaseGraph/v{_VERSION}",
         trigger_kind="case_graph_checkpoint", started_at_utc=started, ended_at_utc=utcnow(),
         status="partial" if partial else "succeeded", evidence_ids=snapshot["evidence_ids"],
-        retry_or_fallback_outcome=outcome, summary=f"Checkpointed case graph for outbox event {outbox_id}.",
+        retry_or_fallback_outcome=outcome,
+        summary=(
+            f"Checkpointed case graph for outbox event {outbox_id}"
+            + (" (stale detached investigation discarded)." if stale_discarded else ".")
+        ),
     )
     run.investigation_report = snapshot["investigation"]
 
