@@ -155,10 +155,9 @@ async def _event_ingest_worker_loop() -> None:
                 raise
             except Exception as exc:
                 consecutive_failures += 1
-                logger.warning(
-                    "In-process event ingest worker iteration failed (count=%d, error_type=%s)",
+                logger.exception(
+                    "In-process event ingest worker iteration failed (count=%d)",
                     consecutive_failures,
-                    type(exc).__name__,
                 )
                 await asyncio.sleep(min(5.0, float(consecutive_failures)))
     finally:
