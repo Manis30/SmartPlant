@@ -100,6 +100,23 @@ def sustained_transition(
     return None
 
 
+def _read_recent_samples(
+    db: Session, tag: TagMapping, *, is_synthetic: bool, since: datetime,
+) -> list[TelemetryReading]:
+    query = select(TelemetryReading).where(
+        TelemetryReading.plant_id == tag.plant_id, TelemetryReading.sensor_id == tag.id,
+        TelemetryReading.asset_id == tag.asset_id, TelemetryReading.is_synthetic.is_(is_synthetic),
+        TelemetryReading.ts_utc >= since,
+    )
+    if tag.connector_id is not None:
+        query = query.where(
+            TelemetryReading.source_system == f"OPC_UA:{tag.connector_id}",
+            TelemetryReading.config_version == tag.config_version,
+        )
+    return list(db.scalars(query.order_by(TelemetryReading.ts_utc.desc(), TelemetryReading.id.desc())
+                           .limit(_MAX_SAMPLES)))
+
+
 def scan_telemetry_sentinels(db: Session, *, plant: Plant, now_utc: datetime) -> int:
     config = get_threshold_map(db, plant.id)
     setting = config.get("sentinel_telemetry_persistence_seconds")
@@ -126,11 +143,9 @@ def scan_telemetry_sentinels(db: Session, *, plant: Plant, now_utc: datetime) ->
             SourceEvent.source_id == stream, SourceEvent.is_synthetic.is_(plant.is_synthetic),
             SourceEvent.claims_idempotency_key.is_(True),
         ).order_by(SourceEvent.received_at_utc.desc(), SourceEvent.id.desc()).limit(1))
-        readings = db.scalars(select(TelemetryReading).where(
-            TelemetryReading.plant_id == plant.id, TelemetryReading.sensor_id == tag.id,
-            TelemetryReading.asset_id == tag.asset_id, TelemetryReading.is_synthetic.is_(plant.is_synthetic),
-            TelemetryReading.ts_utc >= now - timedelta(seconds=seconds + 2 * tag.stale_after_s),
-        ).order_by(TelemetryReading.ts_utc.desc(), TelemetryReading.id.desc()).limit(_MAX_SAMPLES)).all()
+        readings = _read_recent_samples(
+            db, tag, is_synthetic=plant.is_synthetic, since=now - timedelta(seconds=seconds + 2 * tag.stale_after_s),
+        )
         transition = sustained_transition(
             readings, rule=rule, now=now, unit=tag.unit, stale_after_s=tag.stale_after_s,
             persistence_s=int(seconds), active=bool(previous and previous.payload.get("stage") == "opened"),
@@ -148,6 +163,7 @@ def scan_telemetry_sentinels(db: Session, *, plant: Plant, now_utc: datetime) ->
             observed_at=ensure_utc(last.ts_utc),
             evidence={
                 "sensor_id": tag.id, "latest_value": last.value, "unit": tag.unit,
+                "source_system": last.source_system,
                 "reading_ids": [sample.id for sample in reversed(samples)],
                 "window_start_utc": ensure_utc(first.ts_utc).isoformat(),
                 "window_end_utc": ensure_utc(last.ts_utc).isoformat(),
@@ -188,11 +204,9 @@ def telemetry_verification_blockers(
             rule = telemetry_rule(tag) if tag else None
             reason = "telemetry_recovery_evidence_unavailable"
             if tag and rule and rule.detector == stream.payload.get("detector") and valid_duration and seconds is not None:
-                readings = db.scalars(select(TelemetryReading).where(
-                    TelemetryReading.plant_id == case.plant_id, TelemetryReading.is_synthetic.is_(case.is_synthetic),
-                    TelemetryReading.sensor_id == tag.id, TelemetryReading.asset_id == tag.asset_id,
-                    TelemetryReading.ts_utc >= now - timedelta(seconds=seconds + 2 * tag.stale_after_s),
-                ).order_by(TelemetryReading.ts_utc.desc(), TelemetryReading.id.desc()).limit(_MAX_SAMPLES)).all()
+                readings = _read_recent_samples(
+                    db, tag, is_synthetic=case.is_synthetic, since=now - timedelta(seconds=seconds + 2 * tag.stale_after_s),
+                )
                 if sustained_transition(
                     readings, rule=rule, now=now, unit=tag.unit, active=True,
                     stale_after_s=tag.stale_after_s, persistence_s=int(seconds),

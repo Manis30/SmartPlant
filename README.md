@@ -159,6 +159,22 @@ The OPC UA collector is opt-in; no connector is created for synthetic developmen
 
 Configure a plant through `PUT /api/v1/integrations/connectors/opcua` with the endpoint, poll interval, OPC UA NodeIds mapped to existing `TagMapping` sensor IDs, and the **names** of environment variables holding certificate paths and optional user credentials. Secret values are not stored in PostgreSQL. Set those environment variables on every worker that may claim connector polls. The collector reads data values only, applies tag scale and engineering limits, preserves source timestamps and quality, and forwards rule-bearing readings into the same utilities agents and case workflow used by authenticated events. Synthetic replay refuses to overwrite a live-connected tag, and the development simulator skips it.
 
+For an Ignition simulator or equivalent, use a dedicated synthetic plant and an OPC UA identity with read-only permissions. Map the actual NodeId for `Compressor1.Pressure` to the compressor's pressure sensor under that plant. Use `bar` and configure the sensor's warning bounds, hysteresis, and freshness limit. Set `sentinel_telemetry_persistence_seconds` for the plant and choose a poll interval that gives at least three distinct source timestamps over the persistence window. The server must provide a source timestamp and good OPC UA quality for each qualifying observation. Repeated reads of a cached value do not extend the window. A missing source timestamp or a future timestamp cannot support a case or recovery claim.
+
+The worker stores OPC UA readings in `telemetry_readings` with the plant and asset IDs, source timestamp, value, unit, quality, connector identifier, mapping version, and plant provenance. On a sustained pressure breach the follow-through sweep emits `EQUIPMENT_ANOMALY_OPENED`, attaches the reading IDs and measurement window as evidence, and opens an advisory case or attaches to a related open case under the configured correlation window. For a connected tag, the sentinel uses readings from its current connector and mapping version. A normal reading alone does not close the case.
+
+From an authorized plant-scoped database session, use the mapped sensor ID to inspect the last retained observations.
+
+```sql
+SELECT id, plant_id, asset_id, value, unit, quality_flag, ts_utc, source_system, is_synthetic
+FROM telemetry_readings
+WHERE plant_id = 'YOUR_PLANT_ID' AND sensor_id = 'YOUR_SENSOR_ID'
+ORDER BY ts_utc DESC, id DESC
+LIMIT 10;
+```
+
+Run `python -m pytest -q tests/test_opcua_pipeline.py` from `backend/` with the `dev` and `ot` extras and the API and worker URLs for a dedicated, migrated PostgreSQL test database. The test starts an encrypted loopback OPC UA simulator with temporary certificates and uses the real collector and follow-through sweep. For an Ignition rollout, verify the site's certificate trust, exact NodeId, observed timestamp cadence and quality, and worker-to-endpoint connectivity with the site team.
+
 For bounded historian backfill, `POST /api/v1/integrations/imports/telemetry-csv` accepts `text/csv` with `source_id`, `source_ts_utc`, `idempotency_key`, `sensor_id`, `value`, and `quality_flag` columns (plus optional sequence/schema columns), up to 2 MB and 100 samples. Samples are queued through the durable utilities event worker with provenance and lateness checks. The importer refuses sensors already owned by an OPC UA connector; it is an import path, not a streaming connector.
 
 Live utility intake requires a timestamp with a timezone and a stable source key. The worker stores queued readings after source key validation. Replay responses point to the original result and altered payloads receive a conflict. Utility persistence checks use elapsed time across consecutive good readings.

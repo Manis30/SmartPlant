@@ -37,7 +37,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install backend dependencies
         working-directory: backend
-        run: uv sync --extra dev
+        run: uv sync --extra dev --extra ot
       - name: Enable pgvector extension and verify availability
         env:
           PGPASSWORD: postgres

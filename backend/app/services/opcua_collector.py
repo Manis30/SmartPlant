@@ -9,8 +9,8 @@ from sqlalchemy import or_, select
 
 from app.core.security import ActorContext
 from app.core.time_utils import ensure_utc, utcnow
-from app.db.session import SessionLocal
-from app.models import MeterBoundary, PlantConnector, TagMapping, TelemetryReading
+from app.db.session import SessionLocal, set_plant_scope
+from app.models import MeterBoundary, Plant, PlantConnector, TagMapping, TelemetryReading
 from app.adapters.opcua import OpcUaHistorianAdapter
 from app.services.recovery_coordinator import process_utility_sensor_event
 
@@ -32,13 +32,14 @@ def _connector_snapshot(connector: PlantConnector) -> dict[str, Any]:
         "client_certificate_env_var": connector.client_certificate_env_var,
         "private_key_env_var": connector.private_key_env_var,
         "server_certificate_env_var": connector.server_certificate_env_var,
+        "updated_at_utc": connector.updated_at_utc,
     }
 
 
 def poll_one_due_opcua_connector() -> bool:
     """Claim and poll one due OPC UA connector, then persist read-only tag samples."""
     now = utcnow()
-    process_sensor_ids: list[str] = []
+    utility_samples: list[tuple[str, int]] = []
     with SessionLocal() as db:
         connector = db.scalar(
             select(PlantConnector)
@@ -102,7 +103,6 @@ def poll_one_due_opcua_connector() -> bool:
         _record_connector_failure(snapshot["id"], category)
         return True
 
-    good_count = 0
     failed_count = 0
     actor = ActorContext(
         role="OT Connector",
@@ -113,47 +113,56 @@ def poll_one_due_opcua_connector() -> bool:
         allowed_plant_ids=(snapshot["plant_id"],),
     )
     with SessionLocal() as db:
-        connector = db.get(PlantConnector, snapshot["id"])
-        if not connector or not connector.enabled:
+        set_plant_scope(db, snapshot["plant_id"])
+        connector = db.get(PlantConnector, snapshot["id"], with_for_update=True)
+        plant = db.get(Plant, snapshot["plant_id"])
+        if not plant or not connector or not connector.enabled or connector.updated_at_utc != snapshot["updated_at_utc"]:
             return True
+        is_synthetic = plant.is_synthetic
+        source_system = f"OPC_UA:{connector.id}"
+        polled_versions = {tag["id"]: tag["config_version"] for tag in tag_snapshots}
         tag_by_id = {tag.id: tag for tag in db.scalars(
             select(TagMapping).where(TagMapping.connector_id == connector.id, TagMapping.plant_id == connector.plant_id)
         ).all()}
         for result in readings:
             tag = tag_by_id.get(result["sensor_id"])
-            if not tag:
+            if not tag or tag.config_version != polled_versions.get(tag.id):
                 failed_count += 1
                 continue
             sample_ts = ensure_utc(result["ts_utc"])
             sample_quality = result["quality_flag"]
-            age_s = (utcnow() - sample_ts).total_seconds()
-            if age_s < -30:
+            received_at = utcnow()
+            age_s = (received_at - sample_ts).total_seconds()
+            if age_s < 0:
                 sample_quality = "comms_loss"
+                sample_ts = received_at
             elif age_s > tag.stale_after_s and sample_quality == "good":
                 sample_quality = "stale"
             value = result["value"] if sample_quality == "good" or sample_quality == "out_of_range" else None
-            db.add(
-                TelemetryReading(
-                    plant_id=connector.plant_id,
-                    sensor_id=tag.id,
-                    asset_id=tag.asset_id,
-                    line_id=result.get("line_id"),
-                    ts_utc=sample_ts,
-                    value=value,
-                    unit=tag.unit,
-                    quality_flag=sample_quality,
-                    source_system=f"OPC_UA:{connector.id}"[:64],
-                    config_version=tag.config_version,
-                    is_synthetic=False,
-                )
-            )
-            db.flush()
-            if sample_quality == "good":
-                good_count += 1
-            else:
+            if sample_quality != "good":
                 failed_count += 1
+            # A historian can return its cached DataValue on every poll. Keep the last
+            # observation at that source time so repeated reads cannot crowd out a window.
+            previous = db.scalar(select(TelemetryReading).where(
+                TelemetryReading.plant_id == plant.id, TelemetryReading.sensor_id == tag.id,
+                TelemetryReading.source_system == source_system, TelemetryReading.ts_utc == sample_ts,
+                TelemetryReading.config_version == tag.config_version,
+                TelemetryReading.is_synthetic.is_(is_synthetic),
+            ).order_by(TelemetryReading.id.desc()).limit(1))
+            if previous and previous.quality_flag == sample_quality and previous.value == value:
+                if tag.rule_code:
+                    # The utility event gate replays a committed result or retries an interrupted dispatch.
+                    utility_samples.append((tag.id, previous.id))
+                continue
+            new_reading = TelemetryReading(
+                plant_id=plant.id, sensor_id=tag.id, asset_id=tag.asset_id, line_id=result.get("line_id"),
+                ts_utc=sample_ts, value=value, unit=tag.unit, quality_flag=sample_quality,
+                source_system=source_system, config_version=tag.config_version, is_synthetic=is_synthetic,
+            )
+            db.add(new_reading)
+            db.flush()
             if tag.rule_code:
-                process_sensor_ids.append(tag.id)
+                utility_samples.append((tag.id, new_reading.id))
 
         connector.last_success_at_utc = utcnow()
         connector.health_status = "healthy" if failed_count == 0 else "degraded"
@@ -162,32 +171,30 @@ def poll_one_due_opcua_connector() -> bool:
 
     # The utility workflow owns its own transaction and may commit when it opens or
     # correlates a case. Run it only after the complete batch of source samples is durable.
-    for sensor_id in process_sensor_ids:
+    for sensor_id, reading_id in utility_samples:
         with SessionLocal() as db:
-            latest = db.scalar(
-                select(TelemetryReading)
-                .where(TelemetryReading.plant_id == snapshot["plant_id"], TelemetryReading.sensor_id == sensor_id)
-                .order_by(TelemetryReading.ts_utc.desc(), TelemetryReading.id.desc())
-                .limit(1)
-            )
-            if latest is None:
+            set_plant_scope(db, snapshot["plant_id"])
+            reading = db.get(TelemetryReading, reading_id)
+            tag = db.get(TagMapping, sensor_id)
+            if reading is None or tag is None or tag.config_version != reading.config_version:
                 continue
-            digest = hashlib.sha256(
-                f"{sensor_id}:{latest.ts_utc.isoformat()}:{latest.value}".encode("utf-8")
-            ).hexdigest()[:32]
+            sample_key = f"{sensor_id}:{reading.ts_utc.isoformat()}:{reading.value}"
+            if reading.is_synthetic:
+                sample_key += ":synthetic"
+            digest = hashlib.sha256(sample_key.encode("utf-8")).hexdigest()[:32]
             try:
                 process_utility_sensor_event(
                     db,
                     sensor_id=sensor_id,
                     idempotency_key=f"opcua:{snapshot['id']}:{digest}"[:160],
-                    now_utc=ensure_utc(latest.ts_utc),
+                    now_utc=ensure_utc(reading.ts_utc),
                     actor=actor,
                     plant_id=snapshot["plant_id"],
                     source_metadata={
                         "source_id": f"opcua:{snapshot['id']}:{sensor_id}"[:120],
-                        "source_ts_utc": ensure_utc(latest.ts_utc).isoformat(),
+                        "source_ts_utc": ensure_utc(reading.ts_utc).isoformat(),
                         "schema_version": 1,
-                        "is_synthetic": False,
+                        "is_synthetic": reading.is_synthetic,
                     },
                 )
             except Exception as exc:

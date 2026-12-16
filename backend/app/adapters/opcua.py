@@ -62,7 +62,6 @@ class OpcUaHistorianAdapter:
                         "unit": self._field(tag, "unit"),
                         "quality_flag": "comms_loss",
                         "error_category": category,
-                        "is_synthetic": False,
                     }
                     for tag in tags
                 ]
@@ -70,7 +69,10 @@ class OpcUaHistorianAdapter:
                 try:
                     node_id = self._field(tag, "source_address")
                     status_code = data_value.StatusCode
-                    source_ts = data_value.SourceTimestamp or data_value.ServerTimestamp or datetime.now(timezone.utc)
+                    source_ts = data_value.SourceTimestamp
+                    receipt_ts = datetime.now(timezone.utc)
+                    has_source_timestamp = source_ts is not None
+                    source_ts = source_ts or receipt_ts
                     if source_ts.tzinfo is None:
                         source_ts = source_ts.replace(tzinfo=timezone.utc)
                     variant = data_value.Value
@@ -79,6 +81,8 @@ class OpcUaHistorianAdapter:
                     quality_flag = "good"
                     if status_code is None or not status_code.is_good():
                         quality_flag = "comms_loss"
+                    elif not has_source_timestamp:
+                        quality_flag = "missing"
                     elif raw_value is None or isinstance(raw_value, bool):
                         quality_flag = "out_of_range"
                     else:
@@ -105,7 +109,6 @@ class OpcUaHistorianAdapter:
                             "unit": self._field(tag, "unit"),
                             "quality_flag": quality_flag,
                             "status_code": getattr(status_code, "name", None),
-                            "is_synthetic": False,
                         }
                     )
                 except Exception as exc:
@@ -120,7 +123,6 @@ class OpcUaHistorianAdapter:
                             "unit": self._field(tag, "unit"),
                             "quality_flag": "comms_loss",
                             "error_category": type(exc).__name__.lower()[:64],
-                            "is_synthetic": False,
                         }
                     )
         return results

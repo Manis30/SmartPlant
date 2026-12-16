@@ -56,7 +56,7 @@ def emit_sentinel_signal(
             SourceEvent.source_domain,
             SourceEvent.idempotency_key,
         ],
-        index_where=SourceEvent.claims_idempotency_key,
+        index_where=SourceEvent.claims_idempotency_key.expression,
     ).returning(SourceEvent.id)
 
     event_id = db.scalar(statement)
